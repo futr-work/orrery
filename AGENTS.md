@@ -1,8 +1,8 @@
 # Orrery
 
-Orrery is an SEO/AEO research and optimization platform in product discovery.
+Orrery is an SEO/AEO research and optimization MVP under implementation.
 
-- Follow the explicitly invoked BMAD workflow one step at a time. Read each current step completely and preserve its required user checkpoints.
+- Current user direction (2026-10-03) supersedes BMAD planning menus: build and verify the MVP directly. Use docs/mvp-build.md as the implementation contract; do not request additional planning approvals.
 - Product requirements and architecture decisions live under `_bmad-output/planning-artifacts/`. Frontmatter records workflow progress; draft sections are not accepted requirements.
 - The supplied HTML is a simulated interaction prototype. Treat its findings, engine behaviors, counts, and Forge outcomes as illustrative.
 - Distinguish collected consumer answers, native model API observations, controlled experiments, and measured customer outcomes.

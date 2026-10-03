@@ -36,7 +36,7 @@ The user approved applying the Party Mode recommendations to the PRD Executive S
 
 The user explicitly requested separate technical-validation, product-utility, and commercial-validation milestones; a predeclared, blinded evaluation protocol; evidence completeness distinct from claim-specific adequacy; adaptation and stopping controls; and measurable admission, reservation, retry, cancellation, and cost-reconciliation requirements. The authoritative details are in the PRD Success Criteria. No pilot result, commercial validation, paid execution, or implementation is claimed.
 
-The PRD contains approved content for steps 1 through 4 and 6 through 7. Step 5 was evaluated and skipped under BMAD's general/low-domain rule. Scoping is the current step.
+The PRD contains approved content for steps 1 through 4 and 6 through 7. Step 5 was evaluated and skipped under BMAD's general/low-domain rule. BMAD planning was superseded by the user's immediate MVP build request.
 
 ## Approved User Journeys
 
@@ -53,3 +53,11 @@ The user selected Continue to save the innovation analysis. Proposed differentia
 ## Approved B2B SaaS Requirements
 
 The user selected Continue to save workspace tenancy and project scope, permission bundles, durable bounded missions, subscription entitlements, integration boundaries, and data-handling requirements. Role bundles map to the seven approved journeys, with customer administration, support, and platform operations separated. The invite-only pilot and manual billing remain working recommendations; the first buyer, commercial release model, pricing, quotas, providers, data policies, and physical architecture remain open for scoping and design. Read the PRD for the authoritative requirements.
+
+## Current MVP execution direction
+
+The user explicitly ended the planning exercise and requested a working MVP. BMAD menus are stopped. The implementation now provides a local single-operator workspace, computed adaptive research missions, evidence findings, a bounded Forge comparison, persistence, and export. Live model API access is optional and separately labeled; no provider key is configured in the current process. docs/mvp-build.md is the concrete build contract. Prior approved planning content remains reference rather than a gate to implementation.
+
+## Implemented MVP boundary
+
+The local Python/SQLite server and plain web interface implement project creation, computed rehearsal missions, bounded live OpenAI collection and coordinator planning, evidence findings, task history, decision notes, controlled Forge, persistence, and export. Native API and rehearsal observations retain distinct labels. Real provider authentication/answer quality has not been exercised because no API key was configured at build time. The local pilot is single-operator and binds to loopback; it is not the proposed hosted multi-tenant service. README.md contains the run command and test suite.
