@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -8,6 +9,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import closing
 
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -40,10 +42,14 @@ class OrreryServer:
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.process = None
         self.csrf_token = None
+        self.stdout_log = None
+        self.stderr_log = None
 
     def start(self):
         env = os.environ.copy()
         env["ORRERY_TEST_MODE"] = "1"
+        self.stdout_log = tempfile.TemporaryFile(mode="w+t")
+        self.stderr_log = tempfile.TemporaryFile(mode="w+t")
         self.process = subprocess.Popen(
             [
                 "python3",
@@ -55,15 +61,15 @@ class OrreryServer:
             ],
             cwd=REPO_ROOT,
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=self.stdout_log,
+            stderr=self.stderr_log,
             text=True,
         )
         deadline = time.monotonic() + 8
         last_error = None
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
-                stdout, stderr = self.process.communicate(timeout=1)
+                stdout, stderr = self.read_logs()
                 self.test_case.fail(
                     "Orrery server exited during startup\n"
                     f"stdout:\n{stdout}\nstderr:\n{stderr}"
@@ -90,13 +96,29 @@ class OrreryServer:
         if self.process.poll() is None:
             self.process.terminate()
             try:
-                self.process.communicate(timeout=3)
+                self.process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 self.process.kill()
-                self.process.communicate(timeout=3)
-        else:
-            self.process.communicate(timeout=1)
+                self.process.wait(timeout=3)
         self.process = None
+        self.close_logs()
+
+    def read_logs(self):
+        def read_one(handle):
+            if handle is None:
+                return ""
+            handle.flush()
+            handle.seek(0)
+            return handle.read()
+
+        return read_one(self.stdout_log), read_one(self.stderr_log)
+
+    def close_logs(self):
+        for handle_name in ("stdout_log", "stderr_log"):
+            handle = getattr(self, handle_name)
+            if handle is not None:
+                handle.close()
+                setattr(self, handle_name, None)
 
     def cleanup(self):
         self.stop()
@@ -348,6 +370,209 @@ class BootstrapApiTests(OrreryIntegrationCase):
         self.assertIn("answers", exported)
         self.assertNotIn("openai_api_key", exported_text)
         self.assertNotIn("sk-", exported_text)
+
+
+class ProjectMutationApiTests(OrreryIntegrationCase):
+    def post_project(self, name, brand, domain, scenario="software"):
+        response = self.server.post(
+            "/api/projects",
+            {
+                "name": name,
+                "brand": brand,
+                "domain": domain,
+                "scenario": scenario,
+            },
+        )
+        self.assertEqual(response.status, 200, response.body.decode("utf-8"))
+        return response.json
+
+    def edit_project(self, project_id, name, brand, domain, scenario="software", csrf=True):
+        return self.server.post(
+            f"/api/projects/{project_id}",
+            {
+                "name": name,
+                "brand": brand,
+                "domain": domain,
+                "scenario": scenario,
+            },
+            csrf=csrf,
+        )
+
+    def test_repeated_project_create_dedupes_case_and_host_normalization(self):
+        first = self.post_project(
+            "Northstar Original",
+            "NorthStar Ledger",
+            "https://Ledger.Example/path?utm=1",
+            "software",
+        )
+        second = self.post_project(
+            "Northstar Repeat",
+            "northstar ledger",
+            "ledger.example",
+            "software",
+        )
+        projects = self.server.get("/api/projects").json
+
+        self.assertEqual(second["id"], first["id"])
+        self.assertEqual(
+            [project["id"] for project in projects].count(first["id"]),
+            1,
+        )
+
+    def test_repeated_project_create_with_conflicting_scenario_explains_edit(self):
+        project = self.post_project(
+            "Northstar Original",
+            "Northstar Ledger",
+            "ledger.example",
+            "software",
+        )
+
+        response = self.server.post(
+            "/api/projects",
+            {
+                "name": "Northstar Conflict",
+                "brand": "NORTHSTAR LEDGER",
+                "domain": "https://ledger.example/",
+                "scenario": "product",
+            },
+        )
+
+        self.assertEqual(response.status, 400)
+        error = response.json["error"].lower()
+        self.assertIn("saved brand", error)
+        self.assertIn("edit", error)
+        self.assertIn("business type", error)
+
+    def test_project_edit_persists_after_restart(self):
+        project = self.post_project(
+            "Northstar Original",
+            "Northstar Ledger",
+            "ledger.example",
+            "software",
+        )
+
+        response = self.edit_project(
+            project["id"],
+            "Northstar Edited",
+            "Northstar Labs",
+            "labs.example",
+            "product",
+        )
+        self.assertEqual(response.status, 200, response.body.decode("utf-8"))
+        self.server.restart()
+        projects = self.server.get("/api/projects").json
+        edited = next(item for item in projects if item["id"] == project["id"])
+
+        self.assertEqual(edited["name"], "Northstar Edited")
+        self.assertEqual(edited["brand"], "Northstar Labs")
+        self.assertEqual(edited["domain"], "labs.example")
+        self.assertEqual(edited["scenario"], "product")
+
+    def test_project_edit_requires_csrf_and_valid_scenario(self):
+        project = self.post_project(
+            "Northstar Original",
+            "Northstar Ledger",
+            "ledger.example",
+            "software",
+        )
+
+        no_csrf = self.edit_project(
+            project["id"],
+            "Northstar Edited",
+            "Northstar Labs",
+            "labs.example",
+            "product",
+            csrf=False,
+        )
+        bad_scenario = self.edit_project(
+            project["id"],
+            "Northstar Edited",
+            "Northstar Labs",
+            "labs.example",
+            "medical",
+        )
+
+        self.assertJsonError(no_csrf)
+        self.assertJsonError(bad_scenario)
+
+    def test_mission_snapshot_and_forge_use_original_project_after_edit(self):
+        project = self.post_project(
+            "Snapshot Original",
+            "Snapshot Brand",
+            "snapshot.example",
+            "software",
+        )
+        mission = self.poll_mission(
+            self.create_mission(
+                project["id"],
+                "snapshot-before-edit",
+                intent="Research Snapshot Brand answer-engine visibility.",
+            )["id"]
+        )
+        self.assertIn(mission["status"], {"completed", "partial"})
+        finding_id = mission["findings"][0]["id"]
+
+        edit = self.edit_project(
+            project["id"],
+            "Snapshot Edited",
+            "Edited Brand",
+            "edited.example",
+            "product",
+        )
+        self.assertEqual(edit.status, 200, edit.body.decode("utf-8"))
+
+        reloaded = self.server.get(f"/api/missions/{mission['id']}").json
+        exported = self.server.get(f"/api/missions/{mission['id']}/export?format=json").json
+        snapshot = reloaded["project_snapshot"]
+
+        self.assertEqual(snapshot["brand"], "Snapshot Brand")
+        self.assertEqual(snapshot["domain"], "snapshot.example")
+        self.assertEqual(snapshot["scenario"], "software")
+        self.assertEqual(exported["project_snapshot"], snapshot)
+
+        forge_response = self.server.post(
+            f"/api/missions/{mission['id']}/forge",
+            {
+                "finding_id": finding_id,
+                "candidate": "Snapshot Brand publishes source-backed proof for answer engines.",
+            },
+        )
+        self.assertEqual(forge_response.status, 200, forge_response.body.decode("utf-8"))
+        forged = self.server.get(f"/api/missions/{mission['id']}").json["forge"]
+
+        self.assertEqual(forged["status"], "completed")
+        self.assertEqual(forged["intervention_brand_present"], True)
+
+    def test_legacy_null_project_snapshot_backfills_before_edit(self):
+        project = self.post_project(
+            "Legacy Snapshot",
+            "Legacy Brand",
+            "legacy.example",
+            "software",
+        )
+        mission = self.poll_mission(
+            self.create_mission(
+                project["id"],
+                "legacy-null-snapshot",
+                intent="Research Legacy Brand answer-engine visibility.",
+            )["id"]
+        )
+        with closing(sqlite3.connect(os.path.join(self.server.data_dir.name, "orrery.sqlite3"))) as conn:
+            conn.execute("UPDATE missions SET project_json = NULL WHERE id = ?", (mission["id"],))
+
+        edit = self.edit_project(
+            project["id"],
+            "Legacy Edited",
+            "Edited Legacy",
+            "edited-legacy.example",
+            "local",
+        )
+        self.assertEqual(edit.status, 200, edit.body.decode("utf-8"))
+        reloaded = self.server.get(f"/api/missions/{mission['id']}").json
+
+        self.assertEqual(reloaded["project_snapshot"]["brand"], "Legacy Brand")
+        self.assertEqual(reloaded["project_snapshot"]["domain"], "legacy.example")
+        self.assertEqual(reloaded["project_snapshot"]["scenario"], "software")
 
 
 class ApiGuardTests(OrreryIntegrationCase):

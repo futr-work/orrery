@@ -133,6 +133,7 @@ class MissionStore:
                     status TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
+                    project_json TEXT,
                     stopping_reason TEXT,
                     error TEXT,
                     budget_json TEXT NOT NULL,
@@ -147,6 +148,9 @@ class MissionStore:
                 )
                 """
             )
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(missions)")}
+            if "project_json" not in columns:
+                conn.execute("ALTER TABLE missions ADD COLUMN project_json TEXT")
 
     def _seed_projects(self) -> None:
         with closing(self._connect()) as conn:
@@ -169,7 +173,7 @@ class MissionStore:
             rows = conn.execute("SELECT * FROM projects ORDER BY created_at ASC").fetchall()
         return [dict(row) for row in rows]
 
-    def create_project(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _project_values(self, payload: dict[str, Any]) -> dict[str, str]:
         if not isinstance(payload, dict):
             raise ValueError("project payload must be a JSON object")
         name = clean_text(payload.get("name"), 180)
@@ -180,21 +184,40 @@ class MissionStore:
             raise ValueError("name, brand, and domain are required")
         if scenario not in ALLOWED_SCENARIOS:
             raise ValueError("scenario must be software, product, or local")
-        if not re.match(r"^[a-z0-9.-]+(?::[0-9]+)?$", domain):
-            parsed = urllib.parse.urlparse(domain)
-            if parsed.scheme in {"http", "https"} and parsed.hostname:
-                domain = parsed.netloc.lower()
-            else:
-                raise ValueError("domain must be a hostname")
+        parsed = urllib.parse.urlparse(domain if "://" in domain else "https://" + domain)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("domain must be a hostname or website URL")
+        if parsed.username or parsed.password:
+            raise ValueError("website must not contain sign-in information")
+        host = parsed.hostname.lower().rstrip(".")
+        if not re.fullmatch(r"[a-z0-9.-]+", host):
+            raise ValueError("domain must be a hostname")
+        domain = host + (f":{parsed.port}" if parsed.port else "")
+        return {"name": name, "brand": brand, "domain": domain, "scenario": scenario}
+
+    @staticmethod
+    def _project_identity(project: dict[str, Any]) -> tuple[str, str]:
+        domain = project["domain"].lower().rstrip(".")
+        if domain.startswith("www."):
+            domain = domain[4:]
+        return project["brand"].strip().casefold(), domain
+
+    def create_project(self, payload: dict[str, Any]) -> dict[str, Any]:
+        values = self._project_values(payload)
         project = {
             "id": new_id("proj"),
-            "name": name,
-            "brand": brand,
-            "domain": domain,
-            "scenario": scenario,
+            **values,
             "created_at": iso_now(),
         }
-        with closing(self._connect()) as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = [dict(row) for row in conn.execute("SELECT * FROM projects ORDER BY created_at ASC")]
+            matches = [item for item in existing if self._project_identity(item) == self._project_identity(project)]
+            if matches:
+                same_type = next((item for item in matches if item["scenario"] == project["scenario"]), None)
+                if same_type:
+                    return same_type
+                raise ValueError(f"{matches[0]['brand']} is already saved for this website. Select the saved brand and click Edit selected brand to change its business type.")
             conn.execute(
                 "INSERT INTO projects (id, name, brand, domain, scenario, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (
@@ -206,6 +229,24 @@ class MissionStore:
                     project["created_at"],
                 ),
             )
+        return project
+
+    def update_project(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("project payload must be a JSON object")
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if not row:
+                raise KeyError("project not found")
+            before = dict(row)
+            project = {**before, **self._project_values({**before, **payload})}
+            if self._project_identity(before) != self._project_identity(project):
+                others = [dict(item) for item in conn.execute("SELECT * FROM projects WHERE id != ?", (project_id,))]
+                if any(self._project_identity(item) == self._project_identity(project) for item in others):
+                    raise ValueError("This brand and website already belong to another saved project.")
+            conn.execute("UPDATE missions SET project_json = ? WHERE project_id = ? AND project_json IS NULL", (json.dumps(before), project_id))
+            conn.execute("UPDATE projects SET name = ?, brand = ?, domain = ?, scenario = ? WHERE id = ?", (project["name"], project["brand"], project["domain"], project["scenario"], project_id))
         return project
 
     def get_project(self, project_id: str) -> dict[str, Any]:
@@ -224,8 +265,12 @@ class MissionStore:
         return [self._mission_from_row(row) for row in rows]
 
     def create_mission(self, payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        with self._lock:
+            return self._create_mission(payload)
+
+    def _create_mission(self, payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         project_id = clean_text(payload.get("project_id"), 80)
-        self.get_project(project_id)
+        project = self.get_project(project_id)
         intent = clean_text(payload.get("intent"), 6000)
         mode = clean_text(payload.get("mode") or "sandbox", 20)
         client_request_id = clean_text(payload.get("client_request_id"), 180)
@@ -249,6 +294,7 @@ class MissionStore:
         mission = {
             "id": new_id("mis"),
             "project_id": project_id,
+            "project_snapshot": project,
             "intent": intent,
             "mode": mode,
             "status": "queued",
@@ -273,8 +319,8 @@ class MissionStore:
                         id, project_id, client_request_id, intent, mode, status, created_at,
                         updated_at, stopping_reason, error, budget_json, decision_json,
                         forge_json, tasks_json, events_json, answers_json, sources_json,
-                        findings_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        findings_json, project_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         mission["id"],
@@ -295,6 +341,7 @@ class MissionStore:
                         "[]",
                         "[]",
                         "[]",
+                        json.dumps(project),
                     ),
                 )
             return mission, True
@@ -322,6 +369,7 @@ class MissionStore:
         mission = {
             "id": row["id"],
             "project_id": row["project_id"],
+            "project_snapshot": json_loads(row["project_json"], None),
             "intent": row["intent"],
             "mode": row["mode"],
             "status": row["status"],
@@ -342,7 +390,7 @@ class MissionStore:
 
     def _reinterpret_source_kinds(self, mission: dict[str, Any]) -> dict[str, Any]:
         try:
-            project = self.get_project(mission["project_id"])
+            project = mission.get("project_snapshot") or self.get_project(mission["project_id"])
         except Exception:
             return mission
         sources = mission.get("sources")
@@ -750,6 +798,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/projects":
             self.json_response(self.server.store.create_project(payload))
             return
+        match = re.fullmatch(r"/api/projects/([^/]+)", path)
+        if match:
+            self.json_response(self.server.store.update_project(match.group(1), payload))
+            return
         if path == "/api/missions":
             if clean_text(payload.get("mode") or "sandbox", 20) == "live" and not self.server.config.openai_configured():
                 raise ValueError("live mode is unavailable until an OpenAI API key is configured")
@@ -837,11 +889,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def render_mission_markdown(mission: dict[str, Any]) -> str:
+    project = mission.get("project_snapshot") or {}
     lines = [
         f"# Orrery Mission {mission['id']}",
         "",
         f"- Mode: {mission['mode']}",
         f"- Status: {mission['status']}",
+        f"- Brand at run time: {project.get('brand') or 'not recorded'}",
+        f"- Website at run time: {project.get('domain') or 'not recorded'}",
+        f"- Business type at run time: {project.get('scenario') or 'not recorded'}",
         f"- Intent: {mission['intent']}",
         f"- Stopping reason: {mission.get('stopping_reason') or 'n/a'}",
         "",

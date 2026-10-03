@@ -108,7 +108,7 @@ class MissionRunner:
         if mission["status"] != "running":
             raise MissionStopped(mission["status"], mission.get("stopping_reason") or "not_admitted")
         self.store.add_event(mission_id, "Coordinator", "Mission admitted with finite call, time, and cost limits.", "state")
-        project = self.store.get_project(mission["project_id"])
+        project = mission.get("project_snapshot") or self.store.get_project(mission["project_id"])
 
         coordinator_task = self.store.add_task(
             mission_id,
@@ -571,7 +571,7 @@ class MissionRunner:
         mission = self.store.get_mission(mission_id)
         if mission["status"] not in {"completed", "partial"}:
             raise ValueError(f"Forge is not running for terminal or cancelled mission state: {mission['status']}")
-        project = self.store.get_project(mission["project_id"])
+        project = mission.get("project_snapshot") or self.store.get_project(mission["project_id"])
         finding = next((item for item in mission["findings"] if item["id"] == finding_id), None)
         if not finding:
             raise ValueError("finding_id was not found on this mission")
