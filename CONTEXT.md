@@ -36,7 +36,7 @@ The user approved applying the Party Mode recommendations to the PRD Executive S
 
 The user explicitly requested separate technical-validation, product-utility, and commercial-validation milestones; a predeclared, blinded evaluation protocol; evidence completeness distinct from claim-specific adequacy; adaptation and stopping controls; and measurable admission, reservation, retry, cancellation, and cost-reconciliation requirements. The authoritative details are in the PRD Success Criteria. No pilot result, commercial validation, paid execution, or implementation is claimed.
 
-The PRD contains approved content for steps 1 through 4. Step 5 was evaluated and skipped under BMAD's general/low-domain rule. Innovation Focus is the current step.
+The PRD contains approved content for steps 1 through 4 and 6. Step 5 was evaluated and skipped under BMAD's general/low-domain rule. Project Type Analysis is the current step.
 
 ## Approved User Journeys
 
@@ -45,3 +45,7 @@ The user accepted all six Party Mode improvements and selected Continue to save 
 ## Domain applicability
 
 Orrery remains classified as a general marketing/search-intelligence SaaS with low domain specialization. BMAD's optional specialized-domain exploration was skipped; this is a workflow applicability decision, not a claim of legal compliance or an exemption. Standard product security, data handling, access, reliability, and evidence requirements continue through the remaining requirements and architecture work. A selected specialized customer industry would require revisiting the domain assessment.
+
+## Approved Innovation Analysis
+
+The user selected Continue to save the innovation analysis. Proposed differentiation combines adaptive investigations, claim-level verification, controlled Forge experiments, and outcome-informed project research. Market context was checked against Semrush, Profound, and Peec primary documentation on October 3, 2026. Existing products advertise overlapping research, recommendations, and agent workflows; Orrery's market advantage remains a hypothesis requiring the approved baseline evaluation and separate commercial validation. Numeric limits, providers, release details, and the first buyer remain open.

@@ -1,5 +1,5 @@
 ---
-stepsCompleted: [1, 2, 3, 4, 5]
+stepsCompleted: [1, 2, 3, 4, 5, 6]
 stepsSkipped: [5]
 inputDocuments:
   - 'docs/inputs/orrery-concept.md'
@@ -7,8 +7,13 @@ inputDocuments:
   - 'prototype/orrery.html'
   - 'docs/inputs/sounding-prior-work.md'
 workflowType: 'prd'
-lastStep: 5
-currentStep: 'step-06-innovation'
+lastStep: 6
+currentStep: 'step-07-project-type'
+innovationStatus: 'approved'
+innovationApprovedAt: '2026-10-03T12:21:51-07:00'
+innovationApproval: 'User selected C to save the innovation analysis and continue'
+innovationMarketNoveltyStatus: 'hypothesis; not established'
+innovationSourceReviewDate: '2026-10-03'
 domainRequirementsStatus: 'skipped'
 domainSkipReason: 'General low domain complexity; no specialist customer industry selected; BMAD optional-step rule'
 journeyStatus: 'approved'
@@ -317,3 +322,47 @@ The handoff preserves the research chain. Customer-facing APIs, webhooks, direct
 | Export consumption | Structured records, linked versions, provenance, permissions, status preservation, and explicit extension boundaries. |
 
 The shared record connects finding, candidate edit, baseline, experiment, implementation, and follow-up outcome. A first pilot may have one person perform several roles with appropriate permissions. These journeys retain the broader research workspace while proving one complete bounded investigation-to-decision-to-verification workflow.
+
+## Innovation & Novel Patterns
+
+### Detected Innovation Areas
+
+Orrery's proposed differentiation is an evidence-driven investigation and verification loop inside a persistent SEO/AEO research workspace. Workflow automation and AI agents match BMAD's B2B SaaS innovation signals. These are hypotheses to validate, not claims of market-first novelty or implemented capability.
+
+- **Adaptive investigation:** buyer and source investigations share observations, challenge explanations, and redirect subsequent work within a mission's scope and limits. The useful output is a supported decision with inspectable reasoning.
+- **Claim-level verification:** each explanation links supporting and conflicting evidence, unresolved questions, and the observations that changed the plan. Hidden retrieval mechanisms remain hypotheses unless exposed.
+- **Controlled Forge experiments:** compare a specific factual candidate passage with a frozen baseline under declared conditions. A competitor passage can be examined in the controlled corpus as a displacement probe. Keep positive, unchanged, negative, and inconclusive results; evaluate live effects separately.
+- **Outcome-informed project research:** future explicitly launched missions can reuse relevant verified findings, rejected explanations, interventions, and measured outcomes with their provenance, versions, freshness, and collection context. Reuse is distinct from unverified model learning or automatic recurring work.
+
+### Market Context & Competitive Landscape
+
+Public vendor documentation was reviewed on October 3, 2026:
+
+| Product | Advertised overlap with Orrery |
+|---|---|
+| Semrush | AI visibility measurement, competitor analysis, prompt discovery and tracking, strategic recommendations, and AI crawler checks. [AI Visibility Toolkit](https://www.semrush.com/kb/1493-ai-visibility-toolkit) |
+| Profound | AEO agent workflows combining visibility data, AI models, collection and content tools, with conditional branches and iterations. [Agents overview](https://help.tryprofound.com/articles/9762251986-agents-overview) |
+| Peec AI | Source analysis, competitive gaps, prioritized actions, and guidance for owned and external content opportunities. [Actions](https://peec.ai/product-actions) |
+
+These sources establish advertised capabilities, not independently tested performance or a complete competitor inventory. Public documentation does not establish that competitors lack Orrery's proposed capabilities.
+
+The working differentiation hypothesis is that coordinated, source-checked investigations and controlled intervention records can produce better supported decisions within a bounded cost. Prompt expansion, branching, recommendations, and an agent interface alone do not establish a market advantage. Commercial differentiation and the first buyer remain to be validated.
+
+### Validation Approach
+
+Use the approved Success Criteria protocol: a predeclared held-out mission set, independent source review, matched tools and scope, equivalent budget ceilings, and transparent accounting across every attempt.
+
+Include cases requiring challenged hypotheses and adaptive task changes, alongside ordinary, clean, unavailable-source, and must-stop controls. Evaluate extraction fidelity, finding validity, known-issue coverage, actionability, and cost separately. Preserve disagreements, exclusions, failures, and uncertainty.
+
+Forge tests must freeze the baseline, candidate version, corpus or collection conditions, intended outcome, and acceptance rule. Use repeat samples where answer variability matters. A sandbox delta establishes only the tested result; an implemented change needs its own declared live comparison.
+
+Demonstrate a user selecting an action and reviewing a follow-up outcome. Technical validation, product utility, and willingness to pay remain separate milestones. Numeric audit and mission limits must be selected before the corresponding scored or paid execution.
+
+### Risk Mitigation
+
+- Keep collected text as evidence; authorized mission scope and runtime controls govern actions.
+- Prevent confident but unsupported interpretations from becoming confirmed findings. Retain raw observations and reviewed interpretation versions.
+- Bound coordination, retries, branching, calls, duration, and spend. Stop when further work lacks justified value or usable evidence.
+- Validate collection interfaces before claiming coverage. Preserve distinctions between native API observations, consumer-surface samples, sandbox tests, and live outcomes.
+- If the swarm fails the matched-baseline gate, report that result, narrow work to justified adaptive tasks, improve the coordination policy, and defer expanded coverage until quality and delivery economics are demonstrated.
+- Preserve the useful Sounding diagnostic, page-judge, and export tools while validating the additional swarm layer. A simulation remains labeled until operational behavior is verified.
