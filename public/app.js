@@ -13,6 +13,8 @@ const state = {
   missionSubmitting: false,
   demoLaunching: false,
   pendingResultScroll: false,
+  editingProjectId: null,
+  projectSubmitting: false,
 };
 
 const els = {
@@ -65,6 +67,11 @@ const els = {
   findingsPanel: document.querySelector(".findings-panel"),
   passageTest: document.querySelector("#passage-test"),
   appShell: document.querySelector(".app-shell"),
+  editBrand: document.querySelector("#edit-brand"),
+  cancelBrandEdit: document.querySelector("#cancel-brand-edit"),
+  saveBrand: document.querySelector("#save-brand"),
+  brandFormTitle: document.querySelector("#brand-form-title"),
+  brandFormHelp: document.querySelector("#brand-form-help"),
 };
 
 function text(value, fallback = "") {
@@ -208,6 +215,7 @@ function activeProject() {
 }
 
 function setActiveProject(projectId) {
+  if (state.editingProjectId && state.editingProjectId !== projectId) cancelBrandEdit();
   if (state.activeMission && state.activeMission.project_id !== projectId) {
     stopPolling();
     state.activeMission = null;
@@ -248,6 +256,7 @@ function renderCapabilities() {
 
 function renderProjects() {
   els.projectList.replaceChildren();
+  els.editBrand.disabled = !activeProject() || state.projectSubmitting;
   if (!state.projects.length) {
     els.projectList.className = "list-stack empty";
     els.projectList.textContent = "No projects yet. Create one from the form above.";
@@ -378,7 +387,7 @@ function preparePassageTest() {
 function renderResultSummary(mission) {
   els.resultSummary.replaceChildren();
   if (!mission) return;
-  const project = state.projects.find((item) => item.id === mission.project_id);
+  const project = mission.project_snapshot || state.projects.find((item) => item.id === mission.project_id);
   const brand = project ? project.brand : "The studied brand";
   const answers = mission.answers || [];
   const answer = answers[0];
@@ -816,32 +825,91 @@ function stopPolling() {
   state.pollTimer = null;
 }
 
+function normalizedProjectDomain(value) {
+  try {
+    const url = new URL(value.includes("://") ? value : "https://" + value);
+    return url.hostname.toLowerCase().replace(/\.$/, "").replace(/^www\./, "") + (url.port ? ":" + url.port : "");
+  } catch {
+    return value.trim().toLowerCase();
+  }
+}
+
+function cancelBrandEdit() {
+  state.editingProjectId = null;
+  els.projectForm.reset();
+  els.brandFormTitle.textContent = "Add a new brand";
+  els.brandFormHelp.textContent = "This form adds a new brand. To change a saved entry, select it below and choose Edit selected brand.";
+  els.saveBrand.textContent = "Save brand";
+  els.cancelBrandEdit.hidden = true;
+}
+
+function editProject(project, proposed = {}) {
+  setActiveProject(project.id);
+  state.editingProjectId = project.id;
+  const values = { ...project, ...proposed };
+  document.querySelector("#project-name").value = values.name;
+  document.querySelector("#project-brand").value = values.brand;
+  document.querySelector("#project-domain").value = values.domain;
+  document.querySelector("#project-scenario").value = values.scenario;
+  els.brandFormTitle.textContent = "Editing " + project.brand;
+  els.brandFormHelp.textContent = "Save changes updates this entry. Its existing research keeps the brand details used when it ran.";
+  els.saveBrand.textContent = "Save changes";
+  els.cancelBrandEdit.hidden = false;
+  els.brandSetup.open = true;
+  els.brandSetup.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
 async function handleProjectSubmit(event) {
   event.preventDefault();
+  if (state.projectSubmitting) return;
   const body = {
     name: document.querySelector("#project-name").value.trim() || document.querySelector("#project-brand").value.trim(),
     brand: document.querySelector("#project-brand").value.trim(),
     domain: document.querySelector("#project-domain").value.trim(),
     scenario: document.querySelector("#project-scenario").value,
   };
-  setBusy(els.projectForm.querySelector("button"), true, "Creating");
+  const editingId = state.editingProjectId;
+  if (!editingId) {
+    const matching = state.projects.filter((project) => project.brand.toLowerCase() === body.brand.toLowerCase()
+      && normalizedProjectDomain(project.domain) === normalizedProjectDomain(body.domain));
+    const sameType = matching.find((project) => project.scenario === body.scenario);
+    if (sameType) {
+      setActiveProject(sameType.id);
+      cancelBrandEdit();
+      els.brandSetup.open = false;
+      toast("Selected the existing " + sameType.brand + " entry. Use Edit selected brand to change it.", "good");
+      return;
+    }
+    if (matching.length) {
+      editProject(matching[0], body);
+      toast(body.brand + " is already saved. Review the changes, then choose Save changes.");
+      return;
+    }
+  }
+  state.projectSubmitting = true;
+  els.editBrand.disabled = true;
+  els.cancelBrandEdit.disabled = true;
+  setBusy(els.saveBrand, true, "Saving…");
   try {
-    const project = await api("/api/projects", { method: "POST", body });
+    const project = await api(editingId ? "/api/projects/" + encodeURIComponent(editingId) : "/api/projects", { method: "POST", body });
     state.projects = [project, ...state.projects.filter((item) => item.id !== project.id)];
-    state.missionsByProject.set(project.id, []);
+    if (!state.missionsByProject.has(project.id)) state.missionsByProject.set(project.id, []);
     setActiveProject(project.id);
-    els.projectForm.reset();
+    cancelBrandEdit();
     els.brandSetup.open = false;
     renderProjects();
     renderMissionList();
     updateLaunchState();
     updateModeLabel();
     els.missionIntent.focus();
-    toast("Brand saved. Enter a buyer question, then choose Demo or Live research.", "good");
+    toast(editingId ? "Changes saved to " + project.brand + ". Existing research is preserved." : "Brand saved. Enter a buyer question, then choose Demo or Live research.", "good");
   } catch (error) {
     toast(error.message, "bad");
   } finally {
-    setBusy(els.projectForm.querySelector("button"), false, "Save brand");
+    state.projectSubmitting = false;
+    els.cancelBrandEdit.disabled = false;
+    setBusy(els.saveBrand, false, state.editingProjectId ? "Save changes" : "Save brand");
+    renderProjects();
   }
 }
 
@@ -1001,6 +1069,11 @@ async function handleConfig(event) {
 }
 
 function bindEvents() {
+  els.editBrand.addEventListener("click", () => {
+    const project = activeProject();
+    if (project) editProject(project);
+  });
+  els.cancelBrandEdit.addEventListener("click", cancelBrandEdit);
   els.tryExample.addEventListener("click", tryExample);
   els.useMyBrand.addEventListener("click", () => {
     const savedBrand = state.projects.find((project) => !project.domain.endsWith(".example"));

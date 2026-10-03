@@ -34,6 +34,8 @@ GET /api/bootstrap ->
 POST /api/config {openai_api_key: string} -> {openai_configured: bool}
 Key is process-memory only; never persist, return, export, or log it.
 POST /api/projects {name, brand, domain, scenario:"software"|"product"|"local"} -> Project
+Repeated matching brand/normalized website creation reuses the saved ID; a conflicting scenario requires an explicit edit.
+POST /api/projects/:id {name, brand, domain, scenario} -> updated Project with the same ID
 GET /api/projects -> [Project]
 GET /api/projects/:id/missions -> [Mission]
 POST /api/missions {project_id, intent, mode:"sandbox"|"live", max_calls:8,
@@ -47,6 +49,7 @@ GET /api/health -> {ok:true}
 
 Project: {id,name,brand,domain,scenario,created_at}
 Mission: {id,project_id,intent,mode,status,created_at,updated_at,
+ project_snapshot:{id,name,brand,domain,scenario,created_at},
  stopping_reason,error?,tasks:[],events:[],answers:[],sources:[],findings:[],
  budget:{max_calls,calls,max_seconds,elapsed_seconds,max_cost_usd,
  reserved_usd,estimated_usd,billed_usd:null}, decision:null|{status,note,recorded_at},
@@ -67,6 +70,7 @@ Forge: {id,status:"running"|"completed"|"failed",candidate,baseline_answer,
  delta,mode:"rehearsal"|"api-controlled",conditions,error?}
 
 The backend may add fields, but cannot rename these without coordinating.
+Editing a project preserves the original project snapshot on old missions, including legacy records backfilled before the edit. Research, source ownership, Forge, and exports use that snapshot.
 
 ## Acceptance
 1. Create and persist projects; use three fictional, non-medical rehearsal scenarios.

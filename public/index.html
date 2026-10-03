@@ -50,8 +50,8 @@
           </div>
 
           <details id="brand-setup" class="setup-details">
-            <summary>Add your brand</summary>
-            <p class="help-text">Enter the company or product you want to study. Live research requires an OpenAI API key.</p>
+            <summary id="brand-form-title">Add a new brand</summary>
+            <p id="brand-form-help" class="help-text">This form adds a new brand. To change a saved entry, select it below and choose Edit selected brand.</p>
           <form id="project-form" class="project-form">
             <input id="project-name" name="name" type="hidden" />
             <label>
@@ -70,9 +70,13 @@
                 <option value="local">Local service</option>
               </select>
             </label>
-            <button class="button button-primary" type="submit">Save brand</button>
+            <div class="form-actions">
+              <button id="save-brand" class="button button-primary" type="submit">Save brand</button>
+              <button id="cancel-brand-edit" class="button button-secondary" type="button" hidden>Cancel edit</button>
+            </div>
           </form>
           </details>
+          <button id="edit-brand" class="button button-secondary" type="button" disabled>Edit selected brand</button>
           <p class="help-text">Select a saved brand below. Names ending in “Demo” are fictional examples.</p>
 
           <div id="project-list" class="list-stack" aria-live="polite"></div>

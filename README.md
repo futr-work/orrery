@@ -28,6 +28,13 @@ ask, such as “What are the best car insurance comparison websites?” Connect 
 existing OpenAI API key, select **Live research**, then click **Research this question**.
 Demo mode uses fictional evidence even when your own brand is selected.
 
+To update a saved brand, select it and click **Edit selected brand**, change the
+fields, then click **Save changes**. **Add a new brand** is a separate action.
+Repeated submissions for the same brand and website reuse the existing entry;
+a different business type requires an explicit edit. Old research retains the
+brand, website and business type from when it ran, including in exports and Forge.
+Previously created duplicate records remain available with their research.
+
 To try a content change, click **Test a better passage**, write a factual paragraph,
 then click **Compare before and after**. This tests the passage against fixed
 evidence; it does not publish anything. Research limits and the task history are
