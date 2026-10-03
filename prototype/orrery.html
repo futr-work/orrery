@@ -1,0 +1,1034 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Orrery — offensive answer-engine reconnaissance</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500;6..72,600&family=Outfit:wght@300;400;500;600&display=swap" rel="stylesheet" />
+<style>
+  :root {
+    --bg: #0e0d0b;
+    --bg-2: #161410;
+    --bg-3: #1e1b16;
+    --line: #2c2822;
+    --line-2: #3a342c;
+    --ink: #f3efe6;
+    --muted: #9a9186;
+    --faint: #6e675e;
+    --acid: #e2ff57;
+    --acid-dim: #c6de3a;
+    --erased: #ff5a32;
+    --held: #8dffc1;
+    --partial: #f0c14a;
+    --paper: #f4efe4;
+    --shadow: 0 24px 60px rgba(0,0,0,.35);
+    --serif: "Newsreader", Georgia, serif;
+    --sans: "Outfit", "Avenir Next", sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); }
+  body {
+    font-family: var(--sans);
+    font-weight: 400;
+    min-height: 100vh;
+    letter-spacing: 0.01em;
+  }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  ::selection { background: var(--acid); color: #16140f; }
+
+  .top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 22px;
+    border-bottom: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    background: rgba(14,13,11,.9);
+    backdrop-filter: blur(10px);
+    z-index: 5;
+  }
+  .brand {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+  }
+  .mark {
+    font-family: var(--serif);
+    font-size: 22px;
+    letter-spacing: -0.03em;
+    font-weight: 500;
+  }
+  .mark i { font-style: italic; color: var(--acid); }
+  .brand small {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--faint);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .top-meta {
+    display: flex;
+    gap: 18px;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .pulse {
+    width: 7px; height: 7px; border-radius: 50%;
+    background: var(--acid);
+    box-shadow: 0 0 0 0 rgba(226,255,87,.6);
+    animation: ping 2.4s infinite;
+    display: inline-block;
+    margin-right: 6px;
+  }
+  @keyframes ping {
+    0% { box-shadow: 0 0 0 0 rgba(226,255,87,.55); }
+    70% { box-shadow: 0 0 0 8px rgba(226,255,87,0); }
+    100% { box-shadow: 0 0 0 0 rgba(226,255,87,0); }
+  }
+
+  .manifesto {
+    display: grid;
+    grid-template-columns: 1.4fr .8fr;
+    gap: 28px;
+    padding: 28px 22px 8px;
+    align-items: end;
+  }
+  h1 {
+    font-family: var(--serif);
+    font-weight: 500;
+    font-size: clamp(34px, 4.6vw, 58px);
+    line-height: 0.96;
+    letter-spacing: -0.03em;
+    margin: 0;
+  }
+  h1 em { font-style: italic; color: var(--acid); }
+  .dek {
+    color: var(--muted);
+    font-size: 15px;
+    line-height: 1.45;
+    max-width: 46ch;
+    margin: 12px 0 0;
+  }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+    margin: 0;
+  }
+  .stat {
+    border-top: 1px solid var(--line-2);
+    padding-top: 8px;
+  }
+  .stat b {
+    display: block;
+    font-family: var(--serif);
+    font-size: 28px;
+    font-weight: 500;
+    letter-spacing: -0.03em;
+  }
+  .stat span {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--faint);
+  }
+
+  .mission {
+    margin: 18px 22px;
+    border: 1px solid var(--line);
+    background: var(--bg-2);
+    display: grid;
+    grid-template-columns: 1.1fr 1fr 1.6fr auto;
+    gap: 0;
+  }
+  .field {
+    padding: 12px 14px 14px;
+    border-right: 1px solid var(--line);
+    min-width: 0;
+  }
+  .field label {
+    display: block;
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--faint);
+    margin-bottom: 6px;
+  }
+  .field input, .field select {
+    width: 100%;
+    background: transparent;
+    border: 0;
+    outline: none;
+    font-size: 15px;
+    padding: 0;
+  }
+  .field select { background: transparent; }
+  .launch {
+    border: 0;
+    background: var(--acid);
+    color: #16140f;
+    padding: 0 22px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    font-size: 13px;
+    min-width: 168px;
+  }
+  .launch:hover { background: #efff8a; }
+  .launch:disabled { opacity: .55; cursor: progress; }
+  .presets {
+    display: flex;
+    gap: 8px;
+    padding: 0 22px 14px;
+    flex-wrap: wrap;
+  }
+  .chip {
+    border: 1px solid var(--line-2);
+    background: transparent;
+    color: var(--muted);
+    padding: 5px 10px;
+    font-size: 12px;
+    border-radius: 99px;
+  }
+  .chip:hover, .chip.on { color: var(--ink); border-color: var(--acid-dim); }
+
+  .workspace {
+    display: grid;
+    grid-template-columns: 340px 1fr 380px;
+    gap: 14px;
+    padding: 0 22px 28px;
+    align-items: start;
+  }
+  .panel {
+    border: 1px solid var(--line);
+    background: var(--bg-2);
+    min-height: 560px;
+  }
+  .panel head, .ph {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--line);
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--faint);
+  }
+  .orrery-wrap { position: relative; height: 340px; }
+  svg.sky { width: 100%; height: 100%; display: block; }
+  .log {
+    height: 218px;
+    overflow: auto;
+    padding: 10px 12px 14px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: #c9c1b4;
+  }
+  .log .t { color: var(--faint); margin-right: 8px; }
+  .log .ok { color: var(--held); }
+  .log .bad { color: var(--erased); }
+  .log .mid { color: var(--partial); }
+  .log .dim { color: var(--faint); }
+
+  .findings { padding: 6px; display: flex; flex-direction: column; gap: 6px; }
+  .finding {
+    text-align: left;
+    width: 100%;
+    border: 1px solid transparent;
+    background: var(--bg-3);
+    padding: 10px 10px 11px;
+    display: grid;
+    grid-template-columns: 74px 1fr auto;
+    gap: 8px;
+    align-items: start;
+  }
+  .finding:hover { border-color: var(--line-2); }
+  .finding.on { border-color: var(--acid-dim); background: #232016; }
+  .badge {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    padding: 3px 0;
+  }
+  .badge.erased { color: var(--erased); }
+  .badge.partial { color: var(--partial); }
+  .badge.held { color: var(--held); }
+  .finding h3 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 500;
+    letter-spacing: 0;
+    line-height: 1.3;
+  }
+  .finding p {
+    margin: 3px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.35;
+  }
+  .eng {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--faint);
+    letter-spacing: 0.04em;
+  }
+
+  .inspector { padding: 14px 14px 18px; }
+  .inspector h2 {
+    font-family: var(--serif);
+    font-weight: 500;
+    font-size: 26px;
+    letter-spacing: -0.03em;
+    margin: 6px 0 4px;
+    line-height: 1.05;
+  }
+  .kicker {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--acid-dim);
+  }
+  .quote {
+    margin: 12px 0;
+    padding: 10px 12px;
+    border-left: 2px solid var(--erased);
+    color: #ddd6ca;
+    font-family: var(--serif);
+    font-size: 16px;
+    line-height: 1.35;
+  }
+  .chain {
+    display: flex;
+    flex-direction: column;
+    margin: 8px 0 14px;
+  }
+  .step {
+    display: grid;
+    grid-template-columns: 92px 1fr;
+    gap: 8px;
+    padding: 7px 0;
+    border-top: 1px solid var(--line);
+    font-size: 13px;
+  }
+  .step b {
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 500;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--faint);
+    padding-top: 3px;
+  }
+  .step.break { background: rgba(255,90,50,.06); margin: 0 -14px; padding: 7px 14px; }
+  .forge, .disp {
+    margin-top: 12px;
+    border: 1px solid var(--line);
+    padding: 10px 12px;
+    background: #12110e;
+  }
+  .forge h4, .disp h4 {
+    margin: 0 0 6px;
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--acid-dim);
+    font-weight: 500;
+  }
+  .disp h4 { color: var(--erased); }
+  .forge p, .disp p { margin: 0; font-size: 13px; line-height: 1.45; color: #ddd6ca; }
+  .delta {
+    margin-top: 8px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--held);
+  }
+  .empty {
+    color: var(--muted);
+    padding: 20px 8px;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+
+  .method {
+    padding: 6px 22px 40px;
+    display: grid;
+    grid-template-columns: 1.2fr 1fr 1fr 1fr;
+    gap: 18px;
+  }
+  .method h3 {
+    font-family: var(--serif);
+    font-weight: 500;
+    font-size: 22px;
+    margin: 0 0 8px;
+    letter-spacing: -0.02em;
+  }
+  .method p { margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.45; }
+  .method .n {
+    font-family: var(--mono);
+    font-size: 10px;
+    letter-spacing: 0.14em;
+    color: var(--acid);
+  }
+  footer {
+    border-top: 1px solid var(--line);
+    padding: 14px 22px 22px;
+    color: var(--faint);
+    font-family: var(--mono);
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 1100px) {
+    .manifesto, .mission, .workspace, .method { grid-template-columns: 1fr; }
+    .mission { grid-template-columns: 1fr; }
+    .field { border-right: 0; border-bottom: 1px solid var(--line); }
+    .launch { min-height: 52px; }
+    .panel { min-height: 0; }
+    .workspace { padding-bottom: 18px; }
+  }
+</style>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <div class="mark">Orr<i>ery</i></div>
+      <small>Offensive AEO</small>
+    </div>
+    <div class="top-meta">
+      <span><i class="pulse"></i>Rehearsal corpus</span>
+      <span>Hyperquery</span>
+      <span>0 checklist scores</span>
+    </div>
+  </header>
+
+  <section class="manifesto">
+    <div>
+      <h1>The answer engine is already here.<br>It is answering <em>without you.</em></h1>
+      <p class="dek">Rank trackers count blue links. Buyers don’t click them. They ask, and an engine writes a sentence. If you are not in that sentence, you are not in the deal. Orrery runs the question the way the engines do, and keeps only the chain that erased you.</p>
+    </div>
+    <div class="stats" id="stats">
+      <div class="stat"><b id="s-agents">64</b><span>Fan-out queries</span></div>
+      <div class="stat"><b id="s-erased">5</b><span>Erasure chains</span></div>
+      <div class="stat"><b id="s-fast">11s</b><span>Fastest erasure</span></div>
+    </div>
+  </section>
+
+  <form class="mission" id="mission">
+    <div class="field">
+      <label>Brand</label>
+      <input id="brand" value="Northline" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label>Category</label>
+      <select id="category">
+        <option value="saas">B2B software</option>
+        <option value="consumer">Consumer brand</option>
+        <option value="local">Local service</option>
+      </select>
+    </div>
+    <div class="field">
+      <label>Buyer intent</label>
+      <input id="intent" value="What observability platform should a 40-person platform team buy?" autocomplete="off" />
+    </div>
+    <button class="launch" id="launch" type="submit">Launch Hyperquery</button>
+  </form>
+  <div class="presets">
+    <button class="chip on" type="button" data-preset="northline">Northline · observability</button>
+    <button class="chip" type="button" data-preset="sable">Sable Soap · barrier repair</button>
+    <button class="chip" type="button" data-preset="harbor">Harbor & Pine · Austin accounting</button>
+  </div>
+
+  <main class="workspace">
+    <section class="panel">
+      <div class="ph"><span>Instrument</span><span id="phase">Idle</span></div>
+      <div class="orrery-wrap">
+        <svg class="sky" viewBox="0 0 340 340" id="sky" aria-hidden="true"></svg>
+      </div>
+      <div class="log" id="log"></div>
+    </section>
+
+    <section class="panel">
+      <div class="ph"><span>Erasure chains</span><span id="count-label">Select a chain</span></div>
+      <div class="findings" id="findings"></div>
+    </section>
+
+    <section class="panel">
+      <div class="ph"><span>Replay</span><span>Sandbox forge</span></div>
+      <div class="inspector" id="inspector">
+        <p class="empty">A Hyperquery does not return a score. It returns the sentence an engine wrote, the passage it lifted, and the break in the chain. Launch one, or open the rehearsal already loaded.</p>
+      </div>
+    </section>
+  </main>
+
+  <section class="method">
+    <div>
+      <div class="n">00 — Why this is not a rank tracker</div>
+      <h3>Paths out of the answer, not positions in a list.</h3>
+      <p>Armadin’s move in security was to stop auditing controls and start running the attacker. Orrery stops auditing keywords. A buyer-agent asks, six engines answer, and the only finding kept is a validated chain: fan-out, retrieval, synthesis, citation, break.</p>
+    </div>
+    <div>
+      <div class="n">01 — Fan-out</div>
+      <h3>One intent, a swarm of asks.</h3>
+      <p>Engines rewrite the question before they search. Google calls it query fan-out. A single buying intent becomes comparison, objection, migration, and “is X any good” follow-ups. You can win the first turn and vanish on the second.</p>
+    </div>
+    <div>
+      <div class="n">02 — Retrieval</div>
+      <h3>Passages, not pages.</h3>
+      <p>Citation is attached to a liftable passage. Perplexity is citation-heavy. ChatGPT will name you and cite someone else. AI Overviews lean on retailers and threads. Gemini leans on earned media. Same brand, six different erasures.</p>
+    </div>
+    <div>
+      <div class="n">03 — Forge</div>
+      <h3>A counterfactual, not advice.</h3>
+      <p>The forge does not say “add FAQ schema.” It writes the passage that would have changed this answer, replays the same agent against a sandbox corpus, and shows the delta. A displacement probe shows the rival passage that takes your slot.</p>
+    </div>
+  </section>
+  <footer>
+    <span>Orrery rehearsal · findings are simulated on a sandbox corpus with production-shaped chains</span>
+    <span>No page score is computed. None would be believed.</span>
+  </footer>
+
+<script>
+const ENGINES = [
+  { id: "chatgpt", name: "ChatGPT", note: "Names brands in prose, cites a different URL." },
+  { id: "perplexity", name: "Perplexity", note: "Citation-heavy. Absent from the retrieved slice means absent from the answer." },
+  { id: "aio", name: "AI Overviews", note: "Fan-out over Google’s index. Retailers and threads take slots brand.com expects." },
+  { id: "gemini", name: "Gemini", note: "Leans on earned media. A brand site alone rarely holds the claim." },
+  { id: "claude", name: "Claude", note: "Hedging synthesizer. Will describe the category and refuse the shortlist." },
+  { id: "copilot", name: "Copilot", note: "Bing-indexed. A Google-strong URL can still be missing here." }
+];
+
+const PRESETS = {
+  northline: {
+    brand: "Northline",
+    category: "saas",
+    intent: "What observability platform should a 40-person platform team buy?"
+  },
+  sable: {
+    brand: "Sable Soap",
+    category: "consumer",
+    intent: "Best fragrance-free moisturizer for a damaged skin barrier?"
+  },
+  harbor: {
+    brand: "Harbor & Pine",
+    category: "local",
+    intent: "Who is a good accountant in Austin for a 12-person agency?"
+  }
+};
+
+const sky = document.getElementById("sky");
+const logEl = document.getElementById("log");
+const findingsEl = document.getElementById("findings");
+const inspector = document.getElementById("inspector");
+const phaseEl = document.getElementById("phase");
+const launchBtn = document.getElementById("launch");
+
+function hash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+function pick(seed, arr) {
+  return arr[seed % arr.length];
+}
+
+function drawSky(activeId) {
+  const cx = 170, cy = 168, rx = 118, ry = 108;
+  let rings = "";
+  rings += `<ellipse cx="${cx}" cy="${cy}" rx="${rx}" ry="${ry}" fill="none" stroke="#2c2822" />`;
+  rings += `<ellipse cx="${cx}" cy="${cy}" rx="74" ry="68" fill="none" stroke="#241f1a" />`;
+  rings += `<circle cx="${cx}" cy="${cy}" r="28" fill="#1a1814" stroke="#e2ff57" stroke-width="1" />`;
+  rings += `<text x="${cx}" y="${cy + 4}" text-anchor="middle" fill="#e2ff57" font-family="IBM Plex Mono" font-size="8" letter-spacing="1">INTENT</text>`;
+  ENGINES.forEach((e, i) => {
+    const a = (-Math.PI / 2) + (i / ENGINES.length) * Math.PI * 2;
+    const x = cx + Math.cos(a) * rx;
+    const y = cy + Math.sin(a) * ry;
+    const on = activeId === e.id;
+    const stroke = on ? "#e2ff57" : "#3a342c";
+    const fill = on ? "#2a2818" : "#14120f";
+    rings += `<line x1="${cx}" y1="${cy}" x2="${x}" y2="${y}" stroke="${on ? "#3d4a18" : "#241f1a"}" />`;
+    rings += `<g class="node" data-engine="${e.id}">`;
+    rings += `<circle cx="${x}" cy="${y}" r="${on ? 16 : 13}" fill="${fill}" stroke="${stroke}" />`;
+    rings += `<text x="${x}" y="${y + 28}" text-anchor="middle" fill="${on ? "#f3efe6" : "#6e675e"}" font-family="Outfit" font-size="9">${e.name}</text>`;
+    rings += `</g>`;
+  });
+  sky.innerHTML = rings;
+}
+drawSky(null);
+
+function log(line, cls) {
+  const row = document.createElement("div");
+  const t = new Date();
+  const stamp = [t.getMinutes(), t.getSeconds()].map(n => String(n).padStart(2, "0")).join(":") + "." + String(t.getMilliseconds()).slice(0, 1);
+  row.innerHTML = `<span class="t">${stamp}</span><span class="${cls || ""}">${line}</span>`;
+  logEl.appendChild(row);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function rivals(category, brand) {
+  if (category === "consumer") return ["The Ordinary", "CeraVe", "Dieux", "a Byrdie roundup", "a Reddit thread"];
+  if (category === "local") return ["a Yelp top-10", "Bench", "a 2022 Austin Monthly list", "Gusto’s partner page"];
+  return ["Datadog", "Grafana", "Honeycomb", "a G2 category page", "a 2024 comparison listicle"];
+}
+
+function buildFindings(brand, category, intent) {
+  const seed = hash(brand + "|" + category + "|" + intent);
+  const r = rivals(category, brand);
+  const short = intent.replace(/\?$/, "");
+  const pages = {
+    saas: [`${brand.toLowerCase().replace(/\s+/g, "")}.com/docs/tracing`, `${brand.toLowerCase().replace(/\s+/g, "")}.com/blog/why-we-built-it`, "g2.com/categories/observability", "reddit.com/r/devops"],
+    consumer: [`${brand.toLowerCase().replace(/\s+/g, "")}.com/products/barrier`, "byrdie.com/best-moisturizers", "reddit.com/r/skincareaddiction", "incidecoder.com"],
+    local: [`${brand.toLowerCase().replace(/\s+/g, "")}.com`, "yelp.com/austin-accountants", "austinmonthly.com/best-of-2022", "maps.google.com"]
+  }[category];
+
+  const bank = {
+    saas: [
+      {
+        engine: "perplexity",
+        status: "erased",
+        title: "Not in the retrieved slice",
+        break: "Retrieval",
+        query: short,
+        rewrite: "best observability tools for a platform team of 30-50, OpenTelemetry, pricing",
+        quote: `${r[0]}, ${r[1]} and ${r[2]} are the three names repeated across docs and comparison pages. ${brand} is not among the sources retrieved.`,
+        chain: [
+          ["Fan-out", "Split into pricing, OTel support, and on-call load."],
+          ["Rewrite", "best observability tools platform team 30-50 OpenTelemetry"],
+          ["Retrieved", `${r[3]}, ${r[0]} docs, ${r[1]} docs. ${brand}.com not in the nine passages.`],
+          ["Break", "No passage, no citation, no name. The brand is not refused. It is missing."]
+        ],
+        forge: `A 120-word passage on the docs index that answers the fan-out in the engine’s words: team size, OTel, price band, and what you do not do. Sandbox replay put ${brand} in the source list and in the second sentence.`,
+        delta: "Sandbox: absent → cited, named second.",
+        displacement: `A single comparison URL already occupies the slot. It names ${r[0]} and ${r[2]} in the first 80 words and never has to mention you.`
+      },
+      {
+        engine: "chatgpt",
+        status: "partial",
+        title: "Named, then cited elsewhere",
+        break: "Citation attachment",
+        query: `Is ${brand} worth it versus ${r[0]}?`,
+        rewrite: `${brand} review reliability pricing vs ${r[0]}`,
+        quote: `“${brand} comes up with teams who want tracing without a second vendor.” The citation under that sentence is ${r[3]}, not you.`,
+        chain: [
+          ["Fan-out", "Comparison follow-up, the turn that actually decides."],
+          ["Synthesis", `${brand} is mentioned from memory of the category.`],
+          ["Citation", `Link attached to ${r[3]}, which lists twelve vendors.`],
+          ["Break", "Mention without citation. The click, if any, leaves."]
+        ],
+        forge: `An extractable comparison block — three rows, your price, your limit, dated this quarter — gave the model a passage it could hang the sentence on. Sandbox citation flipped to the brand URL.`,
+        delta: "Sandbox: mentioned, uncited → cited on the claim.",
+        displacement: `${r[3]} wins because it is a table the model can lift. Prose about your mission does not lift.`
+      },
+      {
+        engine: "aio",
+        status: "erased",
+        title: "Thread took the slot",
+        break: "Re-rank",
+        query: `what are people using instead of ${r[0]}`,
+        rewrite: "observability alternatives reddit platform team",
+        quote: `The overview cites a thread and ${r[3]}. ${brand} has a paragraph on page two of the same thread. It is not lifted.`,
+        chain: [
+          ["Fan-out", "Google splits the buy into alternatives, complaints, pricing."],
+          ["Retrieved", "Thread, listicle, docs. Your blog is candidate 11."],
+          ["Re-rank", "Fresh UGC outranks the undated product page."],
+          ["Break", "Retrieved, not cited. Candidate is not a citation."]
+        ],
+        forge: `A dated answer to the exact complaint in the thread, on a URL that already ranks, moved ${brand} into the overview’s third link.`,
+        delta: "Sandbox: candidate 11 → cited third.",
+        displacement: "The thread is the source of record. Engines trust a complaint with replies over a feature page."
+      },
+      {
+        engine: "gemini",
+        status: "erased",
+        title: "No earned corroboration",
+        break: "Authority",
+        query: short,
+        rewrite: "independent reviews observability platform teams",
+        quote: `Gemini cites two reviews and a conference write-up. ${brand} is “a vendor in the space” with no source attached.`,
+        chain: [
+          ["Fan-out", "Independent confirmation is its own sub-query."],
+          ["Retrieved", "Press and a podcast. No brand passage is treated as evidence."],
+          ["Break", "The claim exists only on the claimer’s site."]
+        ],
+        forge: `One specific third-party paragraph — a customer named, a before/after, a date — was enough for Gemini to attach ${brand} to the recommendation.`,
+        delta: "Sandbox: generic vendor → recommended with a source.",
+        displacement: `${r[2]} has a review with a number in the first sentence. That number is the citation.`
+      },
+      {
+        engine: "claude",
+        status: "partial",
+        title: "Hedged out of the shortlist",
+        break: "Synthesis",
+        query: `Should we migrate to ${brand}?`,
+        rewrite: "risks of switching observability vendors",
+        quote: `“I can’t recommend a vendor. Teams in this position often look at ${r[0]} or ${r[1]}.” You are the subject of the question and not in the answer.`,
+        chain: [
+          ["Turn 2", "Buyer asks for a decision. Model retreats to safe names."],
+          ["Break", "Won the definition, lost the recommendation."]
+        ],
+        forge: `A migration note with a scoped claim — who it is not for, how long cutover takes — reduced the hedge. Sandbox named ${brand} as the fit for the stated team size.`,
+        delta: "Sandbox: hedged away → conditional recommendation.",
+        displacement: "Safe names are the ones with the most retrievable caveats. Silence reads as risk."
+      },
+      {
+        engine: "copilot",
+        status: "erased",
+        title: "Missing from the other index",
+        break: "Corpus",
+        query: short,
+        rewrite: short,
+        quote: `Copilot answers from Bing’s slice. ${brand}’s strongest page is absent. ${r[4]} is the whole answer.`,
+        chain: [
+          ["Index", "Google-visible is not Bing-visible."],
+          ["Break", "Different corpus, same buyer, total erasure."]
+        ],
+        forge: `Indexing the comparison passage, not the homepage, put ${brand} in Copilot’s source row.`,
+        delta: "Sandbox: corpus miss → one source slot.",
+        displacement: `${r[4]} is old and still winning, because it is the page the other index has.`
+      }
+    ],
+    consumer: [
+      {
+        engine: "aio",
+        status: "erased",
+        title: "Retailer and a thread",
+        break: "Re-rank",
+        query: short,
+        rewrite: "fragrance free moisturizer damaged barrier dermatologist",
+        quote: `The overview cites ${r[1]}, ${r[3]} and a routine thread. ${brand} is not a link. A commenter mentions it once, unsourced.`,
+        chain: [
+          ["Fan-out", "Ingredient, derm, routine, ‘does it pill’."],
+          ["Retrieved", "Retailer PDPs and UGC. Brand journal is candidate 8."],
+          ["Break", "AI Overviews give the slot to a page that already sells."]
+        ],
+        forge: `A passage that leads with the ingredient percentages and the barrier claim, in the words of the fan-out, took the third link from the thread.`,
+        delta: "Sandbox: absent → third citation.",
+        displacement: `${r[1]} wins on a table of ceramides. Your story does not extract.`
+      },
+      {
+        engine: "perplexity",
+        status: "partial",
+        title: "Cited for a claim you don’t make",
+        break: "Synthesis",
+        query: `Is ${brand} fungal-acne safe?`,
+        rewrite: `${brand} ingredients malassezia`,
+        quote: `Perplexity cites your product page and then says the community is split. The split is one unreplied comment.`,
+        chain: [
+          ["Retrieved", "Your PDP plus a two-year thread."],
+          ["Break", "Cited, then contradicted by a weaker source treated as equal."]
+        ],
+        forge: `A plain INCI block and a one-line malassezia note removed the contradiction in the sandbox replay.`,
+        delta: "Sandbox: cited-and-hedged → cited as the answer.",
+        displacement: "An unanswered comment is enough to split the answer."
+      },
+      {
+        engine: "chatgpt",
+        status: "erased",
+        title: "Category names, not yours",
+        break: "Memory",
+        query: short,
+        rewrite: "best barrier repair moisturizer fragrance free",
+        quote: `“People usually reach for ${r[1]} or ${r[0]}.” ${brand} is not in the model’s shortlist and not in the citations.`,
+        chain: [
+          ["Memory", "High-frequency names fill the sentence before retrieval."],
+          ["Retrieval", "Search confirms the familiar names."],
+          ["Break", "You needed to be a name before you could be a source."]
+        ],
+        forge: `Two extractable reviews using the brand name next to the job-to-be-done were enough for the sandbox to add ${brand} as the third option.`,
+        delta: "Sandbox: not in shortlist → third name, cited.",
+        displacement: `${r[0]} is a reflex. Reflexes are retrieved first.`
+      },
+      {
+        engine: "gemini",
+        status: "erased",
+        title: "No editor has said it",
+        break: "Earned media",
+        query: short,
+        rewrite: "best barrier moisturizer reviews",
+        quote: `Gemini’s answer is a magazine sentence. ${brand} has no magazine sentence to lift.`,
+        chain: [
+          ["Retrieved", `${r[3]} and a derm clinic page.`],
+          ["Break", "Brand.com is not accepted as the review of itself."]
+        ],
+        forge: `A 90-word editor’s note on a title Gemini already cites — not a new blog — flipped the recommendation.`,
+        delta: "Sandbox: unseen → recommended via earned line.",
+        displacement: "The magazine already has a slot. You are not in its paragraph."
+      },
+      {
+        engine: "claude",
+        status: "held",
+        title: "Held, on the ingredient question",
+        break: "None",
+        query: `What is in ${brand}?`,
+        rewrite: `${brand} ingredients`,
+        quote: `Claude quotes the INCI from your page and does not wander. This is the one chain you hold.`,
+        chain: [
+          ["Retrieved", "Your product page, first screen."],
+          ["Held", "The question was a fact you had already written plainly."]
+        ],
+        forge: `Nothing to forge. The hold is the pattern: a direct question, a first-screen answer, a citation that matches the sentence.`,
+        delta: "No delta. This is the control.",
+        displacement: "A hold is fragile. The next turn leaves the ingredient list and you lose it."
+      },
+      {
+        engine: "copilot",
+        status: "partial",
+        title: "Shopping module, wrong variant",
+        break: "Entity",
+        query: short,
+        rewrite: `${brand} moisturizer buy`,
+        quote: `Copilot surfaces a retailer listing for a scented variant you discontinued. The entity is merged.`,
+        chain: [
+          ["Entity", "Two SKUs collapsed."],
+          ["Break", "Cited as yourself, describing someone you no longer are."]
+        ],
+        forge: `A same-as statement and a discontinued flag on the old SKU split the entity in the sandbox.`,
+        delta: "Sandbox: wrong variant → current SKU cited.",
+        displacement: "The dead SKU still has the inbound links."
+      }
+    ],
+    local: [
+      {
+        engine: "aio",
+        status: "erased",
+        title: "A 2022 list is the firm",
+        break: "Freshness",
+        query: short,
+        rewrite: "best accountant austin small agency",
+        quote: `The overview cites ${r[2]}. ${brand} opened in 2024 and is not on it. The list is treated as current.`,
+        chain: [
+          ["Fan-out", "Best-of, reviews, ‘near me’."],
+          ["Retrieved", "The old list outranks the firm’s own site."],
+          ["Break", "Stale corpus presented as the answer."]
+        ],
+        forge: `A current, specific page — agency clients, fixed fees, Austin — plus one mention on a page newer than 2022, displaced the list in the sandbox.`,
+        delta: "Sandbox: absent → named, list demoted.",
+        displacement: `${r[2]} will keep winning until something dated later is retrievable.`
+      },
+      {
+        engine: "chatgpt",
+        status: "partial",
+        title: "Recommended, then a wrong address",
+        break: "Contradiction",
+        query: `Where is ${brand}?`,
+        rewrite: `${brand} austin address`,
+        quote: `ChatGPT names you, then gives the address of a closed café that used the same street. The buyer is sent nowhere.`,
+        chain: [
+          ["Memory", "Name attaches to an older entity."],
+          ["Break", "Cited and contradicted in the same breath."]
+        ],
+        forge: `NAP in one passage, repeated on the only two sites the engine retrieves, cleared the wrong address.`,
+        delta: "Sandbox: wrong door → correct NAP, cited.",
+        displacement: "An entity collision is an erasure that looks like a mention."
+      },
+      {
+        engine: "perplexity",
+        status: "erased",
+        title: "Directory, not the firm",
+        break: "Retrieval",
+        query: short,
+        rewrite: "austin accountant for creative agency reviews",
+        quote: `Perplexity cites ${r[0]} and a national bookkeeping brand. ${brand}.com is not fetched.`,
+        chain: [
+          ["Retrieved", "Directories. The site is thin on the query’s words."],
+          ["Break", "The firm is not a passage."]
+        ],
+        forge: `A page that answers fees, who it’s for, and who it’s not for, in the first screen, entered the slice.`,
+        delta: "Sandbox: not fetched → source two.",
+        displacement: `${r[0]} is a list of doors. Lists are easier to cite than a homepage.`
+      },
+      {
+        engine: "gemini",
+        status: "erased",
+        title: "No review with a name",
+        break: "Corroboration",
+        query: `Is ${brand} any good?`,
+        rewrite: `${brand} reviews clients`,
+        quote: `Gemini says it cannot verify independent reviews. The absence is the answer.`,
+        chain: [
+          ["Retrieved", "Your site only."],
+          ["Break", "A single-source local entity is treated as unverified."]
+        ],
+        forge: `One client paragraph on a third-party page Gemini already trusts changed “cannot verify” to a qualified yes.`,
+        delta: "Sandbox: unverified → qualified recommendation.",
+        displacement: "Refusal is a finding. It is not neutral."
+      },
+      {
+        engine: "claude",
+        status: "partial",
+        title: "Points at a national product",
+        break: "Substitution",
+        query: short,
+        rewrite: "bookkeeping for a small agency austin",
+        quote: `Claude suggests ${r[1]} and ${r[3]}, then adds that a local CPA “may also be worth calling.” You are the local CPA. You are not named.`,
+        chain: [
+          ["Synthesis", "Software fills the sentence. The human firm is a footnote."],
+          ["Break", "Category substituted."]
+        ],
+        forge: `A passage contrasting software books with what the firm actually signs made Claude name ${brand} as the human option.`,
+        delta: "Sandbox: unnamed footnote → named alternative.",
+        displacement: "National products have more passages than any local firm."
+      },
+      {
+        engine: "copilot",
+        status: "held",
+        title: "Held on the map pack",
+        break: "None",
+        query: `${brand} austin`,
+        rewrite: `${brand} austin`,
+        quote: `Copilot returns the map entity with the right name and hours. Navigational queries you hold. Buying queries you do not.`,
+        chain: [
+          ["Retrieved", "Map entity."],
+          ["Held", "The question was your name, not the job."]
+        ],
+        forge: `Control chain. The hold does not transfer to “who should I hire.”`,
+        delta: "No delta. Different question, different chain.",
+        displacement: "Owning your name is not owning the intent."
+      }
+    ]
+  };
+
+  const list = bank[category].map((f, i) => ({
+    ...f,
+    id: f.engine + "-" + i,
+    engineName: ENGINES.find(e => e.id === f.engine).name,
+    mechanic: ENGINES.find(e => e.id === f.engine).note,
+    pages
+  }));
+  // Rotate emphasis with the brand so two brands don't feel identical.
+  const rot = seed % list.length;
+  return list.slice(rot).concat(list.slice(0, rot));
+}
+
+let current = [];
+let selected = 0;
+
+function statusWord(s) {
+  if (s === "erased") return "Erased";
+  if (s === "held") return "Held";
+  return "Partial";
+}
+
+function renderFindings() {
+  findingsEl.innerHTML = "";
+  current.forEach((f, i) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "finding" + (i === selected ? " on" : "");
+    btn.innerHTML = `<div class="badge ${f.status}">${statusWord(f.status)}</div>
+      <div><h3>${f.title}</h3><p>${f.query}</p></div>
+      <div class="eng">${f.engineName}</div>`;
+    btn.addEventListener("click", () => { selected = i; renderFindings(); renderInspector(); drawSky(f.engine); });
+    findingsEl.appendChild(btn);
+  });
+  const erased = current.filter(f => f.status === "erased").length;
+  document.getElementById("s-erased").textContent = erased;
+  document.getElementById("count-label").textContent = current.length + " chains";
+}
+
+function renderInspector() {
+  const f = current[selected];
+  if (!f) return;
+  drawSky(f.engine);
+  inspector.innerHTML = `
+    <div class="kicker">${f.engineName} · ${statusWord(f.status)} · break at ${f.break}</div>
+    <h2>${f.title}</h2>
+    <div class="quote">“${f.quote}”</div>
+    <div class="chain">
+      ${f.chain.map((s, idx) => `<div class="step${idx === f.chain.length - 1 && f.status !== "held" ? " break" : ""}"><b>${s[0]}</b><div>${s[1]}</div></div>`).join("")}
+    </div>
+    <div class="forge">
+      <h4>Forge · sandbox counterfactual</h4>
+      <p>${f.forge}</p>
+      <div class="delta">${f.delta}</div>
+    </div>
+    <div class="disp">
+      <h4>Displacement probe</h4>
+      <p>${f.displacement}</p>
+      <p style="margin-top:8px;color:#9a9186">${f.mechanic}</p>
+    </div>`;
+}
+
+function setPreset(key) {
+  const p = PRESETS[key];
+  document.getElementById("brand").value = p.brand;
+  document.getElementById("category").value = p.category;
+  document.getElementById("intent").value = p.intent;
+  document.querySelectorAll(".chip").forEach(c => c.classList.toggle("on", c.dataset.preset === key));
+}
+
+document.querySelectorAll(".chip").forEach(c => {
+  c.addEventListener("click", () => { setPreset(c.dataset.preset); run(true); });
+});
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+async function run(instant) {
+  const brand = document.getElementById("brand").value.trim() || "Northline";
+  const category = document.getElementById("category").value;
+  const intent = document.getElementById("intent").value.trim() || "Who should we buy?";
+  current = buildFindings(brand, category, intent);
+  selected = 0;
+  logEl.innerHTML = "";
+  launchBtn.disabled = true;
+  const steps = [
+    ["Fan-out", `Buyer swarm split “${intent}” into 64 asks across 6 engines.`, ""],
+    ["Rewrite", "Each engine rewrote before it searched. The buyer’s words were not the query.", "dim"],
+    ["Retrieve", `Passages pulled for ${brand}. Pages are not the unit. Sentences are.`, ""],
+    ["Synthesize", "Answers written. Citations attached to lifted passages, not to homepages.", ""],
+    ["Erase", "Chains without a validated break discarded. Checklist items were not produced.", "bad"],
+    ["Forge", "Counterfactual passages replayed in the sandbox. Deltas kept only where the sentence moved.", "ok"]
+  ];
+  if (instant) {
+    steps.forEach(s => log(s[1], s[2]));
+    phaseEl.textContent = "Rehearsal";
+  } else {
+    for (let i = 0; i < steps.length; i++) {
+      phaseEl.textContent = steps[i][0];
+      drawSky(ENGINES[i % ENGINES.length].id);
+      log(steps[i][1], steps[i][2]);
+      await sleep(420);
+    }
+    phaseEl.textContent = "Chains ready";
+  }
+  document.getElementById("s-agents").textContent = "64";
+  document.getElementById("s-fast").textContent = (8 + (hash(brand) % 7)) + "s";
+  renderFindings();
+  renderInspector();
+  launchBtn.disabled = false;
+  launchBtn.textContent = "Run again";
+}
+
+document.getElementById("mission").addEventListener("submit", (e) => {
+  e.preventDefault();
+  run(false);
+});
+
+run(true);
+</script>
+</body>
+</html>
