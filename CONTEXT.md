@@ -14,7 +14,7 @@ The supplied Orrery concept centers on Hyperquery, observable failures in answer
 
 ## Decision boundaries
 
-The target customer, release scope, success thresholds, pricing, data budgets, and final providers have not been selected. The PRD Executive Summary records the approved discovery direction. Architecture/provider choices and items not explicitly accepted remain proposals.
+The target customer, detailed release commitments, numeric pilot thresholds, pricing, data budgets, and final providers have not been selected. The PRD records the approved discovery direction and Success Criteria review improvements. The working pilot scope and numeric targets remain explicitly provisional; architecture/provider choices remain open.
 
 Observed output does not expose every private search or retrieval step. Native API responses, collected consumer-surface responses, sandbox findings, and live business results require distinct labels.
 
@@ -31,3 +31,9 @@ The exact agent roles and runtime architecture remain proposed. Missions must ha
 ## Approved discovery direction
 
 The user approved applying the Party Mode recommendations to the PRD Executive Summary. The agreed direction combines adaptive swarms, supported findings, inspectable evidence, repair proposals, verification plans, enforced mission limits, and a findings-first product experience. Read `_bmad-output/planning-artifacts/prd.md` for the authoritative text. Numeric targets, commercial customer/pilot selection, pricing, detailed release scope, and final architecture remain open.
+
+## Approved Success Criteria review
+
+The user explicitly requested separate technical-validation, product-utility, and commercial-validation milestones; a predeclared, blinded evaluation protocol; evidence completeness distinct from claim-specific adequacy; adaptation and stopping controls; and measurable admission, reservation, retry, cancellation, and cost-reconciliation requirements. The authoritative details are in the PRD Success Criteria. No pilot result, commercial validation, paid execution, or implementation is claimed.
+
+The PRD has completed steps 1 through 3. User Journey Mapping is next and has not been started.
