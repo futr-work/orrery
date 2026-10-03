@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 import threading
 import time
+import urllib.parse
 import uuid
 from typing import Any
 
@@ -27,6 +28,18 @@ def iso_now() -> str:
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
+
+
+def evidence_url_key(url: str) -> str:
+    parsed = urllib.parse.urlparse(url or "")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return (url or "").strip()
+    netloc = host
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    path = parsed.path.rstrip("/") or "/"
+    return urllib.parse.urlunparse((parsed.scheme.lower(), netloc, path, "", parsed.query, ""))
 
 
 class MissionStopped(Exception):
@@ -190,7 +203,7 @@ class MissionRunner:
                 self.ensure_not_cancelled(mission_id)
                 if followup.get("source"):
                     source_ids.append(self.store.add_source(mission_id, followup["source"]))
-                    followup_source_found = bool(followup["source"].get("text"))
+                    followup_source_found = self.is_project_owned_source(project, followup["source"])
                 if followup.get("event"):
                     self.store.add_event(mission_id, "Source", followup["event"], "observation")
                 self.store.complete_task(mission_id, followup_task_id, followup["result"])
@@ -217,7 +230,7 @@ class MissionRunner:
             self.ensure_not_cancelled(mission_id)
             if followup.get("source"):
                 source_ids.append(self.store.add_source(mission_id, followup["source"]))
-                followup_source_found = bool(followup["source"].get("text"))
+                followup_source_found = self.is_project_owned_source(project, followup["source"])
             if followup.get("event"):
                 self.store.add_event(mission_id, "Source", followup["event"], "observation")
             self.store.complete_task(mission_id, followup_task_id, followup["result"])
@@ -229,7 +242,8 @@ class MissionRunner:
             "Classify evidence-backed findings",
             "Observed answers and preserved sources",
         )
-        finding = self.build_finding(project, mission, answer_id, answer, source_ids, followup_source_found)
+        preserved_sources = self.store.get_mission(mission_id).get("sources", [])
+        finding = self.build_finding(project, mission, answer_id, answer, preserved_sources, followup_source_found)
         self.store.add_finding(mission_id, finding)
         self.store.complete_task(mission_id, verifier_task, f"Finding classified as {finding['status']}.")
         self.store.add_event(mission_id, "Verifier", finding["summary"], "finding")
@@ -336,6 +350,7 @@ class MissionRunner:
                 records.append(
                     {
                         "id": new_id("src"),
+                        "requested_url": citation.get("url", ""),
                         "url": fetched["url"],
                         "title": fetched["title"],
                         "text": excerpt(fetched["text"], list(tokenize(project["brand"]))),
@@ -349,6 +364,7 @@ class MissionRunner:
                 records.append(
                     {
                         "id": new_id("src"),
+                        "requested_url": citation.get("url", ""),
                         "url": citation.get("url", ""),
                         "title": citation.get("title", citation.get("url", "")),
                         "text": "",
@@ -404,20 +420,30 @@ class MissionRunner:
         url = domain if domain.startswith(("http://", "https://")) else f"https://{domain}"
         try:
             fetched = fetch_public_page(url, timeout_seconds=self.store.remaining_seconds(mission["id"], 6.0))
+            source_kind = "owned" if url_matches_domain(fetched["url"], project["domain"]) else "third-party"
             source = {
                 "id": new_id("src"),
+                "requested_url": url,
                 "url": fetched["url"],
                 "title": fetched["title"],
                 "text": excerpt(fetched["text"], list(tokenize(mission["intent"]))),
-                "kind": "owned",
+                "kind": source_kind,
                 "is_synthetic": False,
                 "collected_at": iso_now(),
                 "status": fetched["status"],
             }
             return {
                 "source": source,
-                "event": "Adaptive follow-up fetched the owned project domain after answer evidence showed an owned-citation gap.",
-                "result": "Fetched owned source for follow-up comparison.",
+                "event": (
+                    "Adaptive follow-up fetched the owned project domain after answer evidence showed an owned-citation gap."
+                    if source_kind == "owned"
+                    else "Adaptive follow-up redirected outside the project domain; the preserved source does not establish owned evidence."
+                ),
+                "result": (
+                    "Fetched owned source for follow-up comparison."
+                    if source_kind == "owned"
+                    else "Preserved third-party redirect evidence; owned-source support remains inconclusive."
+                ),
             }
         except Exception as exc:
             return {
@@ -431,12 +457,48 @@ class MissionRunner:
         mission: dict[str, Any],
         answer_id: str,
         answer: dict[str, Any],
-        source_ids: list[str],
+        sources: list[dict[str, Any]],
         followup_source_found: bool,
     ) -> dict[str, Any]:
         evidence = [{"answer_id": answer_id, "quote": excerpt(answer["text"], [project["brand"]])}]
-        for source_id, citation in zip(source_ids, answer.get("citations", [])):
-            evidence.append({"source_id": source_id, "quote": citation.get("quote", "")})
+        followup_source_found = followup_source_found and any(
+            self.is_project_owned_source(project, source) for source in sources
+        )
+        included_source_ids: set[str] = set()
+        sources_by_url: dict[str, dict[str, Any]] = {}
+        for source in sources:
+            for url in (source.get("url"), source.get("requested_url")):
+                key = evidence_url_key(url or "")
+                if key:
+                    sources_by_url.setdefault(key, source)
+
+        for citation in answer.get("citations", []):
+            matched = sources_by_url.get(evidence_url_key(citation.get("url", "")))
+            if not matched:
+                continue
+            source_id = matched.get("id")
+            if not source_id:
+                continue
+            included_source_ids.add(source_id)
+            evidence.append(
+                {
+                    "source_id": source_id,
+                    "quote": citation.get("quote") or excerpt(matched.get("text", ""), [project["brand"]]),
+                }
+            )
+
+        for source in sources:
+            source_id = source.get("id")
+            if not source_id or source_id in included_source_ids:
+                continue
+            if self.is_project_owned_source(project, source):
+                included_source_ids.add(source_id)
+                evidence.append(
+                    {
+                        "source_id": source_id,
+                        "quote": excerpt(source.get("text", ""), tokenize(mission["intent"]) | tokenize(project["brand"])),
+                    }
+                )
 
         if answer["brand_present"] and answer["owned_citation"]:
             return {
@@ -497,6 +559,13 @@ class MissionRunner:
             "proposed_action": "Collect more evidence under the same bounded budget before changing content.",
             "verification_plan": "Repeat with additional source coverage and compare answer inclusion.",
         }
+
+    def is_project_owned_source(self, project: dict[str, Any], source: dict[str, Any]) -> bool:
+        return bool(
+            source.get("text")
+            and source.get("kind") == "owned"
+            and url_matches_domain(source.get("url", ""), project.get("domain", ""))
+        )
 
     def run_forge(self, mission_id: str, finding_id: str, candidate: str | None) -> dict[str, Any]:
         mission = self.store.get_mission(mission_id)
