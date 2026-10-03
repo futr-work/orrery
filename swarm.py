@@ -1,0 +1,708 @@
+from __future__ import annotations
+
+from concurrent.futures import Future, ThreadPoolExecutor
+import threading
+import time
+import uuid
+from typing import Any
+
+from providers import (
+    CorpusSource,
+    OpenAIResponsesProvider,
+    PROVIDER_REQUEST_RESERVATION_USD,
+    SandboxCorpus,
+    answer_from_sources,
+    excerpt,
+    fetch_public_page,
+    normalize_space,
+    source_record_from_corpus,
+    tokenize,
+    url_matches_domain,
+)
+
+
+def iso_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:16]}"
+
+
+class MissionStopped(Exception):
+    def __init__(self, status: str, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+class FutureJoinHandle:
+    def __init__(self, future: Future) -> None:
+        self.future = future
+
+    def join(self, timeout: float | None = None) -> None:
+        try:
+            self.future.result(timeout=timeout)
+        except Exception:
+            return
+
+
+class MissionRunner:
+    def __init__(self, store, openai_provider: OpenAIResponsesProvider) -> None:  # type: ignore[no-untyped-def]
+        self.store = store
+        self.openai = openai_provider
+        self.corpus = SandboxCorpus()
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="orrery-mission")
+        self._futures: dict[str, Future] = {}
+        self._threads: dict[str, FutureJoinHandle] = {}
+        self._lock = threading.RLock()
+
+    def dispatch(self, mission_id: str) -> None:
+        with self._lock:
+            current = self._futures.get(mission_id)
+            if current and not current.done():
+                return
+            future = self._executor.submit(self._run_guarded, mission_id)
+            self._futures[mission_id] = future
+            self._threads[mission_id] = FutureJoinHandle(future)
+
+    def _run_guarded(self, mission_id: str) -> None:
+        try:
+            self.run_mission(mission_id)
+        except MissionStopped as stop:
+            self.store.finish_mission(mission_id, stop.status, stop.reason, None)
+        except Exception:  # pragma: no cover - surfaced through API state.
+            self.store.add_event(mission_id, "Coordinator", "Mission failed before completion.", "error")
+            self.store.finish_mission(mission_id, "failed", "error", "mission_failed")
+
+    def check_admission(self, mission: dict[str, Any], reserve_usd: float, calls: int = 1) -> None:
+        ok, reason = self.store.reserve_budget_if_available(mission["id"], calls, reserve_usd, {"queued", "running"})
+        if not ok:
+            status = "cancelled" if reason == "mission_not_admitting_work" else "budget_exceeded"
+            if reason == "time_limit":
+                status = "partial"
+            raise MissionStopped(status, reason)
+
+    def ensure_not_cancelled(self, mission_id: str) -> None:
+        fresh = self.store.get_mission(mission_id)
+        if fresh["status"] == "cancelled":
+            raise MissionStopped("cancelled", "cancelled")
+
+    def run_mission(self, mission_id: str) -> None:
+        mission = self.store.get_mission(mission_id)
+        self.store.mark_running(mission_id)
+        mission = self.store.get_mission(mission_id)
+        if mission["status"] != "running":
+            raise MissionStopped(mission["status"], mission.get("stopping_reason") or "not_admitted")
+        self.store.add_event(mission_id, "Coordinator", "Mission admitted with finite call, time, and cost limits.", "state")
+        project = self.store.get_project(mission["project_id"])
+
+        coordinator_task = self.store.add_task(
+            mission_id,
+            "Coordinator",
+            "Frame bounded research mission",
+            "Mission launch",
+        )
+        self.store.complete_task(
+            mission_id,
+            coordinator_task,
+            "Research scope bound to one intent, source provenance, and an adaptive follow-up if evidence warrants it.",
+        )
+
+        buyer_task = self.store.add_task(
+            mission_id,
+            "Buyer",
+            "Collect answer observation",
+            f"Intent: {mission['intent']}",
+        )
+        self.check_admission(
+            mission,
+            PROVIDER_REQUEST_RESERVATION_USD if mission["mode"] == "live" else 0.0,
+        )
+        answer = self.collect_answer(mission, project)
+        self.ensure_not_cancelled(mission_id)
+        answer_id = self.store.add_answer(mission_id, answer)
+        if answer.get("estimated_usd"):
+            self.store.add_estimated_cost(mission_id, float(answer["estimated_usd"]))
+        self.store.complete_task(
+            mission_id,
+            buyer_task,
+            f"Observed brand_present={answer['brand_present']} owned_citation={answer['owned_citation']}.",
+        )
+
+        source_task = self.store.add_task(
+            mission_id,
+            "Source",
+            "Preserve consulted sources",
+            "Answer citations",
+        )
+        stored_sources = self.preserve_sources(mission, project, answer)
+        self.ensure_not_cancelled(mission_id)
+        source_ids = [self.store.add_source(mission_id, source) for source in stored_sources]
+        self.store.complete_task(mission_id, source_task, f"Preserved {len(source_ids)} sources with provenance labels.")
+
+        followup_task_id = None
+        followup_source_found = False
+        if mission["mode"] == "live":
+            coordinator_result = self.run_live_coordinator(mission, project)
+            if coordinator_result["action"] == "answer_followup":
+                followup_task_id = self.store.add_task(
+                    mission_id,
+                    "Buyer",
+                    "Coordinator answer follow-up",
+                    coordinator_result["reason"],
+                )
+                followup_mission = dict(mission)
+                followup_mission["intent"] = coordinator_result["question"]
+                self.check_admission(followup_mission, PROVIDER_REQUEST_RESERVATION_USD)
+                followup_answer = self.collect_answer(followup_mission, project)
+                self.ensure_not_cancelled(mission_id)
+                followup_answer_id = self.store.add_answer(mission_id, followup_answer)
+                if followup_answer.get("estimated_usd"):
+                    self.store.add_estimated_cost(mission_id, float(followup_answer["estimated_usd"]))
+                followup_sources = self.preserve_sources(followup_mission, project, followup_answer)
+                self.ensure_not_cancelled(mission_id)
+                for source in followup_sources:
+                    source_ids.append(self.store.add_source(mission_id, source))
+                self.store.add_event(
+                    mission_id,
+                    "Coordinator",
+                    f"Coordinator requested answer follow-up: {coordinator_result['reason']}",
+                    "decision",
+                )
+                self.store.complete_task(
+                    mission_id,
+                    followup_task_id,
+                    f"Collected follow-up answer {followup_answer_id} for coordinator question.",
+                )
+                if followup_answer["brand_present"] and followup_answer["owned_citation"]:
+                    answer = followup_answer
+                    answer_id = followup_answer_id
+            elif coordinator_result["action"] == "inspect_owned":
+                followup_task_id = self.store.add_task(
+                    mission_id,
+                    "Source",
+                    "Coordinator owned-source inspection",
+                    coordinator_result["reason"],
+                )
+                self.check_admission(mission, PROVIDER_REQUEST_RESERVATION_USD if mission["mode"] == "live" else 0.0)
+                followup = self.run_adaptive_followup(mission, project, answer, coordinator_result["reason"])
+                self.ensure_not_cancelled(mission_id)
+                if followup.get("source"):
+                    source_ids.append(self.store.add_source(mission_id, followup["source"]))
+                    followup_source_found = bool(followup["source"].get("text"))
+                if followup.get("event"):
+                    self.store.add_event(mission_id, "Source", followup["event"], "observation")
+                self.store.complete_task(mission_id, followup_task_id, followup["result"])
+            else:
+                self.store.add_event(
+                    mission_id,
+                    "Coordinator",
+                    f"Coordinator stopped follow-up: {coordinator_result['reason']}",
+                    "decision",
+                )
+        elif self.needs_adaptive_followup(answer):
+            reason = self.adaptive_reason(answer)
+            followup_task_id = self.store.add_task(
+                mission_id,
+                "Source",
+                "Adaptive evidence follow-up",
+                reason,
+            )
+            self.check_admission(
+                mission,
+                PROVIDER_REQUEST_RESERVATION_USD if mission["mode"] == "live" else 0.0,
+            )
+            followup = self.run_adaptive_followup(mission, project, answer, reason)
+            self.ensure_not_cancelled(mission_id)
+            if followup.get("source"):
+                source_ids.append(self.store.add_source(mission_id, followup["source"]))
+                followup_source_found = bool(followup["source"].get("text"))
+            if followup.get("event"):
+                self.store.add_event(mission_id, "Source", followup["event"], "observation")
+            self.store.complete_task(mission_id, followup_task_id, followup["result"])
+
+        self.ensure_not_cancelled(mission_id)
+        verifier_task = self.store.add_task(
+            mission_id,
+            "Verifier",
+            "Classify evidence-backed findings",
+            "Observed answers and preserved sources",
+        )
+        finding = self.build_finding(project, mission, answer_id, answer, source_ids, followup_source_found)
+        self.store.add_finding(mission_id, finding)
+        self.store.complete_task(mission_id, verifier_task, f"Finding classified as {finding['status']}.")
+        self.store.add_event(mission_id, "Verifier", finding["summary"], "finding")
+        final_status = "completed"
+        self.store.finish_mission(mission_id, final_status, "completed", None)
+
+    def run_live_coordinator(self, mission: dict[str, Any], project: dict[str, Any]) -> dict[str, str]:
+        mission_id = mission["id"]
+        task_id = self.store.add_task(
+            mission_id,
+            "Coordinator",
+            "Choose live adaptive next action",
+            "Initial answer and preserved source evidence",
+        )
+        self.check_admission(mission, PROVIDER_REQUEST_RESERVATION_USD)
+        fresh = self.store.get_mission(mission_id)
+        raw_decision = self.openai.coordinate_next_action(
+            fresh,
+            project,
+            fresh.get("answers", []),
+            fresh.get("sources", []),
+            timeout_seconds=self.store.remaining_seconds(mission_id, 30.0),
+        )
+        if not isinstance(raw_decision, dict):
+            raw_decision = {"action": "stop", "question": "", "reason": "Coordinator returned an invalid response."}
+        action = str(raw_decision.get("action") or "stop")
+        question = normalize_space(str(raw_decision.get("question") or ""))[:500]
+        reason = normalize_space(str(raw_decision.get("reason") or ""))[:500] or "Coordinator reviewed bounded evidence."
+        if action not in {"answer_followup", "inspect_owned", "stop"}:
+            action = "stop"
+            question = ""
+            reason = "Coordinator returned an unsupported action."
+        if action != "answer_followup":
+            question = ""
+        elif not question:
+            action = "stop"
+            reason = "Coordinator chose answer_followup without a bounded question."
+        if raw_decision.get("estimated_usd"):
+            try:
+                self.store.add_estimated_cost(mission_id, float(raw_decision["estimated_usd"]))
+            except (TypeError, ValueError):
+                pass
+        self.store.complete_task(mission_id, task_id, f"{action}: {reason}")
+        return {"action": action, "question": question, "reason": reason}
+
+    def collect_answer(self, mission: dict[str, Any], project: dict[str, Any]) -> dict[str, Any]:
+        collected_at = iso_now()
+        if mission["mode"] == "live":
+            if not self.openai.configured():
+                raise RuntimeError("live mode requested without a configured OpenAI API key")
+            observed = self.openai.search_answer(
+                project,
+                mission["intent"],
+                timeout_seconds=self.store.remaining_seconds(mission["id"], 45.0),
+            )
+            return {
+                "id": new_id("ans"),
+                "query": mission["intent"],
+                "text": observed["text"],
+                "citations": observed["citations"],
+                "consulted_sources": observed.get("consulted_sources", []),
+                "engine": "OpenAI Responses web_search",
+                "collection_mode": "live-api",
+                "collected_at": collected_at,
+                "brand_present": observed["brand_present"],
+                "owned_citation": observed["owned_citation"],
+                "estimated_usd": observed.get("estimated_usd", 0.0),
+            }
+        observed = self.corpus.answer(project, mission["intent"])
+        return {
+            "id": new_id("ans"),
+            "query": mission["intent"],
+            "text": observed["text"],
+            "citations": observed["citations"],
+            "engine": "Orrery authored sandbox corpus",
+            "collection_mode": "sandbox",
+            "collected_at": collected_at,
+            "brand_present": observed["brand_present"],
+            "owned_citation": observed["owned_citation"],
+            "_corpus_sources": observed["sources"],
+        }
+
+    def preserve_sources(
+        self,
+        mission: dict[str, Any],
+        project: dict[str, Any],
+        answer: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        collected_at = iso_now()
+        if mission["mode"] == "sandbox":
+            records = []
+            for source in answer.get("_corpus_sources", []):
+                records.append(source_record_from_corpus(source, new_id("src"), collected_at, project))
+            return records
+
+        records = []
+        for citation in answer.get("citations", [])[:2]:
+            self.check_admission(mission, PROVIDER_REQUEST_RESERVATION_USD)
+            try:
+                fetched = fetch_public_page(
+                    citation["url"],
+                    timeout_seconds=self.store.remaining_seconds(mission["id"], 6.0),
+                )
+                records.append(
+                    {
+                        "id": new_id("src"),
+                        "url": fetched["url"],
+                        "title": fetched["title"],
+                        "text": excerpt(fetched["text"], list(tokenize(project["brand"]))),
+                        "kind": "owned" if url_matches_domain(fetched["url"], project["domain"]) else "third-party",
+                        "is_synthetic": False,
+                        "collected_at": collected_at,
+                        "status": fetched["status"],
+                    }
+                )
+            except Exception as exc:
+                records.append(
+                    {
+                        "id": new_id("src"),
+                        "url": citation.get("url", ""),
+                        "title": citation.get("title", citation.get("url", "")),
+                        "text": "",
+                        "kind": "third-party",
+                        "is_synthetic": False,
+                        "collected_at": collected_at,
+                        "status": "fetch_failed",
+                    }
+                )
+        return records
+
+    def needs_adaptive_followup(self, answer: dict[str, Any]) -> bool:
+        return not answer["brand_present"] or not answer["owned_citation"] or len(answer.get("citations", [])) < 2
+
+    def adaptive_reason(self, answer: dict[str, Any]) -> str:
+        if not answer["brand_present"] and not answer["owned_citation"]:
+            return "Observed answer omitted the brand and did not cite owned evidence."
+        if not answer["owned_citation"]:
+            return "Observed answer mentioned the brand without an owned citation."
+        if not answer["brand_present"]:
+            return "Observed citations exist, but the answer did not surface the brand."
+        return "Observed answer had sparse citation evidence."
+
+    def run_adaptive_followup(
+        self,
+        mission: dict[str, Any],
+        project: dict[str, Any],
+        answer: dict[str, Any],
+        reason: str,
+    ) -> dict[str, Any]:
+        if mission["mode"] == "sandbox":
+            owned = [self.corpus.project_owned_source(project)]
+            if owned:
+                source = source_record_from_corpus(owned[0], new_id("src"), iso_now(), project)
+                terms = tokenize(mission["intent"]) | tokenize(answer["text"])
+                overlap = terms & tokenize(owned[0].text)
+                if overlap:
+                    return {
+                        "source": source,
+                        "event": f"Adaptive follow-up found owned evidence for {', '.join(sorted(list(overlap))[:4])}.",
+                        "result": "Found owned source evidence that can support a repair proposal.",
+                    }
+                return {
+                    "source": source,
+                    "event": "Adaptive follow-up found an owned source, but it lacks terms from the observed answer.",
+                    "result": "Owned source exists but evidence adequacy remains inconclusive.",
+                }
+            return {"event": reason, "result": "No owned source exists in the sandbox corpus for this scenario."}
+
+        domain = project.get("domain", "").strip()
+        if not domain:
+            return {"event": reason, "result": "No project domain was available for live source follow-up."}
+        url = domain if domain.startswith(("http://", "https://")) else f"https://{domain}"
+        try:
+            fetched = fetch_public_page(url, timeout_seconds=self.store.remaining_seconds(mission["id"], 6.0))
+            source = {
+                "id": new_id("src"),
+                "url": fetched["url"],
+                "title": fetched["title"],
+                "text": excerpt(fetched["text"], list(tokenize(mission["intent"]))),
+                "kind": "owned",
+                "is_synthetic": False,
+                "collected_at": iso_now(),
+                "status": fetched["status"],
+            }
+            return {
+                "source": source,
+                "event": "Adaptive follow-up fetched the owned project domain after answer evidence showed an owned-citation gap.",
+                "result": "Fetched owned source for follow-up comparison.",
+            }
+        except Exception as exc:
+            return {
+                "event": f"Adaptive follow-up could not fetch owned domain for {project['domain']}.",
+                "result": "Owned source follow-up failed closed without substituting sandbox evidence.",
+            }
+
+    def build_finding(
+        self,
+        project: dict[str, Any],
+        mission: dict[str, Any],
+        answer_id: str,
+        answer: dict[str, Any],
+        source_ids: list[str],
+        followup_source_found: bool,
+    ) -> dict[str, Any]:
+        evidence = [{"answer_id": answer_id, "quote": excerpt(answer["text"], [project["brand"]])}]
+        for source_id, citation in zip(source_ids, answer.get("citations", [])):
+            evidence.append({"source_id": source_id, "quote": citation.get("quote", "")})
+
+        if answer["brand_present"] and answer["owned_citation"]:
+            return {
+                "id": new_id("find"),
+                "type": "visibility",
+                "title": "Owned evidence surfaced in answer",
+                "severity": "low",
+                "status": "supported",
+                "summary": f"{project['brand']} appeared with owned-source support for the tested intent.",
+                "evidence": evidence,
+                "proposed_action": "Preserve the cited owned page and monitor whether third-party corroboration changes.",
+                "verification_plan": "Rerun the same bounded mission and compare citation labels against this baseline.",
+            }
+        if answer["brand_present"] and not answer["owned_citation"]:
+            return {
+                "id": new_id("find"),
+                "type": "citation-gap",
+                "title": "Brand mention lacks owned citation",
+                "severity": "medium",
+                "status": "supported",
+                "summary": f"{project['brand']} was mentioned, but the observed citations did not include the owned domain.",
+                "evidence": evidence,
+                "proposed_action": "Add a concise owned passage that directly answers the observed intent and references differentiators present in third-party evidence.",
+                "verification_plan": "Run Forge against the fixed evidence set, then repeat a live mission only if live mode is configured.",
+            }
+        if followup_source_found:
+            return {
+                "id": new_id("find"),
+                "type": "evidence-gap",
+                "title": "Answer omitted brand; follow-up found possible owned evidence",
+                "severity": "high",
+                "status": "supported",
+                "summary": f"The answer omitted {project['brand']}; adaptive follow-up found owned evidence to test under fixed conditions.",
+                "evidence": evidence,
+                "proposed_action": "Rewrite the owned passage around the exact missing intent and test it through controlled Forge.",
+                "verification_plan": "Require a controlled improvement before treating this as a visibility repair.",
+            }
+        if not answer["brand_present"]:
+            return {
+                "id": new_id("find"),
+                "type": "evidence-gap",
+                "title": "Observed answer omitted brand",
+                "severity": "high",
+                "status": "inconclusive",
+                "summary": f"The observed answer omitted {project['brand']}; no adequate owned follow-up source was preserved.",
+                "evidence": evidence,
+                "proposed_action": "Collect or author a factual owned passage before testing a repair.",
+                "verification_plan": "Run Forge only after a source-backed candidate exists.",
+            }
+        return {
+            "id": new_id("find"),
+            "type": "no-finding",
+            "title": "Insufficient evidence for a supported finding",
+            "severity": "low",
+            "status": "inconclusive",
+            "summary": "The collected answer and sources do not support a visibility claim.",
+            "evidence": evidence,
+            "proposed_action": "Collect more evidence under the same bounded budget before changing content.",
+            "verification_plan": "Repeat with additional source coverage and compare answer inclusion.",
+        }
+
+    def run_forge(self, mission_id: str, finding_id: str, candidate: str | None) -> dict[str, Any]:
+        mission = self.store.get_mission(mission_id)
+        if mission["status"] not in {"completed", "partial"}:
+            raise ValueError(f"Forge is not running for terminal or cancelled mission state: {mission['status']}")
+        project = self.store.get_project(mission["project_id"])
+        finding = next((item for item in mission["findings"] if item["id"] == finding_id), None)
+        if not finding:
+            raise ValueError("finding_id was not found on this mission")
+        if not mission["answers"] or not mission["sources"]:
+            raise ValueError("Forge requires preserved mission answers and sources")
+        baseline_docs = self._frozen_docs(mission)
+        if not baseline_docs:
+            raise ValueError("Forge requires non-empty source excerpts")
+        candidate_text = candidate or (
+            f"{project['brand']} has factual details that must be tested against the frozen evidence."
+        )
+        call_count = 2 if mission["mode"] == "live" else 2
+        reserve = 2 * PROVIDER_REQUEST_RESERVATION_USD if mission["mode"] == "live" else 0.0
+        ok, reason = self.store.reserve_budget_if_available(mission_id, call_count, reserve, {"completed", "partial"})
+        if not ok:
+            raise ValueError(f"Forge refused by mission limits: {reason}")
+        forge_id = new_id("forge")
+        forge_task = self.store.add_task(
+            mission_id,
+            "Forge",
+            "Compare fixed evidence baseline and candidate",
+            finding_id,
+        )
+        self.store.set_forge(
+            mission_id,
+            {
+                "id": forge_id,
+                "status": "running",
+                "candidate": candidate_text,
+                "baseline_answer": "",
+                "intervention_answer": "",
+                "baseline_brand_present": False,
+                "intervention_brand_present": False,
+                "delta": 0,
+                "mode": "api-controlled" if mission["mode"] == "live" else "rehearsal",
+                "conditions": self._forge_conditions(finding_id, mission["intent"], baseline_docs, candidate_text),
+            },
+        )
+        try:
+            if mission["mode"] == "live":
+                if not self.openai.configured():
+                    raise RuntimeError("live Forge requested without a configured OpenAI API key")
+                baseline_text = self._format_evidence(baseline_docs)
+                intervention_docs = self._intervention_docs(project, baseline_docs, candidate_text)
+                intervention_text = self._format_evidence(intervention_docs)
+                baseline_result = self.openai.answer_fixed_evidence(
+                    mission["intent"],
+                    baseline_text,
+                    timeout_seconds=self.store.remaining_seconds(mission_id, 35.0),
+                )
+                intervention_result = self.openai.answer_fixed_evidence(
+                    mission["intent"],
+                    intervention_text,
+                    timeout_seconds=self.store.remaining_seconds(mission_id, 35.0),
+                )
+                forge = self._forge_from_answers(
+                    forge_id,
+                    finding_id,
+                    candidate_text,
+                    baseline_result["text"],
+                    intervention_result["text"],
+                    project["brand"],
+                    "api-controlled",
+                    self._forge_conditions(finding_id, mission["intent"], baseline_docs, candidate_text, intervention_docs),
+                )
+                self.store.add_estimated_cost(
+                    mission_id,
+                    float(baseline_result.get("estimated_usd", 0.0)) + float(intervention_result.get("estimated_usd", 0.0)),
+                )
+            else:
+                forge = self._forge_locally(forge_id, finding_id, candidate_text, baseline_docs, project, mission["intent"])
+            self.store.set_forge(mission_id, forge)
+            self.store.complete_task(mission_id, forge_task, f"Forge completed with delta={forge['delta']}.")
+        except Exception as exc:
+            failed = self.store.get_mission(mission_id).get("forge") or {}
+            failed.update({"status": "failed", "error": str(exc)})
+            self.store.set_forge(mission_id, failed)
+            self.store.fail_task(mission_id, forge_task, str(exc))
+            raise
+        finally:
+            self.store.complete_active_segment(mission_id)
+        return self.store.get_mission(mission_id)
+
+    def _frozen_docs(self, mission: dict[str, Any]) -> list[dict[str, Any]]:
+        docs = []
+        for source in mission.get("sources", []):
+            text = normalize_space(source.get("text", ""))
+            if not text:
+                continue
+            docs.append(
+                {
+                    "id": source.get("id", new_id("src")),
+                    "url": source.get("url", ""),
+                    "title": source.get("title", source.get("url", "")),
+                    "text": text,
+                    "kind": source.get("kind", "third-party"),
+                }
+            )
+        return docs
+
+    def _intervention_docs(
+        self,
+        project: dict[str, Any],
+        baseline_docs: list[dict[str, Any]],
+        candidate: str,
+    ) -> list[dict[str, Any]]:
+        changed = False
+        docs = []
+        for doc in baseline_docs:
+            next_doc = dict(doc)
+            if not changed and url_matches_domain(next_doc.get("url", ""), project["domain"]):
+                next_doc["text"] = candidate
+                next_doc["kind"] = "owned"
+                changed = True
+            docs.append(next_doc)
+        if not changed:
+            docs.append(
+                {
+                    "id": "candidate_owned_passage",
+                    "url": f"https://{project['domain']}/orrery-candidate",
+                    "title": f"{project['brand']} candidate owned passage",
+                    "text": candidate,
+                    "kind": "owned",
+                }
+            )
+        return docs
+
+    def _format_evidence(self, docs: list[dict[str, Any]]) -> str:
+        return "\n\n".join(
+            f"Source: {doc.get('title')} ({doc.get('url')})\nKind: {doc.get('kind')}\nExcerpt: {doc.get('text')}"
+            for doc in docs
+        )
+
+    def _forge_conditions(
+        self,
+        finding_id: str,
+        query: str,
+        baseline_docs: list[dict[str, Any]],
+        candidate: str,
+        intervention_docs: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "finding_id": finding_id,
+            "evidence_lock": True,
+            "query": query,
+            "baseline_sources": [
+                {"id": doc.get("id"), "url": doc.get("url"), "title": doc.get("title"), "text": doc.get("text")}
+                for doc in baseline_docs
+            ],
+            "intervention_sources": [
+                {"id": doc.get("id"), "url": doc.get("url"), "title": doc.get("title"), "text": doc.get("text")}
+                for doc in (intervention_docs or self._intervention_docs({"domain": "", "brand": ""}, baseline_docs, candidate))
+            ],
+        }
+
+    def _forge_locally(
+        self,
+        forge_id: str,
+        finding_id: str,
+        candidate: str,
+        baseline_docs: list[dict[str, Any]],
+        project: dict[str, Any],
+        query: str,
+    ) -> dict[str, Any]:
+        intervention_docs = self._intervention_docs(project, baseline_docs, candidate)
+        baseline = answer_from_sources(project, query, baseline_docs, label="Forge baseline evidence")
+        intervention = answer_from_sources(project, query, intervention_docs, label="Forge intervention evidence")
+        return self._forge_from_answers(
+            forge_id,
+            finding_id,
+            candidate,
+            baseline["text"],
+            intervention["text"],
+            project["brand"],
+            "rehearsal",
+            self._forge_conditions(finding_id, query, baseline_docs, candidate, intervention_docs),
+        )
+
+    def _forge_from_answers(
+        self,
+        forge_id: str,
+        finding_id: str,
+        candidate: str,
+        baseline_answer: str,
+        intervention_answer: str,
+        brand: str,
+        mode: str,
+        conditions: dict[str, Any],
+    ) -> dict[str, Any]:
+        baseline_present = brand.lower() in baseline_answer.lower()
+        intervention_present = brand.lower() in intervention_answer.lower()
+        return {
+            "id": forge_id,
+            "status": "completed",
+            "candidate": candidate,
+            "baseline_answer": baseline_answer,
+            "intervention_answer": intervention_answer,
+            "baseline_brand_present": baseline_present,
+            "intervention_brand_present": intervention_present,
+            "delta": int(intervention_present) - int(baseline_present),
+            "mode": mode,
+            "conditions": conditions,
+        }

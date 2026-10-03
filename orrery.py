@@ -1,0 +1,935 @@
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+import json
+import math
+import mimetypes
+import os
+import re
+import secrets
+import socket
+import sqlite3
+import sys
+import threading
+import time
+import urllib.parse
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from providers import MODEL_NAME, OpenAIResponsesProvider, url_matches_domain
+from swarm import MissionRunner, iso_now, new_id
+
+
+MAX_JSON_BODY_BYTES = 65_536
+MAX_TEXT_FIELD_BYTES = 12_000
+ALLOWED_SCENARIOS = {"software", "product", "local"}
+ALLOWED_MODES = {"sandbox", "live"}
+ACTIVE_STATUSES = {"queued", "running"}
+
+
+def clamp_number(value: Any, default: float, minimum: float, maximum: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = default
+    if not math.isfinite(number):
+        raise ValueError("numeric budget values must be finite")
+    return max(minimum, min(maximum, number))
+
+
+def clean_text(value: Any, limit: int = MAX_TEXT_FIELD_BYTES) -> str:
+    if value is None:
+        return ""
+    text = str(value).replace("\x00", "").strip()
+    encoded = text.encode("utf-8")[:limit]
+    return encoded.decode("utf-8", errors="ignore").strip()
+
+
+def json_loads(value: str | None, fallback: Any) -> Any:
+    if not value:
+        return fallback
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return fallback
+
+
+def json_list(value: str | None) -> list[Any]:
+    loaded = json_loads(value, [])
+    return loaded if isinstance(loaded, list) else []
+
+
+def json_dict(value: str | None) -> dict[str, Any]:
+    loaded = json_loads(value, {})
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def parse_utc(value: str | None) -> datetime:
+    if not value:
+        raise ValueError("missing timestamp")
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return fallback
+
+
+class ProcessConfig:
+    def __init__(self) -> None:
+        self._openai_api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+
+    def set_openai_api_key(self, key: str) -> bool:
+        self._openai_api_key = key.strip()
+        return bool(self._openai_api_key)
+
+    def get_openai_api_key(self) -> str:
+        return self._openai_api_key
+
+    def openai_configured(self) -> bool:
+        return bool(self._openai_api_key)
+
+
+class MissionStore:
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = data_dir
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "orrery.sqlite3"
+        self._lock = threading.RLock()
+        self._init_db()
+        self._seed_projects()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    brand TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    scenario TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS missions (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    client_request_id TEXT NOT NULL,
+                    intent TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    stopping_reason TEXT,
+                    error TEXT,
+                    budget_json TEXT NOT NULL,
+                    decision_json TEXT,
+                    forge_json TEXT,
+                    tasks_json TEXT NOT NULL,
+                    events_json TEXT NOT NULL,
+                    answers_json TEXT NOT NULL,
+                    sources_json TEXT NOT NULL,
+                    findings_json TEXT NOT NULL,
+                    UNIQUE(project_id, client_request_id)
+                )
+                """
+            )
+
+    def _seed_projects(self) -> None:
+        with closing(self._connect()) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+            if count:
+                return
+            for name, brand, domain, scenario in [
+                ("Northstar Ledger Demo", "Northstar Ledger", "northstarledger.example", "software"),
+                ("Cascadia Packworks Demo", "Cascadia Packworks", "cascadiapackworks.example", "product"),
+                ("Arroyo Cycle Studio Demo", "Arroyo Cycle Studio", "arroyocyclestudio.example", "local"),
+            ]:
+                now = iso_now()
+                conn.execute(
+                    "INSERT INTO projects (id, name, brand, domain, scenario, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (new_id("proj"), name, brand, domain, scenario, now),
+                )
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM projects ORDER BY created_at ASC").fetchall()
+        return [dict(row) for row in rows]
+
+    def create_project(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("project payload must be a JSON object")
+        name = clean_text(payload.get("name"), 180)
+        brand = clean_text(payload.get("brand"), 180)
+        domain = clean_text(payload.get("domain"), 250).lower()
+        scenario = clean_text(payload.get("scenario"), 40)
+        if not name or not brand or not domain:
+            raise ValueError("name, brand, and domain are required")
+        if scenario not in ALLOWED_SCENARIOS:
+            raise ValueError("scenario must be software, product, or local")
+        if not re.match(r"^[a-z0-9.-]+(?::[0-9]+)?$", domain):
+            parsed = urllib.parse.urlparse(domain)
+            if parsed.scheme in {"http", "https"} and parsed.hostname:
+                domain = parsed.netloc.lower()
+            else:
+                raise ValueError("domain must be a hostname")
+        project = {
+            "id": new_id("proj"),
+            "name": name,
+            "brand": brand,
+            "domain": domain,
+            "scenario": scenario,
+            "created_at": iso_now(),
+        }
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO projects (id, name, brand, domain, scenario, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    project["id"],
+                    project["name"],
+                    project["brand"],
+                    project["domain"],
+                    project["scenario"],
+                    project["created_at"],
+                ),
+            )
+        return project
+
+    def get_project(self, project_id: str) -> dict[str, Any]:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not row:
+            raise KeyError("project not found")
+        return dict(row)
+
+    def list_project_missions(self, project_id: str) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM missions WHERE project_id = ? ORDER BY created_at DESC",
+                (project_id,),
+            ).fetchall()
+        return [self._mission_from_row(row) for row in rows]
+
+    def create_mission(self, payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        project_id = clean_text(payload.get("project_id"), 80)
+        self.get_project(project_id)
+        intent = clean_text(payload.get("intent"), 6000)
+        mode = clean_text(payload.get("mode") or "sandbox", 20)
+        client_request_id = clean_text(payload.get("client_request_id"), 180)
+        if not intent:
+            raise ValueError("intent is required")
+        if mode not in ALLOWED_MODES:
+            raise ValueError("mode must be sandbox or live")
+        if not client_request_id:
+            raise ValueError("client_request_id is required for deduplication")
+        budget = {
+            "max_calls": int(clamp_number(payload.get("max_calls"), 8, 0, 16)),
+            "calls": 0,
+            "max_seconds": int(clamp_number(payload.get("max_seconds"), 120, 5, 300)),
+            "elapsed_seconds": 0.0,
+            "max_cost_usd": round(clamp_number(payload.get("max_cost_usd"), 0.50, 0.0, 2.0), 4),
+            "reserved_usd": 0.0,
+            "estimated_usd": 0.0,
+            "billed_usd": None,
+            "estimate_note": "reserved_usd and estimated_usd are conservative local controls; billed_usd is null because provider billing is not fetched or guaranteed by this MVP",
+        }
+        mission = {
+            "id": new_id("mis"),
+            "project_id": project_id,
+            "intent": intent,
+            "mode": mode,
+            "status": "queued",
+            "created_at": iso_now(),
+            "updated_at": iso_now(),
+            "stopping_reason": None,
+            "error": None,
+            "tasks": [],
+            "events": [],
+            "answers": [],
+            "sources": [],
+            "findings": [],
+            "budget": budget,
+            "decision": None,
+            "forge": None,
+        }
+        try:
+            with closing(self._connect()) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO missions (
+                        id, project_id, client_request_id, intent, mode, status, created_at,
+                        updated_at, stopping_reason, error, budget_json, decision_json,
+                        forge_json, tasks_json, events_json, answers_json, sources_json,
+                        findings_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mission["id"],
+                        project_id,
+                        client_request_id,
+                        intent,
+                        mode,
+                        "queued",
+                        mission["created_at"],
+                        mission["updated_at"],
+                        None,
+                        None,
+                        json.dumps(budget),
+                        None,
+                        None,
+                        "[]",
+                        "[]",
+                        "[]",
+                        "[]",
+                        "[]",
+                    ),
+                )
+            return mission, True
+        except sqlite3.IntegrityError:
+            return self.get_mission_by_request(project_id, client_request_id), False
+
+    def get_mission_by_request(self, project_id: str, client_request_id: str) -> dict[str, Any]:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM missions WHERE project_id = ? AND client_request_id = ?",
+                (project_id, client_request_id),
+            ).fetchone()
+        if not row:
+            raise KeyError("mission not found")
+        return self._mission_from_row(row)
+
+    def get_mission(self, mission_id: str) -> dict[str, Any]:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
+        if not row:
+            raise KeyError("mission not found")
+        return self._mission_from_row(row)
+
+    def _mission_from_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        mission = {
+            "id": row["id"],
+            "project_id": row["project_id"],
+            "intent": row["intent"],
+            "mode": row["mode"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "stopping_reason": row["stopping_reason"],
+            "error": row["error"],
+            "tasks": json_list(row["tasks_json"]),
+            "events": json_list(row["events_json"]),
+            "answers": json_list(row["answers_json"]),
+            "sources": json_list(row["sources_json"]),
+            "findings": json_list(row["findings_json"]),
+            "budget": json_dict(row["budget_json"]),
+            "decision": json_loads(row["decision_json"], None),
+            "forge": json_loads(row["forge_json"], None),
+        }
+        return self._reinterpret_source_kinds(mission)
+
+    def _reinterpret_source_kinds(self, mission: dict[str, Any]) -> dict[str, Any]:
+        try:
+            project = self.get_project(mission["project_id"])
+        except Exception:
+            return mission
+        sources = mission.get("sources")
+        if not isinstance(sources, list):
+            mission["sources"] = []
+            return mission
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            original_kind = source.get("publisher_kind") or source.get("kind")
+            if "publisher_kind" not in source and original_kind:
+                source["publisher_kind"] = original_kind
+            if "raw_original_text" not in source and source.get("text"):
+                source["raw_original_text"] = source["text"]
+            if url_matches_domain(source.get("url", ""), project.get("domain", "")):
+                source["kind"] = "owned"
+            elif original_kind == "owned":
+                source["kind"] = "competitor"
+        return mission
+
+    def _update_json_field(self, mission_id: str, field: str, value: Any) -> None:
+        if field not in {
+            "budget_json",
+            "decision_json",
+            "forge_json",
+            "tasks_json",
+            "events_json",
+            "answers_json",
+            "sources_json",
+            "findings_json",
+        }:
+            raise ValueError("invalid JSON field")
+        with self._lock:
+            with closing(self._connect()) as conn:
+                conn.execute(
+                    f"UPDATE missions SET {field} = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(value), iso_now(), mission_id),
+                )
+
+    def _append_json_list(self, mission_id: str, field: str, item: dict[str, Any]) -> str:
+        with self._lock:
+            mission = self.get_mission(mission_id)
+            key = field.replace("_json", "")
+            values = mission[key]
+            values.append(item)
+            self._update_json_field(mission_id, field, values)
+            return item["id"]
+
+    def mark_running(self, mission_id: str) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "UPDATE missions SET status = 'running', updated_at = ? WHERE id = ? AND status = 'queued'",
+                (iso_now(), mission_id),
+            )
+
+    def finish_mission(self, mission_id: str, status: str, stopping_reason: str, error: str | None) -> None:
+        with self._lock:
+            mission = self.get_mission(mission_id)
+            if mission["status"] == "cancelled" and status != "cancelled":
+                return
+            budget = mission["budget"]
+            budget["elapsed_seconds"] = round(self.active_elapsed_seconds(mission), 3)
+            budget.pop("active_segment_started_at", None)
+            tasks = mission["tasks"]
+            terminal_task_status = "cancelled" if status in {"cancelled", "partial", "budget_exceeded"} else "failed"
+            if status == "completed":
+                terminal_task_status = "completed"
+            for task in tasks:
+                if task.get("status") in {"queued", "running"}:
+                    task["status"] = terminal_task_status
+                    task["completed_at"] = iso_now()
+                    task["result"] = task.get("result") or f"Mission ended: {stopping_reason}"
+            with closing(self._connect()) as conn:
+                conn.execute(
+                    """
+                    UPDATE missions
+                    SET status = ?, stopping_reason = ?, error = ?, budget_json = ?,
+                        tasks_json = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, stopping_reason, error, json.dumps(budget), json.dumps(tasks), iso_now(), mission_id),
+                )
+
+    def reserve_budget(self, mission_id: str, calls: int, reserved_usd: float, elapsed_seconds: float) -> None:
+        with self._lock:
+            mission = self.get_mission(mission_id)
+            budget = mission["budget"]
+            budget["calls"] = int(budget.get("calls", 0)) + calls
+            budget["reserved_usd"] = round(float(budget.get("reserved_usd", 0.0)) + reserved_usd, 6)
+            budget["elapsed_seconds"] = round(elapsed_seconds, 3)
+            self._update_json_field(mission_id, "budget_json", budget)
+
+    def elapsed_seconds(self, mission: dict[str, Any]) -> float:
+        return self.active_elapsed_seconds(mission)
+
+    def active_elapsed_seconds(self, mission: dict[str, Any]) -> float:
+        budget = mission.get("budget") or {}
+        stored = float(budget.get("elapsed_seconds") or 0.0)
+        if mission.get("status") in ACTIVE_STATUSES:
+            try:
+                created = parse_utc(mission["created_at"])
+                return max(stored, max(0.0, (datetime.now(timezone.utc) - created).total_seconds()))
+            except (KeyError, TypeError, ValueError):
+                return stored
+        try:
+            started = parse_utc(budget.get("active_segment_started_at"))
+            return stored + max(0.0, (datetime.now(timezone.utc) - started).total_seconds())
+        except (TypeError, ValueError):
+            return stored
+
+    def remaining_seconds(self, mission_id: str, ceiling: float) -> float:
+        mission = self.get_mission(mission_id)
+        budget = mission.get("budget") or {}
+        remaining = float(budget.get("max_seconds", 0.0)) - self.active_elapsed_seconds(mission)
+        return max(0.1, min(float(ceiling), remaining))
+
+    def complete_active_segment(self, mission_id: str) -> None:
+        with self._lock:
+            mission = self.get_mission(mission_id)
+            budget = mission["budget"]
+            budget["elapsed_seconds"] = round(self.active_elapsed_seconds(mission), 3)
+            budget.pop("active_segment_started_at", None)
+            self._update_json_field(mission_id, "budget_json", budget)
+
+    def wall_elapsed_seconds(self, mission: dict[str, Any]) -> float:
+        try:
+            created = parse_utc(mission["created_at"])
+            return max(0.0, (datetime.now(timezone.utc) - created).total_seconds())
+        except (KeyError, TypeError, ValueError):
+            return float((mission.get("budget") or {}).get("elapsed_seconds") or 0.0)
+
+    def reserve_budget_if_available(
+        self,
+        mission_id: str,
+        calls: int,
+        reserved_usd: float,
+        allowed_statuses: set[str],
+    ) -> tuple[bool, str]:
+        with self._lock:
+            mission = self.get_mission(mission_id)
+            if mission["status"] not in allowed_statuses:
+                return False, "mission_not_admitting_work"
+            budget = mission["budget"]
+            elapsed = self.active_elapsed_seconds(mission)
+            if elapsed >= float(budget.get("max_seconds", 0)):
+                return False, "time_limit"
+            if int(budget.get("calls", 0)) + calls > int(budget.get("max_calls", 0)):
+                return False, "call_limit"
+            if round(float(budget.get("reserved_usd", 0.0)) + reserved_usd, 6) > float(budget.get("max_cost_usd", 0.0)):
+                return False, "cost_reservation_limit"
+            budget["calls"] = int(budget.get("calls", 0)) + calls
+            budget["reserved_usd"] = round(float(budget.get("reserved_usd", 0.0)) + reserved_usd, 6)
+            budget["elapsed_seconds"] = round(elapsed, 3)
+            if mission["status"] not in ACTIVE_STATUSES and not budget.get("active_segment_started_at"):
+                budget["active_segment_started_at"] = iso_now()
+            self._update_json_field(mission_id, "budget_json", budget)
+            return True, "reserved"
+
+    def add_estimated_cost(self, mission_id: str, estimated_usd: float) -> None:
+        with self._lock:
+            mission = self.get_mission(mission_id)
+            budget = mission["budget"]
+            budget["estimated_usd"] = round(float(budget.get("estimated_usd", 0.0)) + estimated_usd, 6)
+            budget["billed_usd"] = None
+            self._update_json_field(mission_id, "budget_json", budget)
+
+    def add_task(self, mission_id: str, role: str, title: str, trigger: str) -> str:
+        task = {
+            "id": new_id("task"),
+            "role": role,
+            "title": title,
+            "status": "running",
+            "trigger": trigger,
+            "result": "",
+            "started_at": iso_now(),
+        }
+        return self._append_json_list(mission_id, "tasks_json", task)
+
+    def _update_task(self, mission_id: str, task_id: str, status: str, result: str) -> None:
+        mission = self.get_mission(mission_id)
+        for task in mission["tasks"]:
+            if task["id"] == task_id:
+                task["status"] = status
+                task["result"] = clean_text(result, 2000)
+                task["completed_at"] = iso_now()
+                break
+        self._update_json_field(mission_id, "tasks_json", mission["tasks"])
+
+    def complete_task(self, mission_id: str, task_id: str, result: str) -> None:
+        self._update_task(mission_id, task_id, "completed", result)
+
+    def fail_task(self, mission_id: str, task_id: str, result: str) -> None:
+        self._update_task(mission_id, task_id, "failed", result)
+
+    def add_event(self, mission_id: str, role: str, message: str, kind: str) -> str:
+        event = {
+            "id": new_id("evt"),
+            "timestamp": iso_now(),
+            "role": role,
+            "message": clean_text(message, 1200),
+            "kind": kind,
+        }
+        return self._append_json_list(mission_id, "events_json", event)
+
+    def add_answer(self, mission_id: str, answer: dict[str, Any]) -> str:
+        public_answer = {k: v for k, v in answer.items() if not k.startswith("_") and k != "estimated_usd"}
+        return self._append_json_list(mission_id, "answers_json", public_answer)
+
+    def add_source(self, mission_id: str, source: dict[str, Any]) -> str:
+        source = dict(source)
+        source["text"] = clean_text(source.get("text", ""), 1400)
+        return self._append_json_list(mission_id, "sources_json", source)
+
+    def add_finding(self, mission_id: str, finding: dict[str, Any]) -> str:
+        return self._append_json_list(mission_id, "findings_json", finding)
+
+    def set_decision(self, mission_id: str, status: str, note: str) -> dict[str, Any]:
+        if status not in {"accepted", "rejected", "deferred"}:
+            raise ValueError("status must be accepted, rejected, or deferred")
+        decision = {"status": status, "note": clean_text(note, 2000), "recorded_at": iso_now()}
+        self._update_json_field(mission_id, "decision_json", decision)
+        self.add_event(mission_id, "Coordinator", f"Decision recorded: {status}", "decision")
+        return self.get_mission(mission_id)
+
+    def set_forge(self, mission_id: str, forge: dict[str, Any]) -> None:
+        self._update_json_field(mission_id, "forge_json", forge)
+
+    def cancel_mission(self, mission_id: str) -> dict[str, Any]:
+        with self._lock:
+            mission = self.get_mission(mission_id)
+            if mission["status"] in {"completed", "failed", "budget_exceeded", "cancelled"}:
+                return mission
+            for task in mission["tasks"]:
+                if task["status"] in {"queued", "running"}:
+                    task["status"] = "cancelled"
+                    task["completed_at"] = iso_now()
+                    task["result"] = task.get("result") or "Cancelled before further dispatch."
+            self._update_json_field(mission_id, "tasks_json", mission["tasks"])
+            self.add_event(mission_id, "Coordinator", "Cancellation requested; no new work will be dispatched.", "state")
+            with closing(self._connect()) as conn:
+                conn.execute(
+                    "UPDATE missions SET status = 'cancelled', stopping_reason = 'cancelled', updated_at = ? WHERE id = ?",
+                    (iso_now(), mission_id),
+                )
+            return self.get_mission(mission_id)
+
+
+class OrreryHTTPServer(ThreadingHTTPServer):
+    def __init__(self, server_address, RequestHandlerClass, store: MissionStore, runner: MissionRunner, config: ProcessConfig):  # type: ignore[no-untyped-def]
+        super().__init__(server_address, RequestHandlerClass)
+        self.store = store
+        self.runner = runner
+        self.config = config
+        self.csrf_token = secrets.token_urlsafe(32)
+        host, port = self.server_address
+        self.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        self.allowed_origins = {f"http://{host}" for host in self.allowed_hosts}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: OrreryHTTPServer
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        safe = fmt % tuple(str(arg).replace("\n", " ") for arg in args)
+        safe = re.sub(r"([A-Z]+) ([^ ?]+)\?[^ ]+", r"\1 \2?...", safe)
+        sys.stderr.write(f"{self.address_string()} - {safe}\n")
+
+    def do_GET(self) -> None:
+        self.handle_request("GET")
+
+    def do_POST(self) -> None:
+        self.handle_request("POST")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Allow", "GET, POST, OPTIONS")
+        self.end_headers()
+
+    def handle_request(self, method: str) -> None:
+        try:
+            self.connection.settimeout(10)
+        except OSError:
+            pass
+        try:
+            if not self._host_allowed():
+                self.json_error(403, "foreign host rejected")
+                return
+            if method == "POST" and not self._csrf_allowed():
+                self.json_error(403, "csrf validation failed")
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            if method == "GET":
+                self.route_get(path, parsed)
+            elif method == "POST":
+                self.route_post(path)
+            else:
+                self.json_error(405, "method not allowed")
+        except ValueError as exc:
+            self.json_error(400, str(exc))
+        except KeyError as exc:
+            self.json_error(404, str(exc).strip("'") or "not found")
+        except (TimeoutError, socket.timeout):
+            self.json_error(408, "request timed out")
+        except Exception:
+            self.json_error(500, "server error")
+
+    def _host_allowed(self) -> bool:
+        host = self.headers.get("Host", "")
+        return host in self.server.allowed_hosts
+
+    def _csrf_allowed(self) -> bool:
+        origin = self.headers.get("Origin")
+        if origin and origin not in self.server.allowed_origins:
+            return False
+        referer = self.headers.get("Referer")
+        if referer:
+            parsed = urllib.parse.urlparse(referer)
+            referer_origin = f"{parsed.scheme}://{parsed.netloc}"
+            if referer_origin not in self.server.allowed_origins:
+                return False
+        return self.headers.get("X-CSRF-Token") == self.server.csrf_token
+
+    def read_json_body(self) -> dict[str, Any]:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if length < 0:
+            raise ValueError("invalid Content-Length")
+        if length > MAX_JSON_BODY_BYTES:
+            raise ValueError("request body too large")
+        try:
+            raw = self.rfile.read(length)
+        except (TimeoutError, socket.timeout) as exc:
+            raise ValueError("request body timed out") from exc
+        if not raw:
+            return {}
+        try:
+            decoded = raw.decode("utf-8")
+            payload = json.loads(decoded)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("request body must be valid JSON") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("request body must be a JSON object")
+        return payload
+
+    def route_get(self, path: str, parsed: urllib.parse.ParseResult) -> None:
+        if path == "/api/health":
+            self.json_response({"ok": True})
+            return
+        if path == "/api/bootstrap":
+            self.json_response(
+                {
+                    "csrf_token": self.server.csrf_token,
+                    "projects": self.server.store.list_projects(),
+                    "capabilities": {
+                        "openai_configured": self.server.config.openai_configured(),
+                        "live_available": self.server.config.openai_configured(),
+                        "model": MODEL_NAME,
+                        "local_only": True,
+                    },
+                }
+            )
+            return
+        if path == "/api/projects":
+            self.json_response(self.server.store.list_projects())
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/missions", path)
+        if match:
+            self.json_response(self.server.store.list_project_missions(match.group(1)))
+            return
+        match = re.fullmatch(r"/api/missions/([^/]+)/export", path)
+        if match:
+            mission = self.server.store.get_mission(match.group(1))
+            params = urllib.parse.parse_qs(parsed.query)
+            fmt = (params.get("format") or ["json"])[0]
+            if fmt == "markdown":
+                self.download_bytes(
+                    render_mission_markdown(mission).encode("utf-8"),
+                    "text/markdown; charset=utf-8",
+                    f"{mission['id']}.md",
+                )
+            elif fmt == "json":
+                self.download_bytes(
+                    json.dumps(mission, indent=2).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                    f"{mission['id']}.json",
+                )
+            else:
+                raise ValueError("format must be json or markdown")
+            return
+        match = re.fullmatch(r"/api/missions/([^/]+)", path)
+        if match:
+            self.json_response(self.server.store.get_mission(match.group(1)))
+            return
+        self.serve_static(path)
+
+    def route_post(self, path: str) -> None:
+        payload = self.read_json_body()
+        if path == "/api/config":
+            key = clean_text(payload.get("openai_api_key"), 20_000)
+            self.json_response({"openai_configured": self.server.config.set_openai_api_key(key)})
+            return
+        if path == "/api/projects":
+            self.json_response(self.server.store.create_project(payload))
+            return
+        if path == "/api/missions":
+            if clean_text(payload.get("mode") or "sandbox", 20) == "live" and not self.server.config.openai_configured():
+                raise ValueError("live mode is unavailable until an OpenAI API key is configured")
+            mission, created = self.server.store.create_mission(payload)
+            if created:
+                self.server.runner.dispatch(mission["id"])
+            self.json_response(mission)
+            return
+        match = re.fullmatch(r"/api/missions/([^/]+)/cancel", path)
+        if match:
+            self.json_response(self.server.store.cancel_mission(match.group(1)))
+            return
+        match = re.fullmatch(r"/api/missions/([^/]+)/decision", path)
+        if match:
+            mission = self.server.store.set_decision(
+                match.group(1),
+                clean_text(payload.get("status"), 40),
+                clean_text(payload.get("note"), 2000),
+            )
+            self.json_response(mission)
+            return
+        match = re.fullmatch(r"/api/missions/([^/]+)/forge", path)
+        if match:
+            mission = self.server.runner.run_forge(
+                match.group(1),
+                clean_text(payload.get("finding_id"), 80),
+                clean_text(payload.get("candidate"), 4000) or None,
+            )
+            self.json_response(mission)
+            return
+        self.json_error(404, "not found")
+
+    def serve_static(self, path: str) -> None:
+        base = Path(__file__).resolve().parent / "public"
+        base_resolved = base.resolve()
+        decoded_path = urllib.parse.unquote(path)
+        relative = "index.html" if decoded_path == "/" else decoded_path.lstrip("/")
+        relative_path = Path(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            self.json_error(404, "not found")
+            return
+        target = base / relative_path
+        try:
+            resolved = target.resolve()
+        except FileNotFoundError:
+            self.json_error(404, "not found")
+            return
+        try:
+            resolved.relative_to(base_resolved)
+        except ValueError:
+            self.json_error(404, "not found")
+            return
+        if not resolved.is_file():
+            self.json_error(404, "not found")
+            return
+        body = resolved.read_bytes()
+        content_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json_response(self, data: Any, status: int = 200) -> None:
+        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json_error(self, status: int, message: str) -> None:
+        self.json_response({"error": clean_text(message, 1000)}, status=status)
+
+    def download_bytes(self, body: bytes, content_type: str, filename: str) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def render_mission_markdown(mission: dict[str, Any]) -> str:
+    lines = [
+        f"# Orrery Mission {mission['id']}",
+        "",
+        f"- Mode: {mission['mode']}",
+        f"- Status: {mission['status']}",
+        f"- Intent: {mission['intent']}",
+        f"- Stopping reason: {mission.get('stopping_reason') or 'n/a'}",
+        "",
+        "## Answers",
+    ]
+    for answer in mission["answers"]:
+        lines.extend(
+            [
+                f"### {answer['query']}",
+                f"- Engine: {answer['engine']}",
+                f"- Collection mode: {answer['collection_mode']}",
+                f"- Brand present: {answer['brand_present']}",
+                f"- Owned citation: {answer['owned_citation']}",
+                "",
+                answer["text"],
+                "",
+            ]
+        )
+        for citation in answer.get("citations", []):
+            lines.append(f"- Source: {citation.get('title') or citation.get('url')} ({citation.get('url')})")
+            if citation.get("quote"):
+                lines.append(f"  Quote: {citation['quote']}")
+        lines.append("")
+    lines.append("## Findings")
+    for finding in mission["findings"]:
+        lines.extend(
+            [
+                f"### {finding['title']}",
+                f"- Status: {finding['status']}",
+                f"- Severity: {finding['severity']}",
+                f"- Summary: {finding['summary']}",
+                f"- Proposed action: {finding['proposed_action']}",
+                f"- Verification plan: {finding['verification_plan']}",
+                "",
+            ]
+        )
+    lines.append("## Sources")
+    for source in mission["sources"]:
+        synthetic = "synthetic" if source.get("is_synthetic") else "public"
+        lines.extend(
+            [
+                f"- {source['title']} ({source['url']})",
+                f"  Label: {source['kind']}; {synthetic}; status={source.get('status') or 'n/a'}",
+                f"  Excerpt: {source.get('text') or ''}",
+            ]
+        )
+    if mission.get("forge"):
+        forge = mission["forge"]
+        lines.extend(
+            [
+                "",
+                "## Forge",
+                f"- Status: {forge['status']}",
+                f"- Mode: {forge['mode']}",
+                f"- Delta: {forge['delta']}",
+                f"- Baseline brand present: {forge['baseline_brand_present']}",
+                f"- Intervention brand present: {forge['intervention_brand_present']}",
+            ]
+        )
+    return "\n".join(lines).strip() + "\n"
+
+
+def build_server(port: int, data_dir: Path) -> OrreryHTTPServer:
+    config = ProcessConfig()
+    store = MissionStore(data_dir)
+    provider = OpenAIResponsesProvider(config.get_openai_api_key)
+    runner = MissionRunner(store, provider)
+    return OrreryHTTPServer(("127.0.0.1", port), Handler, store, runner, config)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run the local Orrery MVP backend.")
+    parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--data-dir", required=True)
+    args = parser.parse_args(argv)
+    data_dir = Path(args.data_dir).expanduser()
+    if not data_dir.is_absolute():
+        parser.error("--data-dir must be an absolute path")
+    server = build_server(args.port, data_dir)
+    print(f"Orrery backend listening on http://127.0.0.1:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
