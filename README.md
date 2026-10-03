@@ -16,6 +16,23 @@ Open http://127.0.0.1:8787. Data persists in SQLite at the specified directory.
 The server binds to loopback and is a single-operator pilot, not a publicly hosted
 multi-tenant service.
 
+## First run
+
+Click **Try an example** at the top. Orrery selects a fictional brand, fills in a
+buyer question, and runs a free demo. The result says whether the brand appeared
+and its website was cited, shows the saved answer, and explains what to do next.
+
+For your own company, click **Use my brand** (or select an existing brand).
+Save its brand name, website and business type. Enter a question a customer would
+ask, such as “What are the best car insurance comparison websites?” Connect your
+existing OpenAI API key, select **Live research**, then click **Research this question**.
+Demo mode uses fictional evidence even when your own brand is selected.
+
+To try a content change, click **Test a better passage**, write a factual paragraph,
+then click **Compare before and after**. This tests the passage against fixed
+evidence; it does not publish anything. Research limits and the task history are
+available in expandable sections. Download the saved report as Markdown or JSON.
+
 ## Research modes
 
 **Rehearsal** works immediately without keys. Its authored fictional software,

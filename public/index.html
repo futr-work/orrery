@@ -11,7 +11,7 @@
 
     <header class="topbar">
       <div>
-        <p class="eyebrow">Single operator research workspace</p>
+        <p class="eyebrow">AI search visibility</p>
         <h1>Orrery</h1>
       </div>
       <div class="system-strip" aria-live="polite">
@@ -21,39 +21,59 @@
       </div>
     </header>
 
+    <section class="start-panel" aria-labelledby="start-title">
+      <div>
+        <p class="eyebrow">Start here</p>
+        <h2 id="start-title">Would an AI answer recommend your brand?</h2>
+        <p>Ask a question your customer would ask. See whether the answer mentions your brand, links to your website, and what evidence it uses.</p>
+        <ol class="start-steps">
+          <li>Choose a brand</li>
+          <li>Ask a buyer question</li>
+          <li>Read the result and test a passage</li>
+        </ol>
+      </div>
+      <div class="start-actions">
+        <button id="try-example" class="button button-primary" type="button" disabled>Try an example</button>
+        <button id="use-my-brand" class="button button-secondary" type="button">Use my brand</button>
+        <p id="start-mode-note" class="help-text">The example uses fictional sources and costs nothing. Research your actual brand by connecting OpenAI.</p>
+      </div>
+    </section>
+
     <main class="app-shell">
       <aside class="rail" aria-label="Projects and saved missions">
         <section class="rail-section">
           <div class="section-head">
             <div>
               <p class="eyebrow">Projects</p>
-              <h2>Workspace</h2>
+              <h2>Your brands</h2>
             </div>
           </div>
 
+          <details id="brand-setup" class="setup-details">
+            <summary>Add your brand</summary>
+            <p class="help-text">Enter the company or product you want to study. Live research requires an OpenAI API key.</p>
           <form id="project-form" class="project-form">
-            <label>
-              <span>Name</span>
-              <input id="project-name" name="name" autocomplete="off" required placeholder="Northstar demo" />
-            </label>
+            <input id="project-name" name="name" type="hidden" />
             <label>
               <span>Brand</span>
               <input id="project-brand" name="brand" autocomplete="organization" required placeholder="Northstar" />
             </label>
             <label>
-              <span>Domain</span>
+              <span>Website</span>
               <input id="project-domain" name="domain" inputmode="url" required placeholder="example.com" />
             </label>
             <label>
-              <span>Scenario</span>
+              <span>Business type</span>
               <select id="project-scenario" name="scenario">
                 <option value="software">Software</option>
                 <option value="product">Product</option>
-                <option value="local">Local</option>
+                <option value="local">Local service</option>
               </select>
             </label>
-            <button class="button button-primary" type="submit">Create Project</button>
+            <button class="button button-primary" type="submit">Save brand</button>
           </form>
+          </details>
+          <p class="help-text">Select a saved brand below. Names ending in “Demo” are fictional examples.</p>
 
           <div id="project-list" class="list-stack" aria-live="polite"></div>
         </section>
@@ -61,8 +81,8 @@
         <section class="rail-section">
           <div class="section-head compact">
             <div>
-              <p class="eyebrow">Saved missions</p>
-              <h2>Records</h2>
+              <p class="eyebrow">History</p>
+              <h2>Saved research</h2>
             </div>
           </div>
           <div id="mission-list" class="list-stack empty">Select a project to view missions.</div>
@@ -73,40 +93,48 @@
         <form id="mission-form" class="mission-form">
           <div class="section-head">
             <div>
-              <p class="eyebrow">Research dispatch</p>
-              <h2>Mission Prompt</h2>
+              <p id="selected-brand-label" class="eyebrow">Choose a brand</p>
+              <h2>What would your customer ask?</h2>
             </div>
             <span id="mode-label" class="pill pill-teal">Rehearsal</span>
           </div>
 
-          <label class="wide-label" for="mission-intent">Prompt</label>
+          <label class="wide-label" for="mission-intent">Buyer question</label>
           <textarea
             id="mission-intent"
             name="intent"
-            rows="5"
+            rows="3"
             required
-            placeholder="What buyer question, source gap, or answer-engine behavior should Orrery inspect?"
+            placeholder="Example: What is the best cashflow software for a small service business?"
           ></textarea>
+          <div class="question-helper">
+            <p class="help-text">Ask about the problem your brand solves. A neutral question shows whether your brand appears naturally.</p>
+            <button id="use-sample-question" class="button button-secondary" type="button">Use a sample question</button>
+          </div>
 
           <div class="mode-grid" role="group" aria-label="Mission mode">
             <label class="mode-option">
               <input type="radio" name="mode" value="sandbox" checked />
               <span>
-                <strong>Rehearsal</strong>
-                <small>Computed sandbox over fictional evidence. No provider calls.</small>
+                <strong>Demo</strong>
+                <small>Fictional examples. Does not check your website or real AI answers.</small>
               </span>
             </label>
             <label class="mode-option" id="live-mode-option">
               <input type="radio" name="mode" value="live" />
               <span>
-                <strong>OpenAI native API observations</strong>
-                <small>Bounded Responses API run after server key configuration.</small>
+                <strong>Live research</strong>
+                <small>Uses the OpenAI API and web search. Connect your API key to enable.</small>
               </span>
             </label>
           </div>
 
+          <p id="research-mode-help" class="help-text"></p>
+          <details class="advanced-details">
+            <summary>Research limits · optional</summary>
+            <p class="help-text">Defaults are ready to use. Calls, active time and local cost estimates limit each run. Your provider invoice can differ.</p>
           <fieldset class="budget-grid">
-            <legend>Runtime Budget</legend>
+            <legend>Limits for this run</legend>
             <label>
               <span>Calls</span>
               <input id="max-calls" name="max_calls" type="number" min="1" max="20" value="8" />
@@ -116,17 +144,22 @@
               <input id="max-seconds" name="max_seconds" type="number" min="10" max="600" value="120" />
             </label>
             <label>
-              <span>USD cap</span>
+              <span>Estimated USD limit</span>
               <input id="max-cost" name="max_cost_usd" type="number" min="0" step="0.01" value="0.50" />
             </label>
           </fieldset>
+          </details>
 
           <div class="form-actions">
-            <button id="launch-button" class="button button-primary" type="submit">Launch Mission</button>
-            <button id="cancel-button" class="button button-danger" type="button" disabled>Cancel Active Mission</button>
+            <button id="launch-button" class="button button-primary" type="submit">Research this question</button>
+            <button id="cancel-button" class="button button-danger" type="button" disabled>Stop research</button>
           </div>
         </form>
 
+        <section id="result-summary" class="result-summary" aria-live="polite" tabindex="-1" hidden></section>
+
+        <details id="run-details" class="run-details">
+          <summary>Research details and task history</summary>
         <section class="status-panel" aria-live="polite">
           <div>
             <p class="eyebrow">Selected mission</p>
@@ -145,13 +178,14 @@
           </div>
           <div id="task-map" class="task-grid empty">No tasks recorded yet.</div>
         </section>
+        </details>
 
         <section class="evidence-grid">
           <article>
             <div class="section-head compact">
               <div>
                 <p class="eyebrow">Answers</p>
-                <h2>Observed Text</h2>
+                <h2>Answer details</h2>
               </div>
             </div>
             <div id="answer-list" class="record-list empty">No answers yet.</div>
@@ -172,7 +206,7 @@
           <div class="section-head">
             <div>
               <p class="eyebrow">Findings</p>
-              <h2>Supported Outcomes</h2>
+              <h2>What we found</h2>
             </div>
           </div>
           <div id="finding-list" class="finding-list empty">No findings yet.</div>
@@ -194,7 +228,7 @@
           <div class="section-head compact">
             <div>
               <p class="eyebrow">Decision notes</p>
-              <h2>Operator Readout</h2>
+              <h2>Your decision</h2>
             </div>
           </div>
           <form id="decision-form" class="decision-form">
@@ -208,29 +242,30 @@
             </label>
             <label>
               <span>Note</span>
-              <textarea id="decision-note" name="note" rows="4" placeholder="Record why this mission matters."></textarea>
+              <textarea id="decision-note" name="note" rows="4" placeholder="What will you do with this result? Optional."></textarea>
             </label>
             <button class="button button-secondary" type="submit">Save Decision</button>
           </form>
         </section>
 
-        <section class="inspector-section">
+        <section id="passage-test" class="inspector-section" tabindex="-1">
           <div class="section-head compact">
             <div>
-              <p class="eyebrow">Forge</p>
-              <h2>Candidate Replay</h2>
+              <p class="eyebrow">Improve the answer</p>
+              <h2>Test a better passage</h2>
             </div>
           </div>
+          <p class="help-text">Write a short, factual explanation of your product. Orrery compares the answer before and after adding that passage to the same evidence. It does not publish anything.</p>
           <form id="forge-form" class="forge-form">
             <label>
               <span>Finding</span>
               <select id="forge-finding" name="finding_id"></select>
             </label>
             <label>
-              <span>Candidate passage</span>
+              <span>Your proposed passage</span>
               <textarea id="forge-candidate" name="candidate" rows="5" placeholder="Write a factual passage to test against fixed evidence."></textarea>
             </label>
-            <button class="button button-secondary" type="submit">Run Controlled Forge</button>
+            <button class="button button-secondary" type="submit">Compare before and after</button>
           </form>
           <div id="forge-result" class="forge-result empty">No Forge run recorded.</div>
         </section>
@@ -239,7 +274,7 @@
           <div class="section-head compact">
             <div>
               <p class="eyebrow">Export</p>
-              <h2>Provenance</h2>
+              <h2>Download report</h2>
             </div>
           </div>
           <div class="export-actions">
@@ -270,13 +305,13 @@
           <button id="close-dialog" class="icon-button" type="button" aria-label="Close dialog">x</button>
         </div>
         <p class="muted">
-          The key is sent once to the local backend and cleared from this form. It is never written to browser storage by this page.
+          Connect an existing OpenAI API key to research real websites. Each live run uses your OpenAI account and may incur charges. The key stays in this local server’s memory and clears when the server restarts.
         </p>
         <label>
           <span>OpenAI API key</span>
           <input id="openai-key" name="openai_api_key" type="password" autocomplete="off" required />
         </label>
-        <button class="button button-primary" type="submit">Store For This Server Process</button>
+        <button class="button button-primary" type="submit">Enable live research</button>
       </form>
     </dialog>
 

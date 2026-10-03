@@ -10,6 +10,9 @@ const state = {
   activeMission: null,
   pollTimer: null,
   selectedInspection: null,
+  missionSubmitting: false,
+  demoLaunching: false,
+  pendingResultScroll: false,
 };
 
 const els = {
@@ -48,6 +51,20 @@ const els = {
   openaiKey: document.querySelector("#openai-key"),
   closeDialog: document.querySelector("#close-dialog"),
   toast: document.querySelector("#toast"),
+  tryExample: document.querySelector("#try-example"),
+  useMyBrand: document.querySelector("#use-my-brand"),
+  brandSetup: document.querySelector("#brand-setup"),
+  sampleQuestion: document.querySelector("#use-sample-question"),
+  selectedBrandLabel: document.querySelector("#selected-brand-label"),
+  researchModeHelp: document.querySelector("#research-mode-help"),
+  startModeNote: document.querySelector("#start-mode-note"),
+  resultSummary: document.querySelector("#result-summary"),
+  runDetails: document.querySelector("#run-details"),
+  inspector: document.querySelector(".inspector"),
+  evidenceGrid: document.querySelector(".evidence-grid"),
+  findingsPanel: document.querySelector(".findings-panel"),
+  passageTest: document.querySelector("#passage-test"),
+  appShell: document.querySelector(".app-shell"),
 };
 
 function text(value, fallback = "") {
@@ -103,9 +120,9 @@ function money(value) {
 }
 
 function modeName(mode, forgeMode) {
-  if (forgeMode === "api-controlled") return "API-controlled replay";
-  if (forgeMode === "rehearsal") return "Controlled rehearsal";
-  return mode === "live" ? "OpenAI native API observations" : "Rehearsal";
+  if (forgeMode === "api-controlled") return "Controlled live-model comparison";
+  if (forgeMode === "rehearsal") return "Demo passage comparison";
+  return mode === "live" ? "Live OpenAI API research" : "Demo · fictional evidence";
 }
 
 function statusClass(status) {
@@ -191,10 +208,18 @@ function activeProject() {
 }
 
 function setActiveProject(projectId) {
+  if (state.activeMission && state.activeMission.project_id !== projectId) {
+    stopPolling();
+    state.activeMission = null;
+    state.selectedInspection = null;
+    els.inspectionPanel.replaceChildren();
+    renderMission();
+  }
   state.activeProjectId = projectId;
   renderProjects();
   renderMissionList();
   updateLaunchState();
+  updateModeLabel();
   if (projectId && !state.missionsByProject.has(projectId)) {
     loadProjectMissions(projectId).catch((error) => toast(error.message, "bad"));
   }
@@ -205,8 +230,8 @@ function renderCapabilities() {
   els.healthPill.textContent = "Local API ready";
   els.healthPill.className = "pill pill-good";
   els.capabilityPill.textContent = configured
-    ? `Live enabled: ${text(state.capabilities.model, "model")}`
-    : "Live disabled until OpenAI is configured";
+    ? "Live research enabled"
+    : "Demo ready · connect OpenAI for live research";
   els.capabilityPill.className = configured ? "pill pill-teal" : "pill pill-warn";
 
   const liveInput = els.liveModeOption.querySelector("input");
@@ -216,6 +241,9 @@ function renderCapabilities() {
     els.missionForm.elements.mode.value = "sandbox";
   }
   updateModeLabel();
+  els.startModeNote.textContent = configured
+    ? "The example uses fictional sources and costs nothing. Choose your own brand for live research."
+    : "The example uses fictional sources and costs nothing. Research your actual brand by connecting OpenAI.";
 }
 
 function renderProjects() {
@@ -276,6 +304,15 @@ function renderMissionList() {
 
 function renderMission() {
   const mission = state.activeMission;
+  els.resultSummary.hidden = !mission;
+  els.runDetails.hidden = !mission;
+  els.inspector.hidden = !mission;
+  els.evidenceGrid.hidden = !mission || !(mission.answers || []).length;
+  els.findingsPanel.hidden = !mission || !(mission.findings || []).length;
+  els.appShell.classList.toggle("no-results", !mission);
+  els.decisionForm.querySelector("button").disabled = !mission;
+  els.forgeForm.querySelector("button").disabled = !mission || !["completed", "partial"].includes(mission.status) || !(mission.findings || []).length;
+  renderResultSummary(mission);
   if (!mission) {
     els.missionTitle.textContent = "No mission loaded";
     els.missionSubtitle.textContent = "Create or select a mission to inspect recorded work.";
@@ -286,7 +323,7 @@ function renderMission() {
     setEmpty(els.findingList, "No findings yet.", "finding-list");
     setEmpty(els.eventList, "No events yet.", "event-list");
     setEmpty(els.inspectionPanel, "Select an answer, source, or finding.", "inspection-panel");
-    setEmpty(els.forgeResult, "No Forge run recorded.", "forge-result");
+    setEmpty(els.forgeResult, "Write a factual passage above, then compare the two answers.", "forge-result");
     els.forgeFinding.replaceChildren();
     els.cancelButton.disabled = true;
     updateExportLinks();
@@ -307,6 +344,98 @@ function renderMission() {
   updateExportLinks();
   els.cancelButton.disabled = !ACTIVE_STATUSES.has(mission.status);
   renderMissionList();
+  updateLaunchState();
+}
+
+function sampleQuestion(project) {
+  const exampleDomains = new Set(["northstarledger.example", "cascadiapackworks.example", "arroyocyclestudio.example"]);
+  if (project && !exampleDomains.has(project.domain)) {
+    return "Which [type of product or service] is best for [your customer] who needs [the problem you solve]?";
+  }
+  const questions = {
+    software: "What is the best cashflow software for a small service business that needs invoice aging and weekly forecast notes?",
+    product: "Which lightweight commuter backpack has weather protection, an external pocket, and room for a laptop?",
+    local: "Which local bicycle workshop offers commuter bike repairs and clear service scheduling?",
+  };
+  return questions[project && project.scenario] || questions.software;
+}
+
+function showResult() {
+  if (els.resultSummary.hidden) return;
+  els.resultSummary.scrollIntoView({ behavior: "smooth", block: "start" });
+  els.resultSummary.focus({ preventScroll: true });
+}
+
+function preparePassageTest() {
+  const mission = state.activeMission;
+  if (!mission) return;
+  const finding = (mission.findings || [])[0];
+  if (finding) inspectFinding(finding);
+  els.passageTest.scrollIntoView({ behavior: "smooth", block: "start" });
+  els.forgeCandidate.focus({ preventScroll: true });
+}
+
+function renderResultSummary(mission) {
+  els.resultSummary.replaceChildren();
+  if (!mission) return;
+  const project = state.projects.find((item) => item.id === mission.project_id);
+  const brand = project ? project.brand : "The studied brand";
+  const answers = mission.answers || [];
+  const answer = answers[0];
+  const active = ACTIVE_STATUSES.has(mission.status);
+  const title = active ? "Researching your question…" : answer
+    ? brand + (answer.brand_present ? " appeared in the first answer." : " was missing from the first answer.")
+    : "Research stopped before an answer was saved.";
+  els.resultSummary.append(
+    el("p", { class: "eyebrow", text: mission.mode === "live" ? "Live OpenAI API result" : "Example result · fictional evidence" }),
+    el("h2", { text: title }),
+    el("p", { text: mission.intent }),
+  );
+  if (active) {
+    els.resultSummary.append(el("p", { text: "Orrery is collecting an answer, checking its sources, and deciding whether a follow-up is needed. You can stop the research at any time." }));
+    return;
+  }
+  if (state.pendingResultScroll) {
+    state.pendingResultScroll = false;
+    window.requestAnimationFrame(showResult);
+  }
+  if (!answer) {
+    els.resultSummary.append(el("p", { text: text(mission.error || mission.stopping_reason, "Try the example, or check your connection and run the question again.") }));
+    return;
+  }
+  els.resultSummary.append(
+    el("div", { class: "result-flags" }, [
+      el("span", { text: "Brand mentioned: " + (answer.brand_present ? "Yes" : "No") }),
+      el("span", { text: "Your website cited: " + (answer.owned_citation ? "Yes" : "No") }),
+      el("span", { text: "Sources preserved: " + (mission.sources || []).length }),
+    ]),
+    el("h3", { text: "What the answer said" }),
+    el("p", { text: answer.text }),
+    el("p", { class: "help-text", text: mission.mode === "live"
+      ? "This is one OpenAI API observation. It is not a consumer ChatGPT ranking or proof of future visibility."
+      : "This is a demonstration using fictional sources. It does not measure your real brand or website." }),
+  );
+  if (mission.status !== "completed") {
+    els.resultSummary.append(el("p", { class: "help-text", text: "This run ended early: " + text(mission.error || mission.stopping_reason, mission.status) + ". The saved answer is partial evidence." }));
+  }
+  const finding = (mission.findings || [])[0];
+  els.resultSummary.append(el("div", { class: "result-next" }, [
+    el("h3", { text: "What to do next" }),
+    el("p", { text: !finding || finding.status !== "supported"
+      ? "There is not enough evidence to recommend a change yet. Review the saved answer and sources first."
+      : answer.brand_present && answer.owned_citation
+        ? "Your brand and website both appeared. Check the cited sources for accuracy. You can also test different wording below."
+        : "Write a factual passage that answers this buyer question. Then compare whether the brand mention or website citation changes." }),
+    el("div", { class: "form-actions" }, [
+      finding && ["completed", "partial"].includes(mission.status)
+        ? el("button", { class: "button button-primary", type: "button", text: "Test a better passage", onClick: preparePassageTest }) : null,
+      el("button", { class: "button button-secondary", type: "button", text: "Read the sources", onClick: () => {
+        const source = (mission.sources || [])[0];
+        if (source) inspectSource(source);
+        els.evidenceGrid.scrollIntoView({ behavior: "smooth", block: "start" });
+      } }),
+    ]),
+  ]));
 }
 
 function setEmpty(container, message, baseClass) {
@@ -460,7 +589,7 @@ function renderDecision(decision) {
 
 function renderForge(forge) {
   if (!forge) {
-    setEmpty(els.forgeResult, "No Forge run recorded.", "forge-result");
+    setEmpty(els.forgeResult, "Write a factual passage above, then compare the two answers.", "forge-result");
     return;
   }
   els.forgeResult.className = "forge-result";
@@ -469,11 +598,15 @@ function renderForge(forge) {
       el("span", { class: "role", text: modeName(null, forge.mode) }),
       el("span", { class: `mini-pill ${statusClass(forge.status)}`, text: text(forge.status, "unknown") }),
     ]),
-    el("p", { text: `Delta: ${text(forge.delta, "not measured")}` }),
+    el("p", { text: forge.status !== "completed" ? "Comparison has not completed."
+      : Number(forge.delta) > 0 ? "The tested passage improved the tracked brand or citation signals in this controlled comparison."
+      : Number(forge.delta) < 0 ? "The tested passage reduced the tracked brand or citation signals."
+      : "The tested passage did not improve the tracked brand or citation signals." }),
+    el("p", { class: "help-text", text: "This experiment keeps the question and evidence fixed. A changed answer is not proof that a published page will gain visibility." }),
     el("dl", { class: "forge-dl" }, [
-      el("dt", { text: "Baseline" }),
+      el("dt", { text: "Before your passage" }),
       el("dd", { text: text(forge.baseline_answer, "No baseline answer.") }),
-      el("dt", { text: "Intervention" }),
+      el("dt", { text: "After your passage" }),
       el("dd", { text: text(forge.intervention_answer, "No intervention answer.") }),
       el("dt", { text: "Conditions" }),
       el("dd", { text: formatStructuredValue(forge.conditions, "Fixed evidence comparison.") }),
@@ -571,10 +704,47 @@ function updateModeLabel() {
   const mode = els.missionForm.elements.mode.value;
   els.modeLabel.textContent = modeName(mode);
   els.modeLabel.className = mode === "live" ? "pill pill-good" : "pill pill-teal";
+  const project = activeProject();
+  els.selectedBrandLabel.textContent = project ? "Researching: " + project.brand : "Choose a brand";
+  els.researchModeHelp.textContent = mode === "live"
+    ? "This will research " + (project ? project.brand : "your selected brand") + " with OpenAI and web search, using your API account."
+    : "Demo uses a fictional " + (project ? project.scenario : "software") + " example. To research your real brand, connect OpenAI and select Live research.";
 }
 
 function updateLaunchState() {
-  els.launchButton.disabled = !state.activeProjectId;
+  const active = state.activeMission && ACTIVE_STATUSES.has(state.activeMission.status);
+  els.launchButton.disabled = !state.activeProjectId || !state.csrfToken || state.missionSubmitting || active;
+  els.tryExample.disabled = !state.csrfToken || state.demoLaunching || state.missionSubmitting || active;
+}
+
+async function tryExample() {
+  if (state.demoLaunching || state.missionSubmitting || (state.activeMission && ACTIVE_STATUSES.has(state.activeMission.status))) return;
+  state.demoLaunching = true;
+  setBusy(els.tryExample, true, "Running example…");
+  try {
+    let project = state.projects.find((item) => item.domain === "northstarledger.example");
+    if (!project) {
+      project = await api("/api/projects", { method: "POST", body: {
+        name: "Northstar Ledger Demo", brand: "Northstar Ledger", domain: "northstarledger.example", scenario: "software",
+      } });
+      state.projects.push(project);
+      state.missionsByProject.set(project.id, []);
+    }
+    setActiveProject(project.id);
+    els.missionIntent.value = sampleQuestion(project);
+    els.missionForm.elements.mode.value = "sandbox";
+    document.querySelector("#max-calls").value = 8;
+    document.querySelector("#max-seconds").value = 120;
+    document.querySelector("#max-cost").value = 0.5;
+    updateModeLabel();
+    await handleMissionSubmit({ preventDefault() {} });
+  } catch (error) {
+    toast(error.message, "bad");
+  } finally {
+    state.demoLaunching = false;
+    setBusy(els.tryExample, false, "Try an example");
+    updateLaunchState();
+  }
 }
 
 function updateExportLinks() {
@@ -614,8 +784,10 @@ async function loadMission(missionId) {
   const mission = await api(`/api/missions/${encodeURIComponent(missionId)}`);
   state.activeMission = mission;
   state.activeProjectId = mission.project_id || state.activeProjectId;
+  els.missionIntent.value = mission.intent || "";
   renderMission();
   renderProjects();
+  updateModeLabel();
   startPollingIfNeeded();
 }
 
@@ -647,7 +819,7 @@ function stopPolling() {
 async function handleProjectSubmit(event) {
   event.preventDefault();
   const body = {
-    name: document.querySelector("#project-name").value.trim(),
+    name: document.querySelector("#project-name").value.trim() || document.querySelector("#project-brand").value.trim(),
     brand: document.querySelector("#project-brand").value.trim(),
     domain: document.querySelector("#project-domain").value.trim(),
     scenario: document.querySelector("#project-scenario").value,
@@ -656,22 +828,26 @@ async function handleProjectSubmit(event) {
   try {
     const project = await api("/api/projects", { method: "POST", body });
     state.projects = [project, ...state.projects.filter((item) => item.id !== project.id)];
-    state.activeProjectId = project.id;
     state.missionsByProject.set(project.id, []);
+    setActiveProject(project.id);
     els.projectForm.reset();
+    els.brandSetup.open = false;
     renderProjects();
     renderMissionList();
     updateLaunchState();
-    toast("Project created.", "good");
+    updateModeLabel();
+    els.missionIntent.focus();
+    toast("Brand saved. Enter a buyer question, then choose Demo or Live research.", "good");
   } catch (error) {
     toast(error.message, "bad");
   } finally {
-    setBusy(els.projectForm.querySelector("button"), false, "Create Project");
+    setBusy(els.projectForm.querySelector("button"), false, "Save brand");
   }
 }
 
 async function handleMissionSubmit(event) {
   event.preventDefault();
+  if (state.missionSubmitting || (state.activeMission && ACTIVE_STATUSES.has(state.activeMission.status))) return;
   const project = activeProject();
   if (!project) {
     toast("Create or select a project before launching a mission.", "bad");
@@ -694,7 +870,20 @@ async function handleMissionSubmit(event) {
     client_request_id: crypto.randomUUID(),
   };
 
-  setBusy(els.launchButton, true, "Launching");
+  if (!body.intent) {
+    toast("Enter a buyer question, or use a sample question.", "bad");
+    els.missionIntent.focus();
+    return;
+  }
+  if (/\[(type of product or service|your customer|the problem you solve)\]/.test(body.intent)) {
+    toast("Replace the bracketed words with a real buyer question before running research.", "bad");
+    els.missionIntent.focus();
+    return;
+  }
+  state.missionSubmitting = true;
+  state.pendingResultScroll = true;
+  updateLaunchState();
+  setBusy(els.launchButton, true, "Starting research…");
   try {
     const mission = await api("/api/missions", { method: "POST", body });
     state.activeMission = mission;
@@ -705,9 +894,11 @@ async function handleMissionSubmit(event) {
     startPollingIfNeeded();
     toast("Mission queued.", "good");
   } catch (error) {
+    state.pendingResultScroll = false;
     toast(error.message, "bad");
   } finally {
-    setBusy(els.launchButton, false, "Launch Mission");
+    state.missionSubmitting = false;
+    setBusy(els.launchButton, false, "Research this question");
     updateLaunchState();
   }
 }
@@ -754,12 +945,17 @@ async function handleDecision(event) {
 async function handleForge(event) {
   event.preventDefault();
   if (!state.activeMission) {
-    toast("Select a mission before running Forge.", "bad");
+    toast("Run or select research before testing a passage.", "bad");
     return;
   }
   const findingId = els.forgeFinding.value;
   if (!findingId) {
-    toast("Choose a finding for the controlled replay.", "bad");
+    toast("Choose a finding before comparing the passage.", "bad");
+    return;
+  }
+  if (!els.forgeCandidate.value.trim()) {
+    toast("Write a factual passage before comparing the two answers.", "bad");
+    els.forgeCandidate.focus();
     return;
   }
 
@@ -775,11 +971,11 @@ async function handleForge(event) {
     });
     renderMission();
     startPollingIfNeeded();
-    toast("Forge replay recorded.", "good");
+    toast("Passage comparison saved.", "good");
   } catch (error) {
     toast(error.message, "bad");
   } finally {
-    setBusy(button, false, "Run Controlled Forge");
+    setBusy(button, false, "Compare before and after");
   }
 }
 
@@ -794,6 +990,7 @@ async function handleConfig(event) {
     els.openaiKey.value = "";
     state.capabilities.openai_configured = Boolean(result.openai_configured);
     state.capabilities.live_available = Boolean(result.openai_configured);
+    if (result.openai_configured) els.missionForm.elements.mode.value = "live";
     renderCapabilities();
     els.openaiDialog.close();
     toast("OpenAI configured for this server process.", "good");
@@ -804,6 +1001,32 @@ async function handleConfig(event) {
 }
 
 function bindEvents() {
+  els.tryExample.addEventListener("click", tryExample);
+  els.useMyBrand.addEventListener("click", () => {
+    const savedBrand = state.projects.find((project) => !project.domain.endsWith(".example"));
+    if (savedBrand) {
+      setActiveProject(savedBrand.id);
+      if (state.capabilities.live_available) {
+        els.missionForm.elements.mode.value = "live";
+        updateModeLabel();
+      }
+      els.missionIntent.value = "";
+      els.missionForm.scrollIntoView({ behavior: "smooth", block: "start" });
+      els.missionIntent.focus({ preventScroll: true });
+      toast("Selected " + savedBrand.brand + ". Enter a buyer question. Connect OpenAI to enable live research.", "good");
+      return;
+    }
+    els.brandSetup.open = true;
+    els.brandSetup.scrollIntoView({ behavior: "smooth", block: "center" });
+    document.querySelector("#project-brand").focus({ preventScroll: true });
+  });
+  els.sampleQuestion.addEventListener("click", () => {
+    els.missionIntent.value = sampleQuestion(activeProject());
+    els.missionIntent.focus();
+    if (els.missionIntent.value.includes("[")) {
+      toast("Replace the bracketed words with your product category, customer, and their problem.");
+    }
+  });
   els.projectForm.addEventListener("submit", handleProjectSubmit);
   els.missionForm.addEventListener("submit", handleMissionSubmit);
   els.missionForm.addEventListener("change", (event) => {
