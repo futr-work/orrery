@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Orrery Research Console</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#mission-intent">Skip to mission prompt</a>
+
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">Single operator research workspace</p>
+        <h1>Orrery</h1>
+      </div>
+      <div class="system-strip" aria-live="polite">
+        <span id="health-pill" class="pill pill-muted">Starting</span>
+        <span id="capability-pill" class="pill pill-muted">Checking OpenAI</span>
+        <button id="configure-openai" class="button button-secondary" type="button">Connect OpenAI</button>
+      </div>
+    </header>
+
+    <main class="app-shell">
+      <aside class="rail" aria-label="Projects and saved missions">
+        <section class="rail-section">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Projects</p>
+              <h2>Workspace</h2>
+            </div>
+          </div>
+
+          <form id="project-form" class="project-form">
+            <label>
+              <span>Name</span>
+              <input id="project-name" name="name" autocomplete="off" required placeholder="Northstar demo" />
+            </label>
+            <label>
+              <span>Brand</span>
+              <input id="project-brand" name="brand" autocomplete="organization" required placeholder="Northstar" />
+            </label>
+            <label>
+              <span>Domain</span>
+              <input id="project-domain" name="domain" inputmode="url" required placeholder="example.com" />
+            </label>
+            <label>
+              <span>Scenario</span>
+              <select id="project-scenario" name="scenario">
+                <option value="software">Software</option>
+                <option value="product">Product</option>
+                <option value="local">Local</option>
+              </select>
+            </label>
+            <button class="button button-primary" type="submit">Create Project</button>
+          </form>
+
+          <div id="project-list" class="list-stack" aria-live="polite"></div>
+        </section>
+
+        <section class="rail-section">
+          <div class="section-head compact">
+            <div>
+              <p class="eyebrow">Saved missions</p>
+              <h2>Records</h2>
+            </div>
+          </div>
+          <div id="mission-list" class="list-stack empty">Select a project to view missions.</div>
+        </section>
+      </aside>
+
+      <section class="mission-column" aria-label="Mission launch and evidence">
+        <form id="mission-form" class="mission-form">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Research dispatch</p>
+              <h2>Mission Prompt</h2>
+            </div>
+            <span id="mode-label" class="pill pill-teal">Rehearsal</span>
+          </div>
+
+          <label class="wide-label" for="mission-intent">Prompt</label>
+          <textarea
+            id="mission-intent"
+            name="intent"
+            rows="5"
+            required
+            placeholder="What buyer question, source gap, or answer-engine behavior should Orrery inspect?"
+          ></textarea>
+
+          <div class="mode-grid" role="group" aria-label="Mission mode">
+            <label class="mode-option">
+              <input type="radio" name="mode" value="sandbox" checked />
+              <span>
+                <strong>Rehearsal</strong>
+                <small>Computed sandbox over fictional evidence. No provider calls.</small>
+              </span>
+            </label>
+            <label class="mode-option" id="live-mode-option">
+              <input type="radio" name="mode" value="live" />
+              <span>
+                <strong>OpenAI native API observations</strong>
+                <small>Bounded Responses API run after server key configuration.</small>
+              </span>
+            </label>
+          </div>
+
+          <fieldset class="budget-grid">
+            <legend>Runtime Budget</legend>
+            <label>
+              <span>Calls</span>
+              <input id="max-calls" name="max_calls" type="number" min="1" max="20" value="8" />
+            </label>
+            <label>
+              <span>Seconds</span>
+              <input id="max-seconds" name="max_seconds" type="number" min="10" max="600" value="120" />
+            </label>
+            <label>
+              <span>USD cap</span>
+              <input id="max-cost" name="max_cost_usd" type="number" min="0" step="0.01" value="0.50" />
+            </label>
+          </fieldset>
+
+          <div class="form-actions">
+            <button id="launch-button" class="button button-primary" type="submit">Launch Mission</button>
+            <button id="cancel-button" class="button button-danger" type="button" disabled>Cancel Active Mission</button>
+          </div>
+        </form>
+
+        <section class="status-panel" aria-live="polite">
+          <div>
+            <p class="eyebrow">Selected mission</p>
+            <h2 id="mission-title">No mission loaded</h2>
+            <p id="mission-subtitle" class="muted">Create or select a mission to inspect recorded work.</p>
+          </div>
+          <div id="budget-summary" class="budget-summary"></div>
+        </section>
+
+        <section class="work-map">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Recorded jobs</p>
+              <h2>Role / Task Map</h2>
+            </div>
+          </div>
+          <div id="task-map" class="task-grid empty">No tasks recorded yet.</div>
+        </section>
+
+        <section class="evidence-grid">
+          <article>
+            <div class="section-head compact">
+              <div>
+                <p class="eyebrow">Answers</p>
+                <h2>Observed Text</h2>
+              </div>
+            </div>
+            <div id="answer-list" class="record-list empty">No answers yet.</div>
+          </article>
+
+          <article>
+            <div class="section-head compact">
+              <div>
+                <p class="eyebrow">Sources</p>
+                <h2>Evidence</h2>
+              </div>
+            </div>
+            <div id="source-list" class="record-list empty">No sources yet.</div>
+          </article>
+        </section>
+
+        <section class="findings-panel">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Findings</p>
+              <h2>Supported Outcomes</h2>
+            </div>
+          </div>
+          <div id="finding-list" class="finding-list empty">No findings yet.</div>
+        </section>
+      </section>
+
+      <aside class="inspector" aria-label="Mission inspector">
+        <section class="inspector-section">
+          <div class="section-head compact">
+            <div>
+              <p class="eyebrow">Inspection</p>
+              <h2>Answer / Source</h2>
+            </div>
+          </div>
+          <div id="inspection-panel" class="inspection-panel empty">Select an answer, source, or finding.</div>
+        </section>
+
+        <section class="inspector-section">
+          <div class="section-head compact">
+            <div>
+              <p class="eyebrow">Decision notes</p>
+              <h2>Operator Readout</h2>
+            </div>
+          </div>
+          <form id="decision-form" class="decision-form">
+            <label>
+              <span>Status</span>
+              <select id="decision-status" name="status">
+                <option value="deferred">Deferred</option>
+                <option value="accepted">Accepted</option>
+                <option value="rejected">Rejected</option>
+              </select>
+            </label>
+            <label>
+              <span>Note</span>
+              <textarea id="decision-note" name="note" rows="4" placeholder="Record why this mission matters."></textarea>
+            </label>
+            <button class="button button-secondary" type="submit">Save Decision</button>
+          </form>
+        </section>
+
+        <section class="inspector-section">
+          <div class="section-head compact">
+            <div>
+              <p class="eyebrow">Forge</p>
+              <h2>Candidate Replay</h2>
+            </div>
+          </div>
+          <form id="forge-form" class="forge-form">
+            <label>
+              <span>Finding</span>
+              <select id="forge-finding" name="finding_id"></select>
+            </label>
+            <label>
+              <span>Candidate passage</span>
+              <textarea id="forge-candidate" name="candidate" rows="5" placeholder="Write a factual passage to test against fixed evidence."></textarea>
+            </label>
+            <button class="button button-secondary" type="submit">Run Controlled Forge</button>
+          </form>
+          <div id="forge-result" class="forge-result empty">No Forge run recorded.</div>
+        </section>
+
+        <section class="inspector-section">
+          <div class="section-head compact">
+            <div>
+              <p class="eyebrow">Export</p>
+              <h2>Provenance</h2>
+            </div>
+          </div>
+          <div class="export-actions">
+            <a id="export-markdown" class="button button-secondary disabled-link" href="#" aria-disabled="true">Markdown</a>
+            <a id="export-json" class="button button-secondary disabled-link" href="#" aria-disabled="true">JSON</a>
+          </div>
+        </section>
+
+        <section class="inspector-section event-section">
+          <div class="section-head compact">
+            <div>
+              <p class="eyebrow">Timeline</p>
+              <h2>Events</h2>
+            </div>
+          </div>
+          <div id="event-list" class="event-list empty">No events yet.</div>
+        </section>
+      </aside>
+    </main>
+
+    <dialog id="openai-dialog" aria-labelledby="openai-dialog-title">
+      <form id="config-form" method="dialog" class="dialog-form">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Server memory only</p>
+            <h2 id="openai-dialog-title">Connect OpenAI</h2>
+          </div>
+          <button id="close-dialog" class="icon-button" type="button" aria-label="Close dialog">x</button>
+        </div>
+        <p class="muted">
+          The key is sent once to the local backend and cleared from this form. It is never written to browser storage by this page.
+        </p>
+        <label>
+          <span>OpenAI API key</span>
+          <input id="openai-key" name="openai_api_key" type="password" autocomplete="off" required />
+        </label>
+        <button class="button button-primary" type="submit">Store For This Server Process</button>
+      </form>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>
