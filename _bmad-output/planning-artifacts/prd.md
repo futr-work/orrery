@@ -1,13 +1,21 @@
 ---
-stepsCompleted: [1, 2, 3]
+stepsCompleted: [1, 2, 3, 4, 5]
+stepsSkipped: [5]
 inputDocuments:
   - 'docs/inputs/orrery-concept.md'
   - 'docs/inputs/api-research-2026-10-02.md'
   - 'prototype/orrery.html'
   - 'docs/inputs/sounding-prior-work.md'
 workflowType: 'prd'
-lastStep: 3
-currentStep: 'step-04-journeys'
+lastStep: 5
+currentStep: 'step-06-innovation'
+domainRequirementsStatus: 'skipped'
+domainSkipReason: 'General low domain complexity; no specialist customer industry selected; BMAD optional-step rule'
+journeyStatus: 'approved'
+journeyApprovedAt: '2026-10-03T11:42:18-07:00'
+journeyApproval: 'User accepted all six review improvements with Y and selected C to save'
+journeyCount: 7
+journeyPersonasStatus: 'fictional illustrations; first customer segment remains open'
 successStatus: 'approved-review-improvements'
 successApprovedAt: '2026-10-03T00:44:18-07:00'
 successApproval: 'User explicitly requested applying the five Success Criteria review improvements'
@@ -223,3 +231,89 @@ Potential expansion includes engine coverage, intents, geography, languages, lic
 ### Vision (Future)
 
 A broader research platform where bounded swarms investigate portfolio-level objectives and build project knowledge from reliable observations, interventions, and measured outcomes. Users can inspect how evidence changed the investigation and identify which improvements worked in their context.
+
+## User Journeys
+
+These personas are fictional illustrations grounded in the agreed product direction. The first customer segment remains open; the SEO-lead example can be adapted for an agency analyst or an internal operator. Roles describe responsibilities and access boundaries rather than separate products or a fixed runtime topology.
+
+### Journey 1: Maya, SEO Lead — From an Empty Project to a Useful Decision
+
+Maya has healthy page-audit results but cannot explain why buying answers favor a competitor. She starts an empty project, enters her domain, confirms the brand identity, and describes the buying intent and audience. She reviews suggested competitors and source context, distinguishes supplied information from collected evidence, and checks available answer coverage and mission limits before launching Hyperquery.
+
+An initial price-based explanation is challenged by source verification. Shared evidence changes the question, and the coordinator redirects work toward a targeted follow-up. Maya can inspect the triggering observation and why the plan changed. Where a gap is supported, its finding links the captured answer, source passages, collection context, and remaining uncertainty; unsupported explanations stay unconfirmed.
+
+Maya reviews findings by relevance to her objective, evidence adequacy, and expected action effort. She selects a useful next action, records her reason, and saves or exports the result. Her breakthrough is a decision she can explain and verify.
+
+**Requires:** guided project setup, confirmed brand context, scoped mission launch, coverage and limits, challenged hypotheses, observable coordination, finding prioritization, evidence inspection, and recorded decisions.
+
+### Journey 2: Maya — Leave, Return, Recover, or Stop
+
+Maya leaves the app while her explicitly launched mission runs within its original limits and deadline. Returning or reconnecting restores the same mission and its accounting. A repeated launch submission identifies the existing request rather than duplicating paid work; a deliberate new investigation has its own scope and limits.
+
+A provider becomes unavailable and a source cannot be verified. Orrery preserves completed evidence and shows missing coverage, unresolved claims, consumed budget, and pending charges. Maya can stop remaining work or request a bounded follow-up for the missing portion. Queued work stops; dispatched requests remain accounted for. The follow-up links to the original evidence and applies freshness rules.
+
+When adequate collection finds no supported issue, the mission ends with a scoped no-finding result and its reason. Maya can distinguish a clean outcome from an inconclusive one and decide whether more investigation is worthwhile.
+
+**Requires:** durable mission identity, leave-and-return status, duplicate-launch prevention, honest partial outcomes, evidence adequacy, cancellation, complete accounting, linked follow-up, freshness, and justified stopping.
+
+### Journey 3: Jamie, Content Owner — Test a Candidate before Choosing Implementation
+
+Jamie receives Maya's selected finding with its supporting sources and a versioned candidate edit. The handoff links the finding, proposed passage, rationale, and verification plan. Jamie checks the factual claims, revises or rejects unsupported copy, and separately approves a candidate for a bounded Forge test.
+
+Forge records the candidate version, baseline evidence, collection conditions, outcome, and uncertainty. Jamie reviews positive, unchanged, negative, or inconclusive results. An unsuccessful test can lead to revision, rejection, more evidence, or keeping the existing content. Each decision and subsequent test remains linked.
+
+A promising controlled result informs a separate implementation decision. If the team proceeds, Jamie publishes through its existing content process and records the deployed change and date. An explicitly requested follow-up evaluates the declared live outcome. If that outcome is unclear or adverse, the team can hold, revise, or restore the content through its normal process, recording its reasoning. Sandbox and live outcomes retain their distinct meanings.
+
+**Requires:** linked and versioned repair records, factual review, separate test and implementation decisions, bounded experiments, negative-outcome paths, implementation history, and live verification.
+
+### Journey 4: Rowan, Workspace Owner — Govern Access and Mission Spending
+
+Rowan is responsible for team access and research spending. Rowan assigns appropriate workspace permissions, reviews available collection capabilities, and configures mission policies and numeric limits. Users see coverage, applicable limits, and cost information before launching.
+
+As work branches, Rowan can inspect reservations, known consumption, billed amounts, and unresolved costs. Retries and concurrent tasks must fit the remaining limits. An operation without an enforceable spend bound is held with an explanation. Rowan can stop a mission and inspect final accounting while customer administration remains separate from platform operations.
+
+**Requires:** scoped workspace access, capability availability, configurable policies, cost disclosure, reservations and reconciliation, mission controls, and inspectable accounting.
+
+### Journey 5: Casey, Platform Operator — Recover from a Capability Outage
+
+Casey sees a collection capability failing across active missions and wants to restore service without uncontrolled retries or lost evidence. Within authorized platform access, Casey investigates the failure and suspends affected admissions when needed. Completed observations, partial outcomes, reservations, and pending charges remain visible.
+
+After recovery, Casey verifies capability availability and reconciles outstanding accounting. Active missions can continue only within their existing authorization, limits, deadline, and declared retry policy. Completed or cancelled missions stay terminal; further collection uses an explicitly requested bounded follow-up.
+
+The operational resolution is traceable: what failed, what was suspended, what recovered, which missions were affected, and which consumption remains unresolved.
+
+**Requires:** separate platform permissions, scoped capability health, safe admission suspension, bounded recovery, preserved mission states, retry controls, and reconciliation.
+
+### Journey 6: Sam, Support Operator — Correct a Disputed Interpretation
+
+A user reports that a result appears to treat a brand mention as a citation, although the captured link points to a retailer. Sam receives authorized access to the affected mission and inspects the exact answer snapshot, collection context, interpretation version, citations, and verification record.
+
+Sam checks whether presentation, extraction, or interpretation caused the confusion. A correction is reviewed and linked to the prior version while raw observations stay intact. Dependent proposed edits or experiment conclusions are identified for review. An unavailable source keeps the relevant claim unresolved.
+
+The user receives an explanation grounded in the same evidence. Stored records support reproduction where feasible; new collection requires its own bounded mission.
+
+**Requires:** scoped support access, traceable snapshots and interpretations, precise labels, reviewed corrections, dependency links, uncertainty preservation, and support-ready export.
+
+### Journey 7: Devon, Integration Engineer — Preserve Meaning across an Export
+
+Devon wants to pass the investigation into an existing content or analysis workflow. Devon exports an authorized machine-readable record containing mission and finding identities, interpretation versions, source evidence, collection dates, candidate edits, tests, and any implementation or follow-up records.
+
+The receiving workflow preserves partial, inferred, sandbox, and live-result labels. Disputed, unsupported, or stale claims are routed for review. A static export remains an identifiable snapshot; a later correction has a linked version rather than silently rewriting the exported history. Further investigation declares its own scope and budget.
+
+The handoff preserves the research chain. Customer-facing APIs, webhooks, direct CMS integrations, and automatic publishing remain separately scoped expansion options.
+
+**Requires:** stable export structure, linked identities and versions, provenance and status preservation, scoped permissions, and downstream review.
+
+### Journey Requirements Summary
+
+| Journey | Capabilities revealed |
+|---|---|
+| First useful decision | Empty-project setup, confirmed brand context, mission scope, coverage, adaptive coordination, prioritization, evidence, and decisions. |
+| Leave, return, or recover | Durable mission identity, duplicate prevention, partial outcomes, cancellation, accounting, follow-up, freshness, and stopping. |
+| Content review | Versioned candidates, factual review, separate test and implementation decisions, experiments, negative outcomes, and live verification. |
+| Customer administration | Workspace permissions, policies, availability, cost disclosure, reservations, accounting, and mission controls. |
+| Platform operations | Capability health, safe admission suspension, bounded recovery, terminal-state preservation, and reconciliation. |
+| Support and disputes | Scoped inspection, exact snapshots, reviewed corrections, dependent-result review, and preserved raw observations. |
+| Export consumption | Structured records, linked versions, provenance, permissions, status preservation, and explicit extension boundaries. |
+
+The shared record connects finding, candidate edit, baseline, experiment, implementation, and follow-up outcome. A first pilot may have one person perform several roles with appropriate permissions. These journeys retain the broader research workspace while proving one complete bounded investigation-to-decision-to-verification workflow.

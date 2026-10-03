@@ -36,4 +36,12 @@ The user approved applying the Party Mode recommendations to the PRD Executive S
 
 The user explicitly requested separate technical-validation, product-utility, and commercial-validation milestones; a predeclared, blinded evaluation protocol; evidence completeness distinct from claim-specific adequacy; adaptation and stopping controls; and measurable admission, reservation, retry, cancellation, and cost-reconciliation requirements. The authoritative details are in the PRD Success Criteria. No pilot result, commercial validation, paid execution, or implementation is claimed.
 
-The PRD has completed steps 1 through 3. User Journey Mapping is next and has not been started.
+The PRD contains approved content for steps 1 through 4. Step 5 was evaluated and skipped under BMAD's general/low-domain rule. Innovation Focus is the current step.
+
+## Approved User Journeys
+
+The user accepted all six Party Mode improvements and selected Continue to save seven journeys: first use and investigation, recovery and stopping, content review and verification, customer administration, platform operations, support disputes, and export consumption. The journeys include challenged hypotheses, finding prioritization, durable mission identity, duplicate prevention, separate test and implementation decisions, and linked evidence-to-outcome records. Read the PRD for the authoritative narratives and requirements. Personas are fictional illustrations; the first customer segment, detailed release commitments, providers, and numeric limits remain open.
+
+## Domain applicability
+
+Orrery remains classified as a general marketing/search-intelligence SaaS with low domain specialization. BMAD's optional specialized-domain exploration was skipped; this is a workflow applicability decision, not a claim of legal compliance or an exemption. Standard product security, data handling, access, reliability, and evidence requirements continue through the remaining requirements and architecture work. A selected specialized customer industry would require revisiting the domain assessment.
