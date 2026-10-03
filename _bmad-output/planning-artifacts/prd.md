@@ -1,5 +1,5 @@
 ---
-stepsCompleted: [1, 2, 3, 4, 5, 6]
+stepsCompleted: [1, 2, 3, 4, 5, 6, 7]
 stepsSkipped: [5]
 inputDocuments:
   - 'docs/inputs/orrery-concept.md'
@@ -7,8 +7,12 @@ inputDocuments:
   - 'prototype/orrery.html'
   - 'docs/inputs/sounding-prior-work.md'
 workflowType: 'prd'
-lastStep: 6
-currentStep: 'step-07-project-type'
+lastStep: 7
+currentStep: 'step-08-scoping'
+projectTypeRequirementsStatus: 'approved'
+projectTypeRequirementsApprovedAt: '2026-10-03T13:26:45-07:00'
+projectTypeRequirementsApproval: 'User selected C to save the B2B SaaS requirements and continue'
+launchModelStatus: 'invite-only pilot remains a working recommendation; commercial launch model open'
 innovationStatus: 'approved'
 innovationApprovedAt: '2026-10-03T12:21:51-07:00'
 innovationApproval: 'User selected C to save the innovation analysis and continue'
@@ -366,3 +370,84 @@ Demonstrate a user selecting an action and reviewing a follow-up outcome. Techni
 - Validate collection interfaces before claiming coverage. Preserve distinctions between native API observations, consumer-surface samples, sandbox tests, and live outcomes.
 - If the swarm fails the matched-baseline gate, report that result, narrow work to justified adaptive tasks, improve the coordination policy, and defer expanded coverage until quality and delivery economics are demonstrated.
 - Preserve the useful Sounding diagnostic, page-judge, and export tools while validating the additional swarm layer. A simulation remains labeled until operational behavior is verified.
+
+## B2B SaaS Specific Requirements
+
+### Project-Type Overview
+
+Orrery is a web-based B2B SaaS research workspace whose core mechanism is coordinated, adaptive investigation. The proposed first validation setup is an invite-only pilot with isolated workspaces, explicit entitlements, and manual billing where needed. This is a working recommendation; the first buyer and commercial launch model remain open.
+
+The requirements below derive from the approved journeys. Role bundles, pricing, quotas, provider selection, and physical storage or execution topology remain design and scoping decisions.
+
+### Technical Architecture Considerations
+
+A mission is durable server-side work with an explicit identity, workspace/project scope, authorization, evidence records, and finite runtime limits. Leaving the UI or reconnecting restores the same mission. Repeated submission must not duplicate paid execution; a deliberate new mission has its own identity and limits.
+
+Every agent task and tool call inherits the applicable data scope and mission budget. Deterministic controls enforce admission, concurrency, retries, cancellation, deadlines, entitlements, and spend bounds. A subscription entitlement does not override a stricter workspace, mission, or platform limit.
+
+Preserve raw collection separately from versioned interpretations, linked repairs, experiments, implementation records, and follow-up outcomes. Cache reuse respects collection context, freshness, source access, and the workspace boundary. Each interface preserves the distinction between native model observations, consumer-surface samples, sandbox experiments, and live outcomes.
+
+Storage technology, orchestration framework, identity provider, billing system, and deployment platform are architecture decisions. Validating reusable Sounding tools does not automatically select its historical hosting stack.
+
+### Tenant Model
+
+Use the workspace as the proposed logical tenant and authorization boundary. A workspace contains projects representing brands or domains; projects contain missions, evidence, findings, and interventions. A user may belong to multiple workspaces through explicit memberships.
+
+Private prompts, customer context, interpretations, exports, and job/accounting records remain within their authorized workspace and project. Agent coordination shares evidence only within that scope. Reusing public source material must respect applicable access and licensing without exposing another customer's private context.
+
+Project access can be narrower than workspace membership where the selected workflow requires it. Agency client sharing needs explicit project permissions; membership alone does not imply access to every client project. Signed-in identity and server-side authorization govern every read, write, job, and export.
+
+A pilot may have few workspaces while still validating isolation. Physical database separation is not selected here.
+
+### Permission Matrix
+
+These are proposed capability bundles; one pilot user may hold several.
+
+| Capability bundle | Permitted responsibilities | Data/access boundary |
+|---|---|---|
+| Workspace owner/admin | Manage membership, projects, policies, entitlements, and authorized connections; inspect mission accounting. | Owned workspace; platform operations require separate authority. |
+| Researcher/analyst | Create scoped investigations, launch permitted missions and Forge tests, inspect findings, record decisions, and export permitted results. | Assigned workspace/projects and configured execution limits. |
+| Reviewer/content owner | Check factual claims, review candidates and experiments, approve or reject edits, and record implementation decisions. | Assigned records; paid execution requires an explicit execution capability. |
+| Viewer/export recipient | Read assigned evidence and results; export when separately permitted. | Authorized records only. |
+| Support operator | Inspect a granted mission, diagnose disputes, propose reviewed interpretation corrections, and identify dependent results needing review. | Explicit support scope; raw observations remain preserved while retained. |
+| Platform operator | Manage capability availability, admission controls, operational recovery, and reconciliation. | Authorized operational metadata; customer evidence access requires separate permission. |
+
+Evaluation independence is established by the review protocol, not by a role label. Membership changes, connection changes, launches, cancellations, exports, and reviewed corrections retain an audit record. Agents cannot grant themselves permissions or enlarge their own budgets.
+
+### Subscription Tiers and Entitlements
+
+For the working pilot proposal, use a configurable entitlement profile rather than committing to a public pricing table. Candidate limits include workspace/project count, seats, supported collection capabilities, execution consumption, and retention/export access. Numeric allowances are not yet selected.
+
+Future commercial tiers require the chosen buyer, willingness-to-pay evidence, delivery cost, and margin goals. Tier names, prices, included quotas, overage rules, trial terms, and upgrade/downgrade behavior remain open.
+
+Track customer entitlements separately from provider consumption, reservations, estimates, and reconciled charges. Cost estimates must not be presented as billed amounts. Automated checkout and subscription billing depend on the selected release model; the invite-only pilot recommendation does not require a payment-provider integration.
+
+### Integration List
+
+| Integration area | Proposed requirement and boundary |
+|---|---|
+| Search and answer collection | Validate the minimum interfaces needed for the chosen mission. Retain raw answers, available sources, context, and honest partial/unavailable status. |
+| Page/source extraction | Collect the passages required to support the claim from supported, authorized sources. Preserve source identity and collection time. |
+| Judgment and page assessment | Validate useful Sounding/Jev capabilities and typed output semantics. Judge confidence alone does not confirm a finding. |
+| Evidence exports | Provide scoped Markdown and machine-readable records with identities, versions, provenance, and verification status. |
+| Connected-site analytics | Growth candidates include Search Console and GA4 for separately defined live validation, subject to customer authorization and selected scope. |
+| Customer API, CMS, and webhooks | Separately scoped expansion options. Existing content processes can implement an approved edit and record its deployment. |
+| Identity and billing | Identity and entitlement enforcement are required; vendors and automated billing scope remain unselected. |
+
+The existing API research is a candidate inventory, not an approved vendor list or evidence of account access. Confirm interface behavior, source/citation semantics, access, terms, rate limits, and enforceable costs before enabling a provider. Provider credentials stay server-side and out of prompts, evidence, application logs, and exports.
+
+### Data Handling and Compliance Requirements
+
+Define ownership, access, retention, deletion, export, and source-licensing policies for customer data. Immutable evidence means preserving original observations while retained; it does not establish indefinite retention. Deletion or expired access must have declared behavior for dependent findings and verification records.
+
+Minimize unnecessary personal data and preserve an audit trail appropriate to the selected scope. Authorized customer connections must have defined grants and revocation behavior.
+
+Customer industry, launch jurisdictions, data residency, enterprise identity requirements, contractual obligations, and assurance/certification needs remain decisions for the selected buyer and release. These requirements do not establish legal compliance or a certification claim. Revisit the domain assessment if a specialized customer industry is selected.
+
+### Implementation Considerations
+
+Start with the approved complete bounded mission, its decision and verification handoffs, tenant isolation, access controls, durable execution identity, and cost accounting. Validate the proposed permission bundles against the seven journeys and test the denied-access and duplicate-execution boundaries.
+
+Choose the initial collection interfaces, numeric limits, entitlement profile, data policies, and release model before their corresponding live or paid execution. Validate reused Sounding components independently of simulated fixtures.
+
+Keep the broader research workspace and adaptive coordination central. Expand collection coverage, commercial tiers, analytics connections, and automated integrations when quality, user utility, and delivery economics support them.
