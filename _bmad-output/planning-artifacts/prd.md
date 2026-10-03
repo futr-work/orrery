@@ -4,6 +4,7 @@ inputDocuments:
   - 'docs/inputs/orrery-concept.md'
   - 'docs/inputs/api-research-2026-10-02.md'
   - 'prototype/orrery.html'
+  - 'docs/inputs/sounding-prior-work.md'
 workflowType: 'prd'
 lastStep: 1
 currentStep: 'step-02-discovery'
@@ -12,9 +13,10 @@ documentCounts:
   briefs: 0
   research: 1
   brainstorming: 1
-  projectDocs: 0
+  projectDocs: 1
   prototypes: 1
 projectName: 'Orrery'
+implementationBaseline: 'Sounding precursor available for reuse; code not imported'
 repository: 'https://github.com/hdiesel323/Orrery'
 repositoryStateAtInitialization: 'empty'
 createdAt: '2026-10-02T21:43:16-07:00'
