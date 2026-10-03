@@ -1,19 +1,19 @@
 ---
-stepsCompleted: []
+stepsCompleted: [1]
 inputDocuments:
   - 'docs/inputs/orrery-concept.md'
   - 'docs/inputs/api-research-2026-10-02.md'
   - 'prototype/orrery.html'
 workflowType: 'prd'
-lastStep: 0
-currentStep: 'step-01-init'
-initializationStatus: 'awaiting_continue'
+lastStep: 1
+currentStep: 'step-02-discovery'
+initializationStatus: 'complete'
 documentCounts:
-  briefCount: 0
-  researchCount: 1
-  brainstormingCount: 1
-  projectDocsCount: 0
-  prototypeCount: 1
+  briefs: 0
+  research: 1
+  brainstorming: 1
+  projectDocs: 0
+  prototypes: 1
 projectName: 'Orrery'
 repository: 'https://github.com/hdiesel323/Orrery'
 repositoryStateAtInitialization: 'empty'
