@@ -21,3 +21,9 @@ Observed output does not expose every private search or retrieval step. Native A
 ## Prior implementation reference
 
 The user supplied a Firstmate session establishing Sounding's on-demand AEO diagnostic as relevant prior work. `docs/inputs/sounding-prior-work.md` records the original intent, merged PRs, exact reviewed source commit, reusable modules, and validation gaps. Discovery must consider that precursor; an Orrery implementation migration is not yet selected or performed.
+
+## Confirmed swarm direction
+
+Coordinated, adaptive agent swarms are the core product mechanism. Agents pursue a shared research objective, exchange evidence, and change subsequent work based on findings. Sounding's diagnostic, page judge, and Agent Export are tools available to the swarm. Preserve the distinction between simultaneous provider calls and agents that adapt their tasks through coordination.
+
+The exact agent roles and runtime architecture remain proposed. Missions must have explicit scope, bounded execution, and stopping conditions; this product clarification does not authorize any recurring operator work.

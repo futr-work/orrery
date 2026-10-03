@@ -40,3 +40,15 @@ The file is a rehearsal instrument on a sandbox corpus — same chain shape a li
 ## Additional user question
 
 which API's do weneed access to in order to build it
+
+## User clarification: adaptive swarms are the core mechanism
+
+The user clarified in this conversation:
+
+> yes, but remember we were supposed to be implementing similar to this - https://www.armadin.com/ "swarms"
+
+Confirmed product direction: Orrery's central mechanism is a coordinated, adaptive agent swarm pursuing a shared SEO/AEO research objective. Findings from one agent influence the tasks and investigations performed by other agents. The swarm uses Sounding's diagnostic, page-judging, and export components as tools. The prior description of Hyperquery as question expansion understated this direction.
+
+Armadin reference: https://www.armadin.com/platform. Its platform describes parallel adaptive scouting and learning from attempts; Orrery applies the coordination pattern to search visibility and evidence investigations.
+
+Agent-role organization, shared evidence representation, provider choice, orchestration implementation, and numeric run budgets remain design decisions. No swarm runtime has been implemented or activated by this clarification.
