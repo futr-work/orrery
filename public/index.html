@@ -11,7 +11,7 @@
 
     <header class="topbar">
       <div>
-        <p class="eyebrow">AI search visibility</p>
+        <p class="eyebrow">URL-first AI search visibility</p>
         <h1>Orrery</h1>
       </div>
       <div class="system-strip" aria-live="polite">
@@ -21,15 +21,79 @@
       </div>
     </header>
 
+    <section class="scan-panel" aria-labelledby="scan-title">
+      <div class="scan-intro">
+        <p class="eyebrow">Primary flow</p>
+        <h2 id="scan-title">Scan a website first.</h2>
+        <p>Orrery reads public HTML, records exactly what it saw, and turns observed gaps into buyer questions you can research next. The scan works without an OpenAI key.</p>
+      </div>
+
+      <form id="scan-form" class="scan-form">
+        <label class="scan-url-field" for="scan-url">
+          <span>Website URL</span>
+          <input id="scan-url" name="url" type="text" inputmode="url" autocomplete="url" required placeholder="quoteotter.com or https://quoteotter.com" />
+        </label>
+        <details class="scan-limit-details">
+          <summary>Scan limits</summary>
+          <fieldset class="scan-limit-grid">
+            <legend>Public HTML only</legend>
+            <label>
+              <span>Pages</span>
+              <input id="scan-max-pages" name="max_pages" type="number" min="1" max="20" value="10" />
+            </label>
+            <label>
+              <span>Requests</span>
+              <input id="scan-max-requests" name="max_requests" type="number" min="1" max="60" value="24" />
+            </label>
+            <label>
+              <span>Seconds</span>
+              <input id="scan-max-seconds" name="max_seconds" type="number" min="10" max="180" value="60" />
+            </label>
+          </fieldset>
+        </details>
+        <div class="form-actions">
+          <button id="scan-button" class="button button-primary" type="submit">Scan website</button>
+          <button id="load-scan-history" class="button button-secondary" type="button">Load saved scans</button>
+          <button id="cancel-scan" class="button button-danger" type="button" disabled>Stop scan</button>
+        </div>
+        <p id="scan-mode-note" class="help-text">Real scan, no model call. AI answer research remains separate and requires an OpenAI key for live mode.</p>
+      </form>
+
+      <div id="scan-progress" class="scan-progress empty" aria-live="polite">Enter a URL to scan public HTML.</div>
+
+      <div class="scan-layout">
+        <section class="scan-results" aria-labelledby="scan-results-title">
+          <div class="section-head compact">
+            <div>
+              <p class="eyebrow">Website scan</p>
+              <h2 id="scan-results-title">Observed facts</h2>
+            </div>
+            <span id="scan-status-pill" class="pill pill-muted">No scan loaded</span>
+          </div>
+          <div id="scan-result" class="scan-result empty">Scan a website or load saved scans to view coverage, findings and questions.</div>
+        </section>
+
+        <aside class="scan-history-panel" aria-label="Scan history">
+          <div class="section-head compact">
+            <div>
+              <p class="eyebrow">History</p>
+              <h2>Saved scans</h2>
+            </div>
+          </div>
+          <div id="scan-history" class="list-stack empty">No saved scans loaded.</div>
+        </aside>
+      </div>
+    </section>
+
     <section class="start-panel" aria-labelledby="start-title">
       <div>
         <p class="eyebrow">Start here</p>
-        <h2 id="start-title">Would an AI answer recommend your brand?</h2>
-        <p>Ask a question your customer would ask. See whether the answer mentions your brand, links to your website, and what evidence it uses.</p>
+        <h2 id="start-title">Research the buyer questions next.</h2>
+        <p>Use a suggested question from the scan or ask your own. See whether the answer mentions your brand, links to your website, and what evidence it uses.</p>
         <ol class="start-steps">
-          <li>Choose a brand</li>
-          <li>Ask a buyer question</li>
-          <li>Read the result and test a passage</li>
+          <li>Scan the website</li>
+          <li>Choose a suggested buyer question</li>
+          <li>Run demo or live research</li>
         </ol>
       </div>
       <div class="start-actions">

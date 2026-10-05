@@ -15,6 +15,10 @@ const state = {
   pendingResultScroll: false,
   editingProjectId: null,
   projectSubmitting: false,
+  scans: [],
+  activeScan: null,
+  scanPollTimer: null,
+  scanSubmitting: false,
 };
 
 const els = {
@@ -72,6 +76,16 @@ const els = {
   saveBrand: document.querySelector("#save-brand"),
   brandFormTitle: document.querySelector("#brand-form-title"),
   brandFormHelp: document.querySelector("#brand-form-help"),
+  scanForm: document.querySelector("#scan-form"),
+  scanUrl: document.querySelector("#scan-url"),
+  scanButton: document.querySelector("#scan-button"),
+  loadScanHistory: document.querySelector("#load-scan-history"),
+  cancelScan: document.querySelector("#cancel-scan"),
+  scanProgress: document.querySelector("#scan-progress"),
+  scanResult: document.querySelector("#scan-result"),
+  scanHistory: document.querySelector("#scan-history"),
+  scanStatusPill: document.querySelector("#scan-status-pill"),
+  scanModeNote: document.querySelector("#scan-mode-note"),
 };
 
 function text(value, fallback = "") {
@@ -124,6 +138,12 @@ function formatDate(value) {
 function money(value) {
   const number = Number(value || 0);
   return `$${number.toFixed(2)}`;
+}
+
+function numberText(value, fallback = "unknown") {
+  if (value === null || value === undefined || value === "") return fallback;
+  const number = Number(value);
+  return Number.isFinite(number) ? String(number) : text(value, fallback);
 }
 
 function modeName(mode, forgeMode) {
@@ -252,6 +272,10 @@ function renderCapabilities() {
   els.startModeNote.textContent = configured
     ? "The example uses fictional sources and costs nothing. Choose your own brand for live research."
     : "The example uses fictional sources and costs nothing. Research your actual brand by connecting OpenAI.";
+  els.scanModeNote.textContent = configured
+    ? "Website scans use public HTML only and do not call a model. Live AI answer research is available after you choose a question."
+    : "Website scans are real and work now. Live AI answer research requires an OpenAI key.";
+  updateScanControls();
 }
 
 function renderProjects() {
@@ -450,6 +474,197 @@ function renderResultSummary(mission) {
 function setEmpty(container, message, baseClass) {
   container.className = `${baseClass} empty`;
   container.replaceChildren(document.createTextNode(message));
+}
+
+function renderScan() {
+  const scan = state.activeScan;
+  const active = scan && ACTIVE_STATUSES.has(scan.status);
+  els.scanStatusPill.textContent = scan ? text(scan.status, "unknown") : "No scan loaded";
+  const scanStatus = statusClass(scan && scan.status);
+  els.scanStatusPill.className = `pill ${scanStatus === "live" ? "live" : "pill-" + scanStatus}`;
+  renderScanProgress(scan);
+  renderScanResult(scan);
+  renderScanHistory();
+  updateScanControls();
+}
+
+function updateScanControls() {
+  const active = state.activeScan && ACTIVE_STATUSES.has(state.activeScan.status);
+  els.scanButton.disabled = !state.csrfToken || state.scanSubmitting || active;
+  els.loadScanHistory.disabled = !state.csrfToken || state.scanSubmitting;
+  els.cancelScan.disabled = !active;
+  els.scanButton.textContent = state.scanSubmitting ? "Starting scan…" : active ? "Scan in progress" : "Scan website";
+}
+
+function renderScanProgress(scan) {
+  if (!scan) {
+    setEmpty(els.scanProgress, "Enter a URL to scan public HTML.", "scan-progress");
+    return;
+  }
+  const progress = scan.progress || {};
+  const limits = scan.limits || {};
+  const message = ACTIVE_STATUSES.has(scan.status)
+    ? "Scanning public HTML. New requests stop when limits, cancellation or robots rules require it."
+    : text(scan.error || scan.stopping_reason, "Saved scan loaded.");
+  els.scanProgress.className = "scan-progress";
+  els.scanProgress.replaceChildren(
+    meterItem("Pages", Number(progress.pages_scanned || 0), Number(limits.max_pages || 0), `${numberText(progress.pages_scanned, "0")}/${numberText(limits.max_pages)}`),
+    meterItem("Requests", Number(progress.requests || 0), Number(limits.max_requests || 0), `${numberText(progress.requests, "0")}/${numberText(limits.max_requests)}`),
+    meterItem("Time", Number(progress.elapsed_seconds || 0), Number(limits.max_seconds || 0), `${numberText(Math.round(Number(progress.elapsed_seconds || 0)), "0")}s/${numberText(limits.max_seconds)}s`),
+    el("p", { class: "help-text", text: message }),
+  );
+}
+
+function renderScanResult(scan) {
+  if (!scan) {
+    setEmpty(els.scanResult, "Scan a website or load saved scans to view coverage, findings and questions.", "scan-result");
+    return;
+  }
+  const hint = scan.project_hint || {};
+  const pages = scan.pages || [];
+  const findings = scan.findings || [];
+  const questions = scan.buyer_questions || [];
+  const resources = scan.resources || [];
+  const roles = scan.roles || [];
+  const warnings = scan.warnings || [];
+
+  els.scanResult.className = "scan-result";
+  els.scanResult.replaceChildren(
+    el("div", { class: "scan-overview" }, [
+      el("div", {}, [
+        el("p", { class: "eyebrow", text: "Source URL" }),
+        safeUrl(scan.url)
+          ? el("a", { class: "source-link", href: safeUrl(scan.url), target: "_blank", rel: "noreferrer", text: scan.url })
+          : el("p", { text: text(scan.url, "unknown") }),
+      ]),
+      el("div", {}, [
+        el("p", { class: "eyebrow", text: "Coverage" }),
+        el("p", { text: `${pages.length} page${pages.length === 1 ? "" : "s"} saved · Page metadata and short excerpts saved. JavaScript-rendered content was not checked.` }),
+      ]),
+      el("div", {}, [
+        el("p", { class: "eyebrow", text: "Inferred project" }),
+        el("p", { text: `${text(hint.brand, "unknown brand")} · ${text(hint.domain, "unknown domain")} · ${text(hint.scenario, "unknown type")}` }),
+        el("p", { class: "help-text", text: `Basis: ${text(hint.basis, "unknown")}${hint.inferred ? " · inferred" : ""}` }),
+      ]),
+    ]),
+    scan.error ? el("p", { class: "scan-error", text: "Error: " + scan.error }) : null,
+    warnings.length ? scanSection("Warnings", warnings.map((warning) => el("p", { text: text(warning, "unknown warning") }))) : null,
+    scanSection("Plain findings", findings.length ? findings.map(renderScanFinding) : [el("p", { class: "empty", text: "No verified findings saved." })]),
+    scanSection("Suggested buyer questions", questions.length ? questions.map(renderScanQuestion) : [el("p", { class: "empty", text: "No suggested questions saved." })]),
+    scanDetails("Page facts", pages.length ? pages.map(renderScanPage) : [el("p", { class: "empty", text: "No page facts saved." })]),
+    resources.length ? scanDetails("Discovered resources", resources.map((resource) => el("p", { text: formatStructuredValue(resource, "unknown") }))) : null,
+    roles.length ? scanDetails("Deterministic checks", roles.map((role) => el("p", { text: `${text(role.role, "Role")} · ${text(role.status, "unknown")}: ${text(role.summary, "unknown")}` }))) : null,
+    scan.changes ? scanSection("Before / after changes", renderScanChanges(scan.changes)) : null,
+    scanSection("Downloads", [scanExportActions(scan)]),
+  );
+}
+
+function scanSection(title, children) {
+  return el("section", { class: "scan-subsection" }, [
+    el("h3", { text: title }),
+    ...(Array.isArray(children) ? children : [children]),
+  ]);
+}
+
+function scanDetails(title, children) {
+  return el("details", { class: "scan-subsection scan-details" }, [
+    el("summary", { text: title }),
+    ...(Array.isArray(children) ? children : [children]),
+  ]);
+}
+
+function renderScanFinding(finding) {
+  const evidence = finding.evidence || [];
+  return el("article", { class: "scan-card" }, [
+    el("div", { class: "task-top" }, [
+      el("span", { class: "role", text: text(finding.category, "finding") }),
+      el("span", { class: `mini-pill ${finding.severity === "high" ? "bad" : finding.severity === "medium" ? "warn" : "muted"}`, text: text(finding.severity, "unknown") }),
+    ]),
+    el("h4", { text: text(finding.title, "Untitled finding") }),
+    el("p", { text: text(finding.summary, "unknown") }),
+    el("dl", { class: "forge-dl" }, [
+      el("dt", { text: "Field/source proof" }),
+      el("dd", {}, evidence.length ? evidence.map((item) => el("p", { text: `${text(item.field, "unknown field")} on ${text(item.url, "unknown URL")}: ${text(item.observed, "unknown")}` })) : [el("p", { text: "unknown" })]),
+      el("dt", { text: "Action" }),
+      el("dd", { text: text(finding.proposed_action, "unknown") }),
+      el("dt", { text: "How to verify" }),
+      el("dd", { text: text(finding.verification_plan, "unknown") }),
+      el("dt", { text: "Measured impact" }),
+      el("dd", { text: text(finding.impact_status, "unknown") }),
+    ]),
+  ]);
+}
+
+function renderScanQuestion(question) {
+  return el("article", { class: "scan-card" }, [
+    el("h4", { text: text(question.question, "Unknown question") }),
+    el("p", { text: text(question.rationale, "unknown rationale") }),
+    el("p", { class: "help-text", text: `Evidence URLs: ${(question.evidence_urls || []).map((url) => text(url)).join(", ") || "unknown"}` }),
+    el("button", { class: "button button-secondary", type: "button", text: "Use this question", onClick: () => useScanQuestion(question) }),
+  ]);
+}
+
+function renderScanPage(page) {
+  return el("article", { class: "scan-card" }, [
+    el("div", { class: "task-top" }, [
+      el("span", { class: "role", text: text(page.content_type, "content") }),
+      el("span", { class: "mini-pill muted", text: `${numberText(page.status_code)} status` }),
+    ]),
+    el("h4", { text: text(page.title || page.url, "Untitled page") }),
+    safeUrl(page.url) ? el("a", { class: "source-link", href: safeUrl(page.url), target: "_blank", rel: "noreferrer", text: page.url }) : null,
+    el("dl", { class: "forge-dl" }, [
+      el("dt", { text: "Canonical" }),
+      el("dd", { text: text(page.canonical, "unknown") }),
+      el("dt", { text: "Robots" }),
+      el("dd", { text: text(page.meta_robots, "unknown") }),
+      el("dt", { text: "Headings" }),
+      el("dd", { text: `H1: ${(page.h1 || []).join(" | ") || "unknown"} · H2: ${(page.h2 || []).join(" | ") || "unknown"}` }),
+      el("dt", { text: "Schema" }),
+      el("dd", { text: (page.schema_types || []).join(", ") || "unknown" }),
+      el("dt", { text: "Excerpt" }),
+      el("dd", { text: text(page.text_excerpt, "unknown") }),
+    ]),
+  ]);
+}
+
+function renderScanChanges(changes) {
+  const items = changes.items || [];
+  const header = el("p", { class: "help-text", text: `Compared with ${text(changes.baseline_id, "unknown baseline")} across ${numberText(changes.pages_compared)} page${Number(changes.pages_compared) === 1 ? "" : "s"}. Unknown or uncrawled fields are not counted as removals.` });
+  if (!items.length) return [header, el("p", { class: "empty", text: "No before/after changes saved." })];
+  return [header, ...items.map((item) => el("article", { class: "scan-card" }, [
+    el("h4", { text: `${text(item.field, "unknown field")} changed` }),
+    el("p", { text: text(item.url, "unknown URL") }),
+    el("p", { text: `Before: ${text(item.before, "unknown")}` }),
+    el("p", { text: `After: ${text(item.after, "unknown")}` }),
+  ]))];
+}
+
+function scanExportActions(scan) {
+  return el("div", { class: "export-actions" }, [
+    el("a", { class: "button button-secondary", href: `/api/site-scans/${encodeURIComponent(scan.id)}/export?format=markdown`, text: "Markdown" }),
+    el("a", { class: "button button-secondary", href: `/api/site-scans/${encodeURIComponent(scan.id)}/export?format=json`, text: "JSON" }),
+  ]);
+}
+
+function renderScanHistory() {
+  els.scanHistory.replaceChildren();
+  if (!state.scans.length) {
+    setEmpty(els.scanHistory, "No saved scans loaded.", "list-stack");
+    return;
+  }
+  els.scanHistory.className = "list-stack";
+  for (const scan of state.scans) {
+    const selected = state.activeScan && state.activeScan.id === scan.id;
+    els.scanHistory.append(el("button", {
+      class: `list-item ${selected ? "selected" : ""}`,
+      type: "button",
+      onClick: () => loadScan(scan.id),
+    }, [
+      el("span", { class: "item-title", text: text(scan.url, "unknown URL") }),
+      el("span", { class: "item-meta", text: `${text(scan.collection_mode, "public-html")} | ${formatDate(scan.updated_at || scan.created_at)}` }),
+      el("span", { class: `mini-pill ${statusClass(scan.status)}`, text: text(scan.status, "unknown") }),
+    ]));
+  }
 }
 
 function renderBudget(mission) {
@@ -789,6 +1004,57 @@ async function loadProjectMissions(projectId) {
   renderMissionList();
 }
 
+async function loadScanHistory(url = "", options = {}) {
+  const query = url ? `?url=${encodeURIComponent(url)}` : "";
+  const scans = await api(`/api/site-scans${query}`);
+  state.scans = Array.isArray(scans) ? scans : [];
+  renderScanHistory();
+  if (options.hydrateLatest && !state.activeScan && state.scans.length) {
+    await loadScan(state.scans[0].id);
+  }
+}
+
+async function loadScan(scanId) {
+  stopScanPolling();
+  const scan = await api(`/api/site-scans/${encodeURIComponent(scanId)}`);
+  state.activeScan = scan;
+  if (scan.url) els.scanUrl.value = scan.url;
+  upsertScan(scan);
+  renderScan();
+  startScanPollingIfNeeded();
+}
+
+function upsertScan(scan) {
+  if (!scan || !scan.id) return;
+  state.scans = [scan, ...state.scans.filter((item) => item.id !== scan.id)];
+}
+
+function startScanPollingIfNeeded() {
+  stopScanPolling();
+  const scan = state.activeScan;
+  if (!scan || !ACTIVE_STATUSES.has(scan.status)) return;
+  state.scanPollTimer = window.setInterval(async () => {
+    try {
+      const next = await api(`/api/site-scans/${encodeURIComponent(scan.id)}`);
+      state.activeScan = next;
+      upsertScan(next);
+      renderScan();
+      if (TERMINAL_STATUSES.has(next.status)) {
+        stopScanPolling();
+        if (next.url) await loadScanHistory(next.url);
+      }
+    } catch (error) {
+      stopScanPolling();
+      toast(error.message, "bad");
+    }
+  }, 1800);
+}
+
+function stopScanPolling() {
+  if (state.scanPollTimer) window.clearInterval(state.scanPollTimer);
+  state.scanPollTimer = null;
+}
+
 async function loadMission(missionId) {
   const mission = await api(`/api/missions/${encodeURIComponent(missionId)}`);
   state.activeMission = mission;
@@ -834,6 +1100,36 @@ function normalizedProjectDomain(value) {
   }
 }
 
+function scanDomain(scan) {
+  const hint = scan && scan.project_hint ? scan.project_hint : {};
+  return normalizedProjectDomain(hint.domain || (scan && scan.url) || "");
+}
+
+function projectForScan(scan) {
+  const domain = scanDomain(scan);
+  const active = activeProject();
+  if (active && normalizedProjectDomain(active.domain) === domain) return active;
+  return state.projects.find((project) => normalizedProjectDomain(project.domain) === domain) || null;
+}
+
+async function ensureProjectForScan(scan) {
+  const existing = projectForScan(scan);
+  if (existing) return { project: existing, created: false, scenarioDefaulted: false };
+  const hint = scan && scan.project_hint ? scan.project_hint : {};
+  const domain = scanDomain(scan);
+  const scenario = ["software", "product", "local"].includes(hint.scenario) ? hint.scenario : "software";
+  const brand = text(hint.brand, domain || "Unknown brand");
+  const project = await api("/api/projects", { method: "POST", body: {
+    name: `${brand} Scan`,
+    brand,
+    domain: domain || text(scan && scan.url, "unknown"),
+    scenario,
+  } });
+  state.projects = [project, ...state.projects.filter((item) => item.id !== project.id)];
+  if (!state.missionsByProject.has(project.id)) state.missionsByProject.set(project.id, []);
+  return { project, created: true, scenarioDefaulted: !hint.scenario };
+}
+
 function cancelBrandEdit() {
   state.editingProjectId = null;
   els.projectForm.reset();
@@ -857,6 +1153,89 @@ function editProject(project, proposed = {}) {
   els.cancelBrandEdit.hidden = false;
   els.brandSetup.open = true;
   els.brandSetup.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+async function handleScanSubmit(event) {
+  event.preventDefault();
+  if (state.scanSubmitting || (state.activeScan && ACTIVE_STATUSES.has(state.activeScan.status))) return;
+  const body = {
+    url: els.scanUrl.value.trim(),
+    client_request_id: crypto.randomUUID(),
+    max_pages: Number(document.querySelector("#scan-max-pages").value || 10),
+    max_requests: Number(document.querySelector("#scan-max-requests").value || 24),
+    max_seconds: Number(document.querySelector("#scan-max-seconds").value || 60),
+  };
+  if (!body.url) {
+    toast("Enter a website URL before scanning.", "bad");
+    els.scanUrl.focus();
+    return;
+  }
+  state.scanSubmitting = true;
+  updateScanControls();
+  try {
+    const scan = await api("/api/site-scans", { method: "POST", body });
+    state.activeScan = scan;
+    upsertScan(scan);
+    renderScan();
+    startScanPollingIfNeeded();
+    toast("Website scan queued. This reads public HTML only.", "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  } finally {
+    state.scanSubmitting = false;
+    updateScanControls();
+  }
+}
+
+async function handleCancelScan() {
+  if (!state.activeScan) return;
+  els.cancelScan.disabled = true;
+  try {
+    state.activeScan = await api(`/api/site-scans/${encodeURIComponent(state.activeScan.id)}/cancel`, {
+      method: "POST",
+      body: {},
+    });
+    upsertScan(state.activeScan);
+    renderScan();
+    stopScanPolling();
+    toast("Scan cancellation requested. Captured evidence remains saved.", "good");
+  } catch (error) {
+    toast(error.message, "bad");
+    renderScan();
+  }
+}
+
+async function handleLoadScanHistory() {
+  try {
+    await loadScanHistory(els.scanUrl.value.trim());
+    toast("Saved scans loaded. No crawl or model call was started.", "good");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
+}
+
+async function useScanQuestion(question) {
+  if (!state.activeScan) return;
+  try {
+    const { project, created, scenarioDefaulted } = await ensureProjectForScan(state.activeScan);
+    setActiveProject(project.id);
+    renderProjects();
+    renderMissionList();
+    updateModeLabel();
+    els.missionIntent.value = text(question.question, "");
+    if (state.capabilities.openai_configured && state.capabilities.live_available) {
+      els.missionForm.elements.mode.value = "live";
+      updateModeLabel();
+    }
+    els.missionForm.scrollIntoView({ behavior: "smooth", block: "start" });
+    els.missionIntent.focus({ preventScroll: true });
+    const note = state.capabilities.openai_configured && state.capabilities.live_available
+      ? "Question filled. Review it, then start live research when ready."
+      : "Question filled from a real scan. Connect OpenAI before running real AI answer research.";
+    toast(note + (created && scenarioDefaulted ? " The new project type is an unconfirmed default; edit it if needed." : ""), created ? "good" : "neutral");
+  } catch (error) {
+    toast(error.message, "bad");
+  }
 }
 
 async function handleProjectSubmit(event) {
@@ -1069,6 +1448,9 @@ async function handleConfig(event) {
 }
 
 function bindEvents() {
+  els.scanForm.addEventListener("submit", handleScanSubmit);
+  els.cancelScan.addEventListener("click", handleCancelScan);
+  els.loadScanHistory.addEventListener("click", handleLoadScanHistory);
   els.editBrand.addEventListener("click", () => {
     const project = activeProject();
     if (project) editProject(project);
@@ -1129,8 +1511,10 @@ async function init() {
   bindEvents();
   renderCapabilities();
   renderMission();
+  renderScan();
   try {
     await loadBootstrap();
+    loadScanHistory("", { hydrateLatest: true }).catch((error) => toast(error.message, "bad"));
     toast("Orrery workspace loaded.", "good");
   } catch (error) {
     els.healthPill.textContent = "API unavailable";
