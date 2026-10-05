@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import mimetypes
@@ -22,6 +23,7 @@ from typing import Any
 
 from providers import MODEL_NAME, OpenAIResponsesProvider, url_matches_domain
 from swarm import MissionRunner, iso_now, new_id
+from sitescan import SiteScanner, compare_scans, normalize_scan_url
 
 
 MAX_JSON_BODY_BYTES = 65_536
@@ -151,6 +153,106 @@ class MissionStore:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(missions)")}
             if "project_json" not in columns:
                 conn.execute("ALTER TABLE missions ADD COLUMN project_json TEXT")
+            conn.execute("""CREATE TABLE IF NOT EXISTS site_scans (
+                id TEXT PRIMARY KEY, url TEXT NOT NULL, client_request_id TEXT NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, status TEXT NOT NULL,
+                data_json TEXT NOT NULL, UNIQUE(url, client_request_id)
+            )""")
+
+    def create_site_scan(self, payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        if not isinstance(payload, dict):
+            raise ValueError("scan payload must be a JSON object")
+        url = normalize_scan_url(clean_text(payload.get("url"), 2048))
+        limits = {}
+        for key, default, maximum in (("max_pages", 10, 20), ("max_requests", 24, 60), ("max_seconds", 60, 180)):
+            raw = payload.get(key, default)
+            if isinstance(raw, bool):
+                raise ValueError(f"{key} must be a positive number")
+            try:
+                number = float(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"{key} must be a positive number") from None
+            if not math.isfinite(number) or number < 1 or number > maximum:
+                raise ValueError(f"{key} must be between 1 and {maximum}")
+            if key != "max_seconds" and not number.is_integer():
+                raise ValueError(f"{key} must be a whole number")
+            limits[key] = number if key == "max_seconds" else int(number)
+        request_id = clean_text(payload.get("client_request_id"), 180) or new_id("scanreq")
+        now = iso_now()
+        scan = {
+            "id": new_id("scan"), "url": url, "status": "queued",
+            "created_at": now, "updated_at": now, "completed_at": None,
+            "collection_mode": "public-html", "limits": limits,
+            "progress": {"pages_scanned": 0, "requests": 0, "elapsed_seconds": 0},
+            "pages": [], "findings": [], "buyer_questions": [], "resources": [],
+            "roles": [], "warnings": [], "project_hint": None,
+            "stopping_reason": None, "error": None, "changes": None,
+        }
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT data_json FROM site_scans WHERE url = ? AND client_request_id = ?", (url, request_id)).fetchone()
+            if existing:
+                return json_dict(existing["data_json"]), False
+            conn.execute("INSERT INTO site_scans VALUES (?, ?, ?, ?, ?, ?, ?)", (scan["id"], url, request_id, now, now, "queued", json.dumps(scan)))
+        return scan, True
+
+    def get_site_scan(self, scan_id: str) -> dict[str, Any]:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT data_json FROM site_scans WHERE id = ?", (scan_id,)).fetchone()
+        if not row:
+            raise KeyError("site scan not found")
+        return json_dict(row["data_json"])
+
+    def list_site_scans(self, url: str | None = None) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            if url:
+                rows = conn.execute("SELECT data_json FROM site_scans WHERE url = ? ORDER BY created_at DESC, rowid DESC LIMIT 20", (normalize_scan_url(url),)).fetchall()
+            else:
+                rows = conn.execute("SELECT data_json FROM site_scans ORDER BY created_at DESC, rowid DESC LIMIT 20").fetchall()
+        return [json_dict(row["data_json"]) for row in rows]
+
+    def update_site_scan(self, scan_id: str, values: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"status", "completed_at", "progress", "pages", "findings", "buyer_questions", "resources", "roles", "warnings", "project_hint", "stopping_reason", "error", "changes"}
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT data_json FROM site_scans WHERE id = ?", (scan_id,)).fetchone()
+            if not row:
+                raise KeyError("site scan not found")
+            scan = json_dict(row["data_json"])
+            if scan["status"] == "cancelled" and isinstance(values.get("progress"), dict):
+                accounted = values["progress"]
+                prior = scan["progress"]
+                prior["requests"] = max(prior["requests"], int(accounted.get("requests", prior["requests"])))
+                prior["elapsed_seconds"] = max(prior["elapsed_seconds"], float(accounted.get("elapsed_seconds", prior["elapsed_seconds"])))
+                scan["updated_at"] = iso_now()
+                conn.execute("UPDATE site_scans SET data_json = ?, updated_at = ? WHERE id = ?", (json.dumps(scan, allow_nan=False), scan["updated_at"], scan_id))
+                return scan
+            if scan["status"] in {"completed", "partial", "cancelled", "failed"}:
+                return scan
+            scan.update({key: value for key, value in values.items() if key in allowed})
+            if scan["status"] not in {"queued", "running", "completed", "partial", "cancelled", "failed"}:
+                raise ValueError("invalid scan status")
+            scan["updated_at"] = iso_now()
+            if scan["status"] in {"completed", "partial", "cancelled", "failed"}:
+                scan["completed_at"] = scan.get("completed_at") or iso_now()
+            encoded = json.dumps(scan, allow_nan=False)
+            if len(encoded.encode("utf-8")) > 2_000_000:
+                raise ValueError("scan record exceeds size limit")
+            conn.execute("UPDATE site_scans SET data_json = ?, status = ?, updated_at = ? WHERE id = ?", (encoded, scan["status"], scan["updated_at"], scan_id))
+        return scan
+
+    def cancel_site_scan(self, scan_id: str) -> dict[str, Any]:
+        return self.update_site_scan(scan_id, {"status": "cancelled", "stopping_reason": "cancelled"})
+
+    def recover_site_scans(self) -> None:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("SELECT id, data_json FROM site_scans WHERE status IN ('queued','running')").fetchall()
+            for row in rows:
+                scan = json_dict(row["data_json"])
+                scan.update(status="partial", stopping_reason="server_restarted", completed_at=iso_now(), updated_at=iso_now())
+                scan.setdefault("warnings", []).append("This scan was interrupted by a server restart. Run a new scan to collect fresh evidence.")
+                conn.execute("UPDATE site_scans SET status = 'partial', data_json = ?, updated_at = ? WHERE id = ?", (json.dumps(scan), scan["updated_at"], row["id"]))
 
     def _seed_projects(self) -> None:
         with closing(self._connect()) as conn:
@@ -638,16 +740,67 @@ class MissionStore:
             return self.get_mission(mission_id)
 
 
+class SiteScanManager:
+    def __init__(self, store: MissionStore, scanner=None) -> None:  # type: ignore[no-untyped-def]
+        self.store = store
+        self.scanner = scanner or SiteScanner()
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="orrery-site-scan")
+        self._futures = {}
+        self._lock = threading.RLock()
+        self._closed = False
+        store.recover_site_scans()
+
+    def dispatch(self, scan_id: str) -> None:
+        with self._lock:
+            self._futures = {key: future for key, future in self._futures.items() if not future.done()}
+            if scan_id in self._futures:
+                return
+            if self._closed or len(self._futures) >= 8:
+                self.store.update_site_scan(scan_id, {"status": "failed", "error": "Too many active scans. Wait for one to finish.", "stopping_reason": "capacity_limit"})
+                raise ValueError("Too many active scans. Wait for one to finish.")
+            self._futures[scan_id] = self._executor.submit(self._run, scan_id)
+
+    def _run(self, scan_id: str) -> None:
+        try:
+            scan = self.store.get_site_scan(scan_id)
+            if scan["status"] != "queued":
+                return
+            baseline = next((item for item in self.store.list_site_scans(scan["url"]) if item["id"] != scan_id and item["status"] in {"completed", "partial"} and item.get("pages")), None)
+            self.store.update_site_scan(scan_id, {"status": "running"})
+            result = self.scanner.scan(
+                scan["url"], scan["limits"],
+                update=lambda partial: self.store.update_site_scan(scan_id, {key: value for key, value in partial.items() if key not in {"status", "completed_at", "changes"}}),
+                cancelled=lambda: self._closed or self.store.get_site_scan(scan_id)["status"] == "cancelled",
+            )
+            if baseline:
+                result["changes"] = compare_scans(baseline, result)
+            self.store.update_site_scan(scan_id, result)
+        except Exception as exc:
+            self.store.update_site_scan(scan_id, {"status": "failed", "stopping_reason": "scan_failed", "error": "Site scan failed: " + exc.__class__.__name__})
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            for scan_id in self._futures:
+                self.store.cancel_site_scan(scan_id)
+            self._executor.shutdown(wait=False, cancel_futures=True)
+
+
 class OrreryHTTPServer(ThreadingHTTPServer):
-    def __init__(self, server_address, RequestHandlerClass, store: MissionStore, runner: MissionRunner, config: ProcessConfig):  # type: ignore[no-untyped-def]
+    def __init__(self, server_address, RequestHandlerClass, store: MissionStore, runner: MissionRunner, config: ProcessConfig, scan_runner=None):  # type: ignore[no-untyped-def]
         super().__init__(server_address, RequestHandlerClass)
         self.store = store
         self.runner = runner
         self.config = config
+        self.scan_runner = scan_runner or SiteScanManager(store)
         self.csrf_token = secrets.token_urlsafe(32)
         host, port = self.server_address
         self.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
         self.allowed_origins = {f"http://{host}" for host in self.allowed_hosts}
+
+    def server_close(self) -> None:
+        self.scan_runner.close()
+        super().server_close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -752,12 +905,32 @@ class Handler(BaseHTTPRequestHandler):
                         "live_available": self.server.config.openai_configured(),
                         "model": MODEL_NAME,
                         "local_only": True,
+                        "site_scan_available": True,
                     },
                 }
             )
             return
         if path == "/api/projects":
             self.json_response(self.server.store.list_projects())
+            return
+        if path == "/api/site-scans":
+            params = urllib.parse.parse_qs(parsed.query)
+            self.json_response(self.server.store.list_site_scans((params.get("url") or [None])[0]))
+            return
+        match = re.fullmatch(r"/api/site-scans/([^/]+)/export", path)
+        if match:
+            scan = self.server.store.get_site_scan(match.group(1))
+            fmt = (urllib.parse.parse_qs(parsed.query).get("format") or ["json"])[0]
+            if fmt == "markdown":
+                self.download_bytes(render_site_scan_markdown(scan).encode("utf-8"), "text/markdown; charset=utf-8", scan["id"] + ".md")
+            elif fmt == "json":
+                self.download_bytes(json.dumps(scan, indent=2).encode("utf-8"), "application/json; charset=utf-8", scan["id"] + ".json")
+            else:
+                raise ValueError("format must be json or markdown")
+            return
+        match = re.fullmatch(r"/api/site-scans/([^/]+)", path)
+        if match:
+            self.json_response(self.server.store.get_site_scan(match.group(1)))
             return
         match = re.fullmatch(r"/api/projects/([^/]+)/missions", path)
         if match:
@@ -794,6 +967,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/config":
             key = clean_text(payload.get("openai_api_key"), 20_000)
             self.json_response({"openai_configured": self.server.config.set_openai_api_key(key)})
+            return
+        if path == "/api/site-scans":
+            scan, created = self.server.store.create_site_scan(payload)
+            if created:
+                self.server.scan_runner.dispatch(scan["id"])
+            self.json_response(scan)
+            return
+        match = re.fullmatch(r"/api/site-scans/([^/]+)/cancel", path)
+        if match:
+            self.json_response(self.server.store.cancel_site_scan(match.group(1)))
             return
         if path == "/api/projects":
             self.json_response(self.server.store.create_project(payload))
@@ -886,6 +1069,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+
+def render_site_scan_markdown(scan: dict[str, Any]) -> str:
+    lines = ["# Orrery Website Scan", "", "- Website: " + scan["url"], "- Status: " + scan["status"], "- Collected: " + scan["created_at"], "- Evidence: public raw HTML; search rankings and AI citations were not measured.", "- Coverage: " + str(scan["progress"]["pages_scanned"]) + " pages; " + str(scan["progress"]["requests"]) + " HTTP requests.", "", "## Findings"]
+    for finding in scan.get("findings", []):
+        lines.extend(["", "### " + finding["title"], "- Severity: " + finding["severity"], "- Observation: " + finding["summary"], "- Proposed action: " + finding["proposed_action"], "- Recheck: " + finding["verification_plan"]])
+        for evidence in finding.get("evidence", []):
+            lines.append("- Evidence: " + evidence["url"] + "; " + evidence["field"] + " = " + str(evidence.get("observed", "")))
+    lines.extend(["", "## Suggested buyer questions"])
+    for item in scan.get("buyer_questions", []):
+        lines.append("- " + item["question"])
+    lines.extend(["", "## Saved page observations"])
+    for page in scan.get("pages", []):
+        lines.append("- " + page["url"] + "; HTTP " + str(page["status_code"]) + "; title: " + str(page.get("title") or "not observed"))
+    if scan.get("changes"):
+        lines.extend(["", "## Changes since baseline", "- Compared captured pages: " + str(scan["changes"].get("pages_compared", 0))])
+        for item in scan["changes"].get("items", []):
+            lines.append("- " + item["url"] + "; " + item["field"] + ": " + str(item.get("before")) + " -> " + str(item.get("after")))
+    lines.extend(["", "## Coverage notes"])
+    lines.extend("- " + str(warning) for warning in scan.get("warnings", []))
+    return "\n".join(lines) + "\n"
 
 
 def render_mission_markdown(mission: dict[str, Any]) -> str:
