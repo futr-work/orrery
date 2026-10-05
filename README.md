@@ -100,7 +100,7 @@ Exports preserve evidence mode and source identity.
 
 ```sh
 python3 -m unittest discover -s tests -v
-python3 -m py_compile orrery.py swarm.py providers.py
+python3 -m py_compile orrery.py swarm.py providers.py sitescan.py
 node --check public/app.js
 node tests/test_scan_ui.mjs
 ```
