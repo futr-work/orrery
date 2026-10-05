@@ -61,3 +61,16 @@ The user explicitly ended the planning exercise and requested a working MVP. BMA
 ## Implemented MVP boundary
 
 The local Python/SQLite server and plain web interface implement project creation, computed rehearsal missions, bounded live OpenAI collection and coordinator planning, evidence findings, task history, decision notes, controlled Forge, persistence, and export. Native API and rehearsal observations retain distinct labels. Real provider authentication/answer quality has not been exercised because no API key was configured at build time. The local pilot is single-operator and binds to loopback; it is not the proposed hosted multi-tenant service. README.md contains the run command and test suite.
+
+## URL-first site scans (2026-10-05)
+
+The user approved adding a real website scan after reviewing claude-seo. The MVP
+now collects bounded public raw-HTML observations without model keys, persists
+findings/source evidence and scan comparisons, and prepares neutral buyer
+questions for the existing research/Forge flow. This is a deterministic site
+diagnostic layer; it does not measure search indexing, rank changes or consumer
+answer-engine visibility. Existing project metadata and mission snapshots remain
+separate from inferred scan hints. See docs/site-scan-build.md for interfaces and
+limits. No paid data integrations, automatic publishing or recurring scans were
+activated. Browser automation for localhost was policy-blocked; report that
+verification limit rather than treating client contract tests as visual proof.

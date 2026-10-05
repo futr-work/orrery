@@ -1,8 +1,8 @@
 # Orrery
 
-A runnable local SEO/AEO research MVP: create a project, run a bounded research
-mission, inspect evidence and adaptive task changes, test a candidate passage in
-Forge, record a decision, and export the result.
+A local SEO/AEO workspace: scan a real public website, review observed findings
+and suggested buyer questions, then run answer research and test a candidate
+passage. Website scans work without an AI-model key.
 
 ## Run
 
@@ -18,15 +18,31 @@ multi-tenant service.
 
 ## First run
 
-Click **Try an example** at the top. Orrery selects a fictional brand, fills in a
-buyer question, and runs a free demo. The result says whether the brand appeared
-and its website was cited, shows the saved answer, and explains what to do next.
+Enter `quoteotter.com` or a full URL and click **Scan website**. Orrery collects
+public HTML, records page metadata and short excerpts, checks technical/content/
+schema facts, and saves a report with source evidence and a recheck for each finding.
+It does not call an AI model or paid SEO API for this scan.
 
-For your own company, click **Use my brand** (or select an existing brand).
-Save its brand name, website and business type. Enter a question a customer would
-ask, such as “What are the best car insurance comparison websites?” Connect your
-existing OpenAI API key, select **Live research**, then click **Research this question**.
-Demo mode uses fictional evidence even when your own brand is selected.
+The default scan samples up to 10 pages, 24 HTTP requests and 60 seconds. A
+`partial` result at a page/time/request limit is a bounded sample, not a claim that
+the entire site was audited. Robots restrictions and incomplete coverage remain
+visible. JavaScript-rendered content, Google indexing and actual engine citations
+are not measured by the HTML scan.
+
+Saved scans load from SQLite on open. Opening history starts no new crawl. A new
+scan compares matching captured pages with the previous saved baseline; missing
+or unknown coverage is not reported as a removed page or field. Download JSON or
+Markdown from the scan result.
+
+Click **Use this question** to prepare a suggested buyer question in the research
+form. Orrery reuses an existing project for the domain, preserves its metadata,
+and does not automatically launch an AI request. A new inferred project can be
+reviewed using **Edit selected brand**.
+
+Connect an existing OpenAI API key, select **Live research**, and click
+**Research this question** when ready. **Try an example** still runs a separate
+fictional rehearsal. Demo answer research uses fictional evidence even when your
+own brand is selected; it is distinct from the real website scan.
 
 To update a saved brand, select it and click **Edit selected brand**, change the
 fields, then click **Save changes**. **Add a new brand** is a separate action.
@@ -86,13 +102,15 @@ Exports preserve evidence mode and source identity.
 python3 -m unittest discover -s tests -v
 python3 -m py_compile orrery.py swarm.py providers.py
 node --check public/app.js
+node tests/test_scan_ui.mjs
 ```
 
 Tests use temporary data and offline transports; they do not call paid providers.
 
 ## Included and deferred
 
-Included: local projects, one live provider adapter, role/task timeline, observed
+Included: public website scanning, verified page observations, scan history and
+comparisons, grounded buyer questions, local projects, one live provider adapter, role/task timeline, observed
 mentions/citations, source inspection, evidence-qualified findings, cancellation,
 budget controls, decisions, Forge, and Markdown/JSON exports.
 
@@ -109,3 +127,11 @@ menus with immediate implementation. See `docs/mvp-build.md` for the build contr
 - [OpenAI web search](https://developers.openai.com/api/docs/guides/tools-web-search)
 - [OpenAI pricing](https://developers.openai.com/api/docs/pricing)
 - [Structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
+
+## Upstream inspiration
+
+The URL-first audit, verification, history and cockpit conventions were informed by
+[AgriciDaniel/claude-seo](https://github.com/AgriciDaniel/claude-seo/tree/4b99de2f7de7e7d5247042e5fb5b4ea9368ef734).
+The scan implementation uses Python's standard library and Orrery's existing
+pinned public HTTP transport. No Claude Code plugin installation or FLOW prompt
+import is required. See `docs/site-scan-build.md` for the implementation contract.
