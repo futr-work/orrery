@@ -429,10 +429,21 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def fetch_public_page(url: str, timeout_seconds: float = 6.0, max_redirects: int = 3) -> dict[str, Any]:
+def fetch_public_document(
+    url: str,
+    timeout_seconds: float = 6.0,
+    max_redirects: int = 3,
+    on_request=None,  # type: ignore[no-untyped-def]
+) -> dict[str, Any]:
+    requested_url = url
     current = url
     for _ in range(max_redirects + 1):
         destination = validate_public_destination(current)
+        request_timeout = timeout_seconds
+        if on_request is not None:
+            admitted_timeout = on_request(destination["url"])
+            if isinstance(admitted_timeout, (int, float)) and admitted_timeout > 0:
+                request_timeout = min(timeout_seconds, float(admitted_timeout))
         headers = {
             "Host": destination["host_header"],
             "User-Agent": "OrreryMVP/0.1 (+local research tool)",
@@ -440,7 +451,7 @@ def fetch_public_page(url: str, timeout_seconds: float = 6.0, max_redirects: int
             "Connection": "close",
         }
         try:
-            response = pinned_http_request(destination, headers, timeout_seconds)
+            response = pinned_http_request(destination, headers, request_timeout)
         except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
             raise ValueError(f"source fetch failed: {exc.__class__.__name__}") from exc
         status = int(response["status"])
@@ -451,8 +462,6 @@ def fetch_public_page(url: str, timeout_seconds: float = 6.0, max_redirects: int
             current = urllib.parse.urljoin(destination["url"], location)
             validate_public_destination(current)
             continue
-        if status >= 400:
-            raise ValueError(f"source fetch failed with HTTP {status}")
         body = response["body"]
         if len(body) > MAX_SOURCE_BYTES:
             raise ValueError("source response exceeded size limit")
@@ -462,19 +471,34 @@ def fetch_public_page(url: str, timeout_seconds: float = 6.0, max_redirects: int
         if charset_match:
             charset = charset_match.group(1)
         decoded = body.decode(charset, errors="replace")
-        text = first_words(strip_html(decoded)[:MAX_SOURCE_TEXT_CHARS], 25)
         title_match = re.search(r"(?is)<title[^>]*>(.*?)</title>", decoded)
-        title = strip_html(title_match.group(1)) if title_match else destination["hostname"]
+        title = strip_html(title_match.group(1)) if title_match else ""
         return {
+            "requested_url": requested_url,
             "url": destination["url"],
-            "title": title or current,
-            "text": text,
-            "kind": "third-party",
-            "is_synthetic": False,
-            "status": f"http_{status}",
+            "status_code": status,
+            "headers": response["headers"],
+            "title": title,
+            "html": decoded,
+            "text": strip_html(decoded)[:MAX_SOURCE_TEXT_CHARS],
             "content_type": content_type,
         }
     raise ValueError("too many redirects")
+
+
+def fetch_public_page(url: str, timeout_seconds: float = 6.0, max_redirects: int = 3) -> dict[str, Any]:
+    document = fetch_public_document(url, timeout_seconds=timeout_seconds, max_redirects=max_redirects)
+    if int(document["status_code"]) >= 400:
+        raise ValueError(f"source fetch failed with HTTP {document['status_code']}")
+    return {
+        "url": document["url"],
+        "title": document["title"] or document["url"],
+        "text": first_words(document["text"], 25),
+        "kind": "third-party",
+        "is_synthetic": False,
+        "status": f"http_{document['status_code']}",
+        "content_type": document["content_type"],
+    }
 
 
 def pinned_http_request(destination: dict[str, Any], headers: dict[str, str], timeout_seconds: float) -> dict[str, Any]:
