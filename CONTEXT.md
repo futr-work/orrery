@@ -74,3 +74,15 @@ separate from inferred scan hints. See docs/site-scan-build.md for interfaces an
 limits. No paid data integrations, automatic publishing or recurring scans were
 activated. Browser automation for localhost was policy-blocked; report that
 verification limit rather than treating client contract tests as visual proof.
+
+## Dashboard usability corrections (2026-10-05)
+
+After the user reported dashboard confusion, the interface was split into
+Website check, AI answers and Saved reports. Website check is the default;
+advanced evidence and follow-up tools use disclosures. Keyless manual and
+scan-derived questions require an explicit demo selection. Report opening is
+read-only, saved data is retained, and errors persist beside the scan/question
+fields. The source-based review and implementation contract are in
+docs/ux-review-2026-10-05.md and docs/dashboard-ux-build.md. Backend and client
+regressions passed; the screenshot-led Product Design audit remains unverified
+because localhost browser capture was policy-blocked.

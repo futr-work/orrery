@@ -18,6 +18,10 @@ multi-tenant service.
 
 ## First run
 
+The dashboard has three views: **Website check** for a scan and its findings,
+**AI answers** for buyer-question research, and **Saved reports** for previous
+scans and research. It opens on Website check with one primary action.
+
 Enter `quoteotter.com` or a full URL and click **Scan website**. Orrery collects
 public HTML, records page metadata and short excerpts, checks technical/content/
 schema facts, and saves a report with source evidence and a recheck for each finding.
@@ -34,15 +38,20 @@ scan compares matching captured pages with the previous saved baseline; missing
 or unknown coverage is not reported as a removed page or field. Download JSON or
 Markdown from the scan result.
 
-Click **Use this question** to prepare a suggested buyer question in the research
-form. Orrery reuses an existing project for the domain, preserves its metadata,
+Click **Use this question** to open AI answers and prepare a suggested buyer
+question. Orrery reuses an existing project for the domain, preserves its metadata,
 and does not automatically launch an AI request. A new inferred project can be
 reviewed using **Edit selected brand**.
 
-Connect an existing OpenAI API key, select **Live research**, and click
-**Research this question** when ready. **Try an example** still runs a separate
-fictional rehearsal. Demo answer research uses fictional evidence even when your
-own brand is selected; it is distinct from the real website scan.
+Connect an existing OpenAI API key in AI answers, select **Live research**, and
+click **Research this question** when ready. Without a key, real research waits
+for a connection; a fictional demo requires an explicit choice. **Try an example**
+runs a fictional demo. Demo answer research uses fictional evidence even when your
+own brand is selected.
+
+Open **Saved reports** to revisit a scan or research run. Filter research by brand;
+opening a record does not start new research. Supporting scan evidence, project
+management, passage tests, decisions and task details are expandable.
 
 To update a saved brand, select it and click **Edit selected brand**, change the
 fields, then click **Save changes**. **Add a new brand** is a separate action.
@@ -58,7 +67,7 @@ available in expandable sections. Download the saved report as Markdown or JSON.
 
 ## Research modes
 
-**Rehearsal** works immediately without keys. Its authored fictional software,
+**Demo (fictional)** works immediately without keys when explicitly selected. Its authored fictional software,
 product, and local-business corpus is searched and analyzed by rule-based workers.
 Findings, task changes, and baseline/intervention differences are computed from
 that evidence; they are not measurements of a real answer engine.
@@ -103,6 +112,7 @@ python3 -m unittest discover -s tests -v
 python3 -m py_compile orrery.py swarm.py providers.py sitescan.py
 node --check public/app.js
 node tests/test_scan_ui.mjs
+node tests/test_dashboard_ui.mjs
 ```
 
 Tests use temporary data and offline transports; they do not call paid providers.
