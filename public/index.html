@@ -7,20 +7,28 @@
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <a class="skip-link" href="#mission-intent">Skip to mission prompt</a>
+    <a id="skip-link" class="skip-link" href="#scan-title">Skip to active workspace</a>
 
     <header class="topbar">
       <div>
         <p class="eyebrow">URL-first AI search visibility</p>
         <h1>Orrery</h1>
       </div>
-      <div class="system-strip" aria-live="polite">
-        <span id="health-pill" class="pill pill-muted">Starting</span>
-        <span id="capability-pill" class="pill pill-muted">Checking OpenAI</span>
-        <button id="configure-openai" class="button button-secondary" type="button">Connect OpenAI</button>
+      <div class="system-strip" aria-live="polite" hidden>
+        <span id="health-pill" class="pill pill-muted" hidden>Starting</span>
+        <span id="capability-pill" class="pill pill-muted" hidden>Checking OpenAI</span>
+        <button id="configure-openai" class="button button-secondary" type="button" hidden>Connect OpenAI</button>
       </div>
     </header>
 
+    <nav id="workspace-nav" class="workspace-nav" aria-label="Workspace">
+      <button id="nav-website" type="button" aria-current="page">Website check</button>
+      <button id="nav-answers" type="button">AI answers</button>
+      <button id="nav-reports" type="button">Saved reports</button>
+    </nav>
+
+    <main id="workspace-main" class="workspace-main">
+    <section id="view-website" class="workspace-view" aria-labelledby="scan-title">
     <section class="scan-panel" aria-labelledby="scan-title">
       <div class="scan-intro">
         <p class="eyebrow">Primary flow</p>
@@ -31,7 +39,7 @@
       <form id="scan-form" class="scan-form">
         <label class="scan-url-field" for="scan-url">
           <span>Website URL</span>
-          <input id="scan-url" name="url" type="text" inputmode="url" autocomplete="url" required placeholder="quoteotter.com or https://quoteotter.com" />
+          <input id="scan-url" name="url" type="text" inputmode="url" autocomplete="url" required placeholder="quoteotter.com or https://quoteotter.com" aria-describedby="scan-error scan-mode-note" />
         </label>
         <details class="scan-limit-details">
           <summary>Scan limits</summary>
@@ -56,12 +64,13 @@
           <button id="load-scan-history" class="button button-secondary" type="button">Load saved scans</button>
           <button id="cancel-scan" class="button button-danger" type="button" disabled>Stop scan</button>
         </div>
-        <p id="scan-mode-note" class="help-text">Real scan, no model call. AI answer research remains separate and requires an OpenAI key for live mode.</p>
+        <div id="scan-error" class="inline-alert" role="alert" data-error-for="scan-url" hidden></div>
+        <p id="scan-mode-note" class="help-text">Real scan, no model call. AI answer research stays separate.</p>
       </form>
 
       <div id="scan-progress" class="scan-progress empty" aria-live="polite">Enter a URL to scan public HTML.</div>
 
-      <div class="scan-layout">
+      <div class="scan-layout single">
         <section class="scan-results" aria-labelledby="scan-results-title">
           <div class="section-head compact">
             <div>
@@ -72,49 +81,45 @@
           </div>
           <div id="scan-result" class="scan-result empty">Scan a website or load saved scans to view coverage, findings and questions.</div>
         </section>
-
-        <aside class="scan-history-panel" aria-label="Scan history">
-          <div class="section-head compact">
-            <div>
-              <p class="eyebrow">History</p>
-              <h2>Saved scans</h2>
-            </div>
-          </div>
-          <div id="scan-history" class="list-stack empty">No saved scans loaded.</div>
-        </aside>
       </div>
     </section>
+    </section>
 
-    <section class="start-panel" aria-labelledby="start-title">
+    <section id="view-answers" class="workspace-view" aria-labelledby="answers-title" hidden>
+    <section class="start-panel ai-heading" aria-labelledby="answers-title">
       <div>
-        <p class="eyebrow">Start here</p>
-        <h2 id="start-title">Research the buyer questions next.</h2>
-        <p>Use a suggested question from the scan or ask your own. See whether the answer mentions your brand, links to your website, and what evidence it uses.</p>
-        <ol class="start-steps">
-          <li>Scan the website</li>
-          <li>Choose a suggested buyer question</li>
-          <li>Run demo or live research</li>
-        </ol>
+        <p class="eyebrow">AI answers</p>
+        <h2 id="answers-title">Research the buyer questions next.</h2>
+        <p>Choose a brand, ask a buyer question, then run live research after connecting OpenAI. Demo is available as an explicit fictional test.</p>
       </div>
       <div class="start-actions">
-        <button id="try-example" class="button button-primary" type="button" disabled>Try an example</button>
         <button id="use-my-brand" class="button button-secondary" type="button">Use my brand</button>
+        <details class="demo-details">
+          <summary>Try fictional demo</summary>
+          <button id="try-example" class="button button-secondary" type="button" disabled>Run demo example</button>
+        </details>
         <p id="start-mode-note" class="help-text">The example uses fictional sources and costs nothing. Research your actual brand by connecting OpenAI.</p>
       </div>
     </section>
 
-    <main class="app-shell">
+    <div class="app-shell">
       <aside class="rail" aria-label="Projects and saved missions">
         <section class="rail-section">
           <div class="section-head">
             <div>
               <p class="eyebrow">Projects</p>
-              <h2>Your brands</h2>
+              <h2>Brand</h2>
             </div>
           </div>
 
+          <label class="brand-select-label" for="project-select">
+            <span>Selected brand</span>
+            <select id="project-select"></select>
+          </label>
+          <p class="help-text">Choose the brand for this AI answer run. Brand setup is optional and collapsed below.</p>
+
           <details id="brand-setup" class="setup-details">
-            <summary id="brand-form-title">Add a new brand</summary>
+            <summary id="brand-form-title">Brand management</summary>
             <p id="brand-form-help" class="help-text">This form adds a new brand. To change a saved entry, select it below and choose Edit selected brand.</p>
           <form id="project-form" class="project-form">
             <input id="project-name" name="name" type="hidden" />
@@ -141,19 +146,11 @@
           </form>
           </details>
           <button id="edit-brand" class="button button-secondary" type="button" disabled>Edit selected brand</button>
-          <p class="help-text">Select a saved brand below. Names ending in “Demo” are fictional examples.</p>
-
+          <details class="setup-details">
+            <summary>All saved brands</summary>
+            <p class="help-text">Names ending in “Demo” are fictional examples.</p>
           <div id="project-list" class="list-stack" aria-live="polite"></div>
-        </section>
-
-        <section class="rail-section">
-          <div class="section-head compact">
-            <div>
-              <p class="eyebrow">History</p>
-              <h2>Saved research</h2>
-            </div>
-          </div>
-          <div id="mission-list" class="list-stack empty">Select a project to view missions.</div>
+          </details>
         </section>
       </aside>
 
@@ -174,6 +171,7 @@
             rows="3"
             required
             placeholder="Example: What is the best cashflow software for a small service business?"
+            aria-describedby="mission-error research-mode-help"
           ></textarea>
           <div class="question-helper">
             <p class="help-text">Ask about the problem your brand solves. A neutral question shows whether your brand appears naturally.</p>
@@ -182,7 +180,7 @@
 
           <div class="mode-grid" role="group" aria-label="Mission mode">
             <label class="mode-option">
-              <input type="radio" name="mode" value="sandbox" checked />
+              <input type="radio" name="mode" value="sandbox" />
               <span>
                 <strong>Demo</strong>
                 <small>Fictional examples. Does not check your website or real AI answers.</small>
@@ -222,6 +220,7 @@
             <button id="launch-button" class="button button-primary" type="submit">Research this question</button>
             <button id="cancel-button" class="button button-danger" type="button" disabled>Stop research</button>
           </div>
+          <div id="mission-error" class="inline-alert" role="alert" data-error-for="mission-intent" hidden></div>
         </form>
 
         <section id="result-summary" class="result-summary" aria-live="polite" tabindex="-1" hidden></section>
@@ -282,6 +281,8 @@
       </section>
 
       <aside class="inspector" aria-label="Mission inspector">
+        <details class="post-result-details">
+          <summary>Inspection and follow-up tools</summary>
         <section class="inspector-section">
           <div class="section-head compact">
             <div>
@@ -360,7 +361,44 @@
           </div>
           <div id="event-list" class="event-list empty">No events yet.</div>
         </section>
+        </details>
       </aside>
+    </div>
+    </section>
+
+    <section id="view-reports" class="workspace-view reports-view" aria-labelledby="reports-title" hidden>
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Read-only</p>
+          <h2 id="reports-title">Saved reports</h2>
+        </div>
+      </div>
+      <div class="reports-grid">
+        <section class="scan-history-panel" aria-label="Website scan history">
+          <div class="section-head compact">
+            <div>
+              <p class="eyebrow">Website scan</p>
+              <h2>Saved scans</h2>
+            </div>
+          </div>
+          <div id="scan-history" class="list-stack empty">No saved scans loaded.</div>
+        </section>
+
+        <section class="rail-section" aria-label="AI answer history">
+          <div class="section-head compact">
+            <div>
+              <p class="eyebrow">AI answers</p>
+              <h2>Saved research</h2>
+            </div>
+          </div>
+          <label class="brand-select-label" for="reports-project-select">
+            <span>Filter by brand</span>
+            <select id="reports-project-select"></select>
+          </label>
+          <div id="mission-list" class="list-stack empty">Select a project to view missions.</div>
+        </section>
+      </div>
+    </section>
     </main>
 
     <dialog id="openai-dialog" aria-labelledby="openai-dialog-title">

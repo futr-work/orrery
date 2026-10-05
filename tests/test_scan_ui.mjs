@@ -42,11 +42,16 @@ class FakeNode {
         else this.classList.values.add(item);
       },
     };
-    this.elements = { mode: { value: "sandbox" } };
+    this.elements = { mode: { value: "" } };
   }
 
   append(...items) {
     this.children.push(...items);
+    for (const item of items) {
+      if (item && item.attributes && Object.prototype.hasOwnProperty.call(item.attributes, "selected") && Object.prototype.hasOwnProperty.call(item.attributes, "value")) {
+        this.value = item.attributes.value;
+      }
+    }
   }
 
   replaceChildren(...items) {
@@ -56,14 +61,35 @@ class FakeNode {
   setAttribute(key, value) {
     this.attributes[key] = String(value);
     if (key === "href") this.href = String(value);
+    if (key === "id") this.id = String(value);
   }
 
   addEventListener(event, handler) {
     this.events[event] = handler;
   }
 
+  cloneNode(deep = false) {
+    const clone = new FakeNode(this.tag, this.ownerDocument);
+    clone.textContent = this.textContent;
+    clone.value = this.value;
+    clone.disabled = this.disabled;
+    clone.hidden = this.hidden;
+    clone.checked = this.checked;
+    clone.open = this.open;
+    clone.href = this.href;
+    clone.className = this.className;
+    clone.attributes = { ...this.attributes };
+    clone.dataset = { ...this.dataset };
+    if (deep) clone.children = this.children.map((child) => child && typeof child.cloneNode === "function" ? child.cloneNode(true) : child);
+    return clone;
+  }
+
   querySelector() {
     return new FakeNode("div");
+  }
+
+  querySelectorAll() {
+    return [];
   }
 
   reset() {}
@@ -123,7 +149,7 @@ function loadApp(fetchImpl) {
     },
   };
   context.globalThis = context;
-  const source = appSource.replace(/\ninit\(\);\s*$/, "\nglobalThis.__app = { state, els, useScanQuestion, renderScanFinding, loadScanHistory, loadScan, renderScanResult };\n");
+  const source = appSource.replace(/\ninit\(\);\s*$/, "\nglobalThis.__app = { state, els, useScanQuestion, renderScanFinding, loadScanHistory, loadScan, renderScanResult, showWorkspace };\n");
   vm.runInNewContext(source, context, { filename: "public/app.js" });
   context.__app.state.csrfToken = "csrf-test";
   return context.__app;
@@ -175,7 +201,7 @@ await test("using a scan question creates or reuses a project without starting a
 
   assert.deepEqual(calls.map((call) => `${call.method} ${call.url}`), ["POST /api/projects"]);
   assert.equal(calls[0].body.brand, "Acme");
-  assert.equal(app.els.missionIntent.value, "How does Acme help buyers?");
+  assert.equal(app.els.missionIntent.value, "How does Acme help buyers?", app.els.toast.textContent || "mission intent was not filled");
   assert.equal(app.els.missionForm.elements.mode.value, "live");
   assert.equal(app.state.activeProjectId, "proj_new");
   assert.equal(calls.some((call) => call.url === "/api/missions"), false);

@@ -19,9 +19,13 @@ const state = {
   activeScan: null,
   scanPollTimer: null,
   scanSubmitting: false,
+  currentView: "website",
+  scanQuestionRequiresExplicitMode: false,
 };
 
 const els = {
+  skipLink: document.querySelector("#skip-link"),
+  systemStrip: document.querySelector(".system-strip"),
   healthPill: document.querySelector("#health-pill"),
   capabilityPill: document.querySelector("#capability-pill"),
   configureOpenAI: document.querySelector("#configure-openai"),
@@ -67,6 +71,7 @@ const els = {
   resultSummary: document.querySelector("#result-summary"),
   runDetails: document.querySelector("#run-details"),
   inspector: document.querySelector(".inspector"),
+  postResultDetails: document.querySelector(".post-result-details"),
   evidenceGrid: document.querySelector(".evidence-grid"),
   findingsPanel: document.querySelector(".findings-panel"),
   passageTest: document.querySelector("#passage-test"),
@@ -86,6 +91,17 @@ const els = {
   scanHistory: document.querySelector("#scan-history"),
   scanStatusPill: document.querySelector("#scan-status-pill"),
   scanModeNote: document.querySelector("#scan-mode-note"),
+  scanError: document.querySelector("#scan-error"),
+  missionError: document.querySelector("#mission-error"),
+  projectSelect: document.querySelector("#project-select"),
+  reportsProjectSelect: document.querySelector("#reports-project-select"),
+  workspaceNav: document.querySelector("#workspace-nav"),
+  navWebsite: document.querySelector("#nav-website"),
+  navAnswers: document.querySelector("#nav-answers"),
+  navReports: document.querySelector("#nav-reports"),
+  viewWebsite: document.querySelector("#view-website"),
+  viewAnswers: document.querySelector("#view-answers"),
+  viewReports: document.querySelector("#view-reports"),
 };
 
 function text(value, fallback = "") {
@@ -135,6 +151,26 @@ function formatDate(value) {
   }).format(date);
 }
 
+function projectOptionLabel(project) {
+  const labelParts = [
+    text(project.brand, "No brand"),
+    text(project.domain, "No domain"),
+    text(project.scenario, "scenario"),
+  ];
+  const date = project.updated_at || project.created_at;
+  if (date) labelParts.push(formatDate(date));
+  return labelParts.join(" · ");
+}
+
+function updateHeaderControls() {
+  const aiVisible = state.currentView === "answers";
+  const healthProblem = els.healthPill.dataset.problem === "true";
+  els.capabilityPill.hidden = !aiVisible;
+  els.configureOpenAI.hidden = !aiVisible;
+  els.healthPill.hidden = !healthProblem;
+  els.systemStrip.hidden = !aiVisible && !healthProblem;
+}
+
 function money(value) {
   const number = Number(value || 0);
   return `$${number.toFixed(2)}`;
@@ -158,6 +194,24 @@ function statusClass(status) {
   if (status === "failed" || status === "cancelled") return "bad";
   if (ACTIVE_STATUSES.has(status)) return "live";
   return "muted";
+}
+
+function isFinishedSample(scan) {
+  return Boolean(scan && scan.status === "partial" && /page/i.test(text(scan.stopping_reason, "")));
+}
+
+function scanStatusLabel(scan) {
+  if (!scan) return "No scan loaded";
+  if (isFinishedSample(scan)) return "Finished sample";
+  return labelize(scan.status || "unknown");
+}
+
+function scanProgressMessage(scan) {
+  if (!scan) return "Enter a URL to scan public HTML.";
+  if (ACTIVE_STATUSES.has(scan.status)) return "Scanning public HTML. New requests stop when limits, cancellation or robots rules require it.";
+  if (isFinishedSample(scan)) return "Finished sample because the page limit was reached.";
+  if (scan.error) return `Error: ${scan.error}`;
+  return text(scan.stopping_reason, "Saved scan loaded.");
 }
 
 function safeUrl(value) {
@@ -196,6 +250,53 @@ function setBusy(button, busy, label) {
   button.disabled = busy;
   if (label) button.textContent = label;
 }
+
+function motionBehavior() {
+  return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+}
+
+function setInlineError(target, message) {
+  const node = target === "scan" ? els.scanError : els.missionError;
+  const mirror = document.querySelector(target === "scan" ? "[data-error-for='scan-url']" : "[data-error-for='mission-intent']");
+  const control = target === "scan" ? els.scanUrl : els.missionIntent;
+  const errorId = target === "scan" ? "scan-error" : "mission-error";
+  const describedBy = control.getAttribute("aria-describedby") || "";
+  if (!describedBy.includes(errorId)) {
+    control.setAttribute("aria-describedby", `${describedBy} ${errorId}`.trim());
+  }
+  node.hidden = !message;
+  node.textContent = message || "";
+  if (mirror && mirror !== node) {
+    mirror.hidden = !message;
+    mirror.textContent = message || "";
+  }
+}
+
+function showWorkspace(view, options = {}) {
+  const views = {
+    website: { node: els.viewWebsite, nav: els.navWebsite, heading: document.querySelector("#scan-title"), skip: "Skip to website check" },
+    answers: { node: els.viewAnswers, nav: els.navAnswers, heading: document.querySelector("#answers-title"), skip: "Skip to AI answers" },
+    reports: { node: els.viewReports, nav: els.navReports, heading: document.querySelector("#reports-title"), skip: "Skip to saved reports" },
+  };
+  const selected = views[view] ? view : "website";
+  state.currentView = selected;
+  for (const [key, item] of Object.entries(views)) {
+    const active = key === selected;
+    item.node.hidden = !active;
+    item.nav.setAttribute("aria-current", active ? "page" : "false");
+  }
+  els.skipLink.setAttribute("href", `#${views[selected].heading.getAttribute("id")}`);
+  els.skipLink.textContent = views[selected].skip;
+  updateHeaderControls();
+  if (options.focus !== false) {
+    const heading = views[selected].heading;
+    heading.setAttribute("tabindex", "-1");
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView({ behavior: motionBehavior(), block: "start" });
+  }
+}
+
+window.showWorkspace = showWorkspace;
 
 function toast(message, tone = "neutral") {
   els.toast.textContent = message;
@@ -257,16 +358,18 @@ function renderCapabilities() {
   const configured = Boolean(state.capabilities.openai_configured && state.capabilities.live_available);
   els.healthPill.textContent = "Local API ready";
   els.healthPill.className = "pill pill-good";
+  els.healthPill.dataset.problem = "false";
   els.capabilityPill.textContent = configured
     ? "Live research enabled"
-    : "Demo ready · connect OpenAI for live research";
+    : "Connect OpenAI for live research · Demo is explicit";
   els.capabilityPill.className = configured ? "pill pill-teal" : "pill pill-warn";
+  updateHeaderControls();
 
   const liveInput = els.liveModeOption.querySelector("input");
   liveInput.disabled = !configured;
   els.liveModeOption.classList.toggle("disabled", !configured);
   if (!configured && liveInput.checked) {
-    els.missionForm.elements.mode.value = "sandbox";
+    liveInput.checked = false;
   }
   updateModeLabel();
   els.startModeNote.textContent = configured
@@ -280,8 +383,12 @@ function renderCapabilities() {
 
 function renderProjects() {
   els.projectList.replaceChildren();
+  els.projectSelect.replaceChildren();
+  els.reportsProjectSelect.replaceChildren();
   els.editBrand.disabled = !activeProject() || state.projectSubmitting;
   if (!state.projects.length) {
+    els.projectSelect.append(el("option", { value: "", text: "No saved brands" }));
+    els.reportsProjectSelect.append(el("option", { value: "", text: "No saved brands" }));
     els.projectList.className = "list-stack empty";
     els.projectList.textContent = "No projects yet. Create one from the form above.";
     return;
@@ -290,6 +397,13 @@ function renderProjects() {
   els.projectList.className = "list-stack";
   for (const project of state.projects) {
     const selected = project.id === state.activeProjectId;
+    const optionAttrs = {
+      value: project.id,
+      text: projectOptionLabel(project),
+      selected,
+    };
+    els.projectSelect.append(el("option", optionAttrs));
+    els.reportsProjectSelect.append(el("option", optionAttrs));
     const button = el("button", {
       class: `list-item ${selected ? "selected" : ""}`,
       type: "button",
@@ -325,7 +439,7 @@ function renderMissionList() {
     const button = el("button", {
       class: `list-item mission-item ${selected ? "selected" : ""}`,
       type: "button",
-      onClick: () => loadMission(mission.id),
+      onClick: () => loadMission(mission.id, { showView: true }),
     }, [
       el("span", { class: "item-title", text: text(mission.intent, "Untitled mission") }),
       el("span", { class: "item-meta", text: `${modeName(mission.mode)} | ${formatDate(mission.updated_at || mission.created_at)}` }),
@@ -395,16 +509,21 @@ function sampleQuestion(project) {
 
 function showResult() {
   if (els.resultSummary.hidden) return;
-  els.resultSummary.scrollIntoView({ behavior: "smooth", block: "start" });
+  els.resultSummary.scrollIntoView({ behavior: motionBehavior(), block: "start" });
   els.resultSummary.focus({ preventScroll: true });
+}
+
+function openPostResultDetails() {
+  els.postResultDetails.open = true;
 }
 
 function preparePassageTest() {
   const mission = state.activeMission;
   if (!mission) return;
+  openPostResultDetails();
   const finding = (mission.findings || [])[0];
   if (finding) inspectFinding(finding);
-  els.passageTest.scrollIntoView({ behavior: "smooth", block: "start" });
+  els.passageTest.scrollIntoView({ behavior: motionBehavior(), block: "start" });
   els.forgeCandidate.focus({ preventScroll: true });
 }
 
@@ -465,7 +584,7 @@ function renderResultSummary(mission) {
       el("button", { class: "button button-secondary", type: "button", text: "Read the sources", onClick: () => {
         const source = (mission.sources || [])[0];
         if (source) inspectSource(source);
-        els.evidenceGrid.scrollIntoView({ behavior: "smooth", block: "start" });
+        els.evidenceGrid.scrollIntoView({ behavior: motionBehavior(), block: "start" });
       } }),
     ]),
   ]));
@@ -479,7 +598,7 @@ function setEmpty(container, message, baseClass) {
 function renderScan() {
   const scan = state.activeScan;
   const active = scan && ACTIVE_STATUSES.has(scan.status);
-  els.scanStatusPill.textContent = scan ? text(scan.status, "unknown") : "No scan loaded";
+  els.scanStatusPill.textContent = scanStatusLabel(scan);
   const scanStatus = statusClass(scan && scan.status);
   els.scanStatusPill.className = `pill ${scanStatus === "live" ? "live" : "pill-" + scanStatus}`;
   renderScanProgress(scan);
@@ -503,9 +622,7 @@ function renderScanProgress(scan) {
   }
   const progress = scan.progress || {};
   const limits = scan.limits || {};
-  const message = ACTIVE_STATUSES.has(scan.status)
-    ? "Scanning public HTML. New requests stop when limits, cancellation or robots rules require it."
-    : text(scan.error || scan.stopping_reason, "Saved scan loaded.");
+  const message = scanProgressMessage(scan);
   els.scanProgress.className = "scan-progress";
   els.scanProgress.replaceChildren(
     meterItem("Pages", Number(progress.pages_scanned || 0), Number(limits.max_pages || 0), `${numberText(progress.pages_scanned, "0")}/${numberText(limits.max_pages)}`),
@@ -527,9 +644,18 @@ function renderScanResult(scan) {
   const resources = scan.resources || [];
   const roles = scan.roles || [];
   const warnings = scan.warnings || [];
+  const progress = scan.progress || {};
+  const finishedSample = isFinishedSample(scan);
+  const issueCount = findings.filter((finding) => ["high", "medium"].includes(finding.severity)).length;
 
   els.scanResult.className = "scan-result";
   els.scanResult.replaceChildren(
+    el("div", { class: "scan-summary-strip" }, [
+      el("span", { text: scanStatusLabel(scan) }),
+      el("span", { text: `${pages.length} page${pages.length === 1 ? "" : "s"} checked` }),
+      el("span", { text: `${issueCount} primary issue${issueCount === 1 ? "" : "s"}` }),
+      el("span", { text: `${numberText(Math.round(Number(progress.elapsed_seconds || 0)), "0")}s elapsed` }),
+    ]),
     el("div", { class: "scan-overview" }, [
       el("div", {}, [
         el("p", { class: "eyebrow", text: "Source URL" }),
@@ -554,7 +680,7 @@ function renderScanResult(scan) {
     scanDetails("Page facts", pages.length ? pages.map(renderScanPage) : [el("p", { class: "empty", text: "No page facts saved." })]),
     resources.length ? scanDetails("Discovered resources", resources.map((resource) => el("p", { text: formatStructuredValue(resource, "unknown") }))) : null,
     roles.length ? scanDetails("Deterministic checks", roles.map((role) => el("p", { text: `${text(role.role, "Role")} · ${text(role.status, "unknown")}: ${text(role.summary, "unknown")}` }))) : null,
-    scan.changes ? scanSection("Before / after changes", renderScanChanges(scan.changes)) : null,
+    scan.changes ? scanDetails("Before / after changes", renderScanChanges(scan.changes)) : null,
     scanSection("Downloads", [scanExportActions(scan)]),
   );
 }
@@ -582,15 +708,17 @@ function renderScanFinding(finding) {
     ]),
     el("h4", { text: text(finding.title, "Untitled finding") }),
     el("p", { text: text(finding.summary, "unknown") }),
-    el("dl", { class: "forge-dl" }, [
-      el("dt", { text: "Field/source proof" }),
-      el("dd", {}, evidence.length ? evidence.map((item) => el("p", { text: `${text(item.field, "unknown field")} on ${text(item.url, "unknown URL")}: ${text(item.observed, "unknown")}` })) : [el("p", { text: "unknown" })]),
-      el("dt", { text: "Action" }),
-      el("dd", { text: text(finding.proposed_action, "unknown") }),
-      el("dt", { text: "How to verify" }),
-      el("dd", { text: text(finding.verification_plan, "unknown") }),
-      el("dt", { text: "Measured impact" }),
-      el("dd", { text: text(finding.impact_status, "unknown") }),
+    el("p", { class: "finding-action", text: `Action: ${text(finding.proposed_action, "unknown")}` }),
+    el("details", { class: "finding-proof" }, [
+      el("summary", { text: "Proof and verification" }),
+      el("dl", { class: "forge-dl" }, [
+        el("dt", { text: "Field/source proof" }),
+        el("dd", {}, evidence.length ? evidence.map((item) => el("p", { text: `${text(item.field, "unknown field")} on ${text(item.url, "unknown URL")}: ${text(item.observed, "unknown")}` })) : [el("p", { text: "unknown" })]),
+        el("dt", { text: "How to verify" }),
+        el("dd", { text: text(finding.verification_plan, "unknown") }),
+        el("dt", { text: "Measured impact" }),
+        el("dd", { text: text(finding.impact_status, "unknown") }),
+      ]),
     ]),
   ]);
 }
@@ -658,7 +786,7 @@ function renderScanHistory() {
     els.scanHistory.append(el("button", {
       class: `list-item ${selected ? "selected" : ""}`,
       type: "button",
-      onClick: () => loadScan(scan.id),
+      onClick: () => loadScan(scan.id, { showView: true }),
     }, [
       el("span", { class: "item-title", text: text(scan.url, "unknown URL") }),
       el("span", { class: "item-meta", text: `${text(scan.collection_mode, "public-html")} | ${formatDate(scan.updated_at || scan.created_at)}` }),
@@ -850,6 +978,7 @@ function renderForgeFindingOptions(findings) {
 }
 
 function inspectAnswer(answer) {
+  openPostResultDetails();
   state.selectedInspection = { type: "answer", id: answer.id };
   const citations = answer.citations || [];
   els.inspectionPanel.className = "inspection-panel";
@@ -867,6 +996,7 @@ function inspectAnswer(answer) {
 }
 
 function inspectSource(source) {
+  openPostResultDetails();
   state.selectedInspection = { type: "source", id: source.id };
   const link = safeUrl(source.url);
   const children = [
@@ -884,6 +1014,7 @@ function inspectSource(source) {
 }
 
 function inspectFinding(finding) {
+  openPostResultDetails();
   state.selectedInspection = { type: "finding", id: finding.id };
   els.inspectionPanel.className = "inspection-panel";
   els.inspectionPanel.replaceChildren(
@@ -926,18 +1057,22 @@ function evidenceList(items) {
 
 function updateModeLabel() {
   const mode = els.missionForm.elements.mode.value;
-  els.modeLabel.textContent = modeName(mode);
-  els.modeLabel.className = mode === "live" ? "pill pill-good" : "pill pill-teal";
+  els.modeLabel.textContent = mode ? modeName(mode) : "Choose research mode";
+  els.modeLabel.className = mode === "live" ? "pill pill-good" : mode === "sandbox" ? "pill pill-teal" : "pill pill-warn";
   const project = activeProject();
   els.selectedBrandLabel.textContent = project ? "Researching: " + project.brand : "Choose a brand";
-  els.researchModeHelp.textContent = mode === "live"
+  els.researchModeHelp.textContent = !mode
+    ? "Choose Live research after connecting OpenAI, or explicitly choose Demo to use fictional evidence."
+    : mode === "live"
     ? "This will research " + (project ? project.brand : "your selected brand") + " with OpenAI and web search, using your API account."
     : "Demo uses a fictional " + (project ? project.scenario : "software") + " example. To research your real brand, connect OpenAI and select Live research.";
 }
 
 function updateLaunchState() {
   const active = state.activeMission && ACTIVE_STATUSES.has(state.activeMission.status);
-  els.launchButton.disabled = !state.activeProjectId || !state.csrfToken || state.missionSubmitting || active;
+  const mode = els.missionForm.elements.mode.value;
+  const liveBlocked = mode === "live" && !(state.capabilities.openai_configured && state.capabilities.live_available);
+  els.launchButton.disabled = !state.activeProjectId || !state.csrfToken || state.missionSubmitting || active || !mode || liveBlocked;
   els.tryExample.disabled = !state.csrfToken || state.demoLaunching || state.missionSubmitting || active;
 }
 
@@ -1014,7 +1149,7 @@ async function loadScanHistory(url = "", options = {}) {
   }
 }
 
-async function loadScan(scanId) {
+async function loadScan(scanId, options = {}) {
   stopScanPolling();
   const scan = await api(`/api/site-scans/${encodeURIComponent(scanId)}`);
   state.activeScan = scan;
@@ -1022,6 +1157,7 @@ async function loadScan(scanId) {
   upsertScan(scan);
   renderScan();
   startScanPollingIfNeeded();
+  if (options.showView) showWorkspace("website");
 }
 
 function upsertScan(scan) {
@@ -1055,7 +1191,7 @@ function stopScanPolling() {
   state.scanPollTimer = null;
 }
 
-async function loadMission(missionId) {
+async function loadMission(missionId, options = {}) {
   const mission = await api(`/api/missions/${encodeURIComponent(missionId)}`);
   state.activeMission = mission;
   state.activeProjectId = mission.project_id || state.activeProjectId;
@@ -1064,6 +1200,7 @@ async function loadMission(missionId) {
   renderProjects();
   updateModeLabel();
   startPollingIfNeeded();
+  if (options.showView) showWorkspace("answers");
 }
 
 function startPollingIfNeeded() {
@@ -1152,7 +1289,7 @@ function editProject(project, proposed = {}) {
   els.saveBrand.textContent = "Save changes";
   els.cancelBrandEdit.hidden = false;
   els.brandSetup.open = true;
-  els.brandSetup.scrollIntoView({ behavior: "smooth", block: "center" });
+  els.brandSetup.scrollIntoView({ behavior: motionBehavior(), block: "center" });
 }
 
 async function handleScanSubmit(event) {
@@ -1166,10 +1303,11 @@ async function handleScanSubmit(event) {
     max_seconds: Number(document.querySelector("#scan-max-seconds").value || 60),
   };
   if (!body.url) {
-    toast("Enter a website URL before scanning.", "bad");
+    setInlineError("scan", "Enter a website URL before scanning.");
     els.scanUrl.focus();
     return;
   }
+  setInlineError("scan", "");
   state.scanSubmitting = true;
   updateScanControls();
   try {
@@ -1180,6 +1318,7 @@ async function handleScanSubmit(event) {
     startScanPollingIfNeeded();
     toast("Website scan queued. This reads public HTML only.", "good");
   } catch (error) {
+    setInlineError("scan", error.message);
     toast(error.message, "bad");
   } finally {
     state.scanSubmitting = false;
@@ -1226,8 +1365,17 @@ async function useScanQuestion(question) {
     if (state.capabilities.openai_configured && state.capabilities.live_available) {
       els.missionForm.elements.mode.value = "live";
       updateModeLabel();
+      state.scanQuestionRequiresExplicitMode = false;
+      setInlineError("mission", "");
+    } else {
+      for (const input of els.missionForm.querySelectorAll('input[name="mode"]')) input.checked = false;
+      state.scanQuestionRequiresExplicitMode = true;
+      updateModeLabel();
+      setInlineError("mission", "This question came from a real website scan. Connect OpenAI for live research, or explicitly choose Demo to use fictional evidence.");
     }
-    els.missionForm.scrollIntoView({ behavior: "smooth", block: "start" });
+    updateLaunchState();
+    showWorkspace("answers");
+    els.missionForm.scrollIntoView({ behavior: motionBehavior(), block: "start" });
     els.missionIntent.focus({ preventScroll: true });
     const note = state.capabilities.openai_configured && state.capabilities.live_available
       ? "Question filled. Review it, then start live research when ready."
@@ -1297,13 +1445,20 @@ async function handleMissionSubmit(event) {
   if (state.missionSubmitting || (state.activeMission && ACTIVE_STATUSES.has(state.activeMission.status))) return;
   const project = activeProject();
   if (!project) {
-    toast("Create or select a project before launching a mission.", "bad");
+    setInlineError("mission", "Create or select a project before launching research.");
     return;
   }
 
   const mode = els.missionForm.elements.mode.value;
+  if (!mode) {
+    setInlineError("mission", state.scanQuestionRequiresExplicitMode
+      ? "This scan-derived question needs Live research with a key, or an explicit Demo choice."
+      : "Choose Demo or Live research before starting.");
+    els.missionForm.querySelector(".mode-grid").scrollIntoView({ behavior: motionBehavior(), block: "center" });
+    return;
+  }
   if (mode === "live" && !(state.capabilities.openai_configured && state.capabilities.live_available)) {
-    toast("Live mode is unavailable until OpenAI is configured.", "bad");
+    setInlineError("mission", "Live research is unavailable until OpenAI is configured. Connect a key or choose Demo explicitly.");
     return;
   }
 
@@ -1318,15 +1473,16 @@ async function handleMissionSubmit(event) {
   };
 
   if (!body.intent) {
-    toast("Enter a buyer question, or use a sample question.", "bad");
+    setInlineError("mission", "Enter a buyer question, or use a sample question.");
     els.missionIntent.focus();
     return;
   }
   if (/\[(type of product or service|your customer|the problem you solve)\]/.test(body.intent)) {
-    toast("Replace the bracketed words with a real buyer question before running research.", "bad");
+    setInlineError("mission", "Replace the bracketed words with a real buyer question before running research.");
     els.missionIntent.focus();
     return;
   }
+  setInlineError("mission", "");
   state.missionSubmitting = true;
   state.pendingResultScroll = true;
   updateLaunchState();
@@ -1342,6 +1498,7 @@ async function handleMissionSubmit(event) {
     toast("Mission queued.", "good");
   } catch (error) {
     state.pendingResultScroll = false;
+    setInlineError("mission", error.message);
     toast(error.message, "bad");
   } finally {
     state.missionSubmitting = false;
@@ -1448,6 +1605,15 @@ async function handleConfig(event) {
 }
 
 function bindEvents() {
+  els.navWebsite.addEventListener("click", () => showWorkspace("website"));
+  els.navAnswers.addEventListener("click", () => showWorkspace("answers"));
+  els.navReports.addEventListener("click", () => showWorkspace("reports"));
+  els.projectSelect.addEventListener("change", () => {
+    if (els.projectSelect.value) setActiveProject(els.projectSelect.value);
+  });
+  els.reportsProjectSelect.addEventListener("change", () => {
+    if (els.reportsProjectSelect.value) setActiveProject(els.reportsProjectSelect.value);
+  });
   els.scanForm.addEventListener("submit", handleScanSubmit);
   els.cancelScan.addEventListener("click", handleCancelScan);
   els.loadScanHistory.addEventListener("click", handleLoadScanHistory);
@@ -1466,17 +1632,19 @@ function bindEvents() {
         updateModeLabel();
       }
       els.missionIntent.value = "";
-      els.missionForm.scrollIntoView({ behavior: "smooth", block: "start" });
+      els.missionForm.scrollIntoView({ behavior: motionBehavior(), block: "start" });
       els.missionIntent.focus({ preventScroll: true });
       toast("Selected " + savedBrand.brand + ". Enter a buyer question. Connect OpenAI to enable live research.", "good");
       return;
     }
     els.brandSetup.open = true;
-    els.brandSetup.scrollIntoView({ behavior: "smooth", block: "center" });
+    els.brandSetup.scrollIntoView({ behavior: motionBehavior(), block: "center" });
     document.querySelector("#project-brand").focus({ preventScroll: true });
   });
   els.sampleQuestion.addEventListener("click", () => {
     els.missionIntent.value = sampleQuestion(activeProject());
+    state.scanQuestionRequiresExplicitMode = false;
+    setInlineError("mission", "");
     els.missionIntent.focus();
     if (els.missionIntent.value.includes("[")) {
       toast("Replace the bracketed words with your product category, customer, and their problem.");
@@ -1485,7 +1653,12 @@ function bindEvents() {
   els.projectForm.addEventListener("submit", handleProjectSubmit);
   els.missionForm.addEventListener("submit", handleMissionSubmit);
   els.missionForm.addEventListener("change", (event) => {
-    if (event.target.name === "mode") updateModeLabel();
+    if (event.target.name === "mode") {
+      state.scanQuestionRequiresExplicitMode = false;
+      setInlineError("mission", "");
+      updateModeLabel();
+      updateLaunchState();
+    }
   });
   els.cancelButton.addEventListener("click", handleCancel);
   els.decisionForm.addEventListener("submit", handleDecision);
@@ -1512,6 +1685,7 @@ async function init() {
   renderCapabilities();
   renderMission();
   renderScan();
+  showWorkspace("website", { focus: false });
   try {
     await loadBootstrap();
     loadScanHistory("", { hydrateLatest: true }).catch((error) => toast(error.message, "bad"));
@@ -1519,6 +1693,8 @@ async function init() {
   } catch (error) {
     els.healthPill.textContent = "API unavailable";
     els.healthPill.className = "pill pill-bad";
+    els.healthPill.dataset.problem = "true";
+    updateHeaderControls();
     toast(error.message, "bad");
   }
 }

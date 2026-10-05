@@ -1,0 +1,584 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+
+const root = path.resolve(import.meta.dirname, "..");
+const html = fs.readFileSync(path.join(root, "public", "index.html"), "utf8");
+const appSource = fs.readFileSync(path.join(root, "public", "app.js"), "utf8");
+
+async function test(name, fn) {
+  try {
+    await fn();
+    console.log(`ok - ${name}`);
+  } catch (error) {
+    console.error(`not ok - ${name}`);
+    console.error(error.stack || error.message);
+    process.exitCode = 1;
+  }
+}
+
+class FakeNode {
+  constructor(tag = "div", ownerDocument = null) {
+    this.tag = tag;
+    this.ownerDocument = ownerDocument;
+    this.children = [];
+    this.dataset = {};
+    this.attributes = {};
+    this.events = {};
+    this.nodeType = tag === "#text" ? 3 : 1;
+    this.textContent = "";
+    this.value = "";
+    this.disabled = false;
+    this.hidden = false;
+    this.checked = false;
+    this.open = false;
+    this.href = "";
+    this.id = "";
+    this.className = "";
+    this.classList = {
+      values: new Set(),
+      add: (...items) => items.forEach((item) => this.classList.values.add(item)),
+      remove: (...items) => items.forEach((item) => this.classList.values.delete(item)),
+      contains: (item) => this.classList.values.has(item) || this.className.split(/\s+/).includes(item),
+      toggle: (item, force) => {
+        const enabled = force === undefined ? !this.classList.values.has(item) : Boolean(force);
+        if (enabled) this.classList.values.add(item);
+        else this.classList.values.delete(item);
+      },
+    };
+    this.elements = { mode: { value: "" } };
+  }
+
+  append(...items) {
+    this.children.push(...items);
+    for (const item of items) {
+      if (item && item.attributes && Object.prototype.hasOwnProperty.call(item.attributes, "selected") && Object.prototype.hasOwnProperty.call(item.attributes, "value")) {
+        this.value = item.attributes.value;
+      }
+    }
+  }
+  replaceChildren(...items) { this.children = items; this.textContent = ""; }
+  addEventListener(event, handler) { this.events[event] = handler; }
+
+  cloneNode(deep = false) {
+    const clone = new FakeNode(this.tag, this.ownerDocument);
+    clone.textContent = this.textContent;
+    clone.value = this.value;
+    clone.disabled = this.disabled;
+    clone.hidden = this.hidden;
+    clone.checked = this.checked;
+    clone.open = this.open;
+    clone.href = this.href;
+    clone.className = this.className;
+    clone.attributes = { ...this.attributes };
+    clone.dataset = { ...this.dataset };
+    if (deep) clone.children = this.children.map((child) => child && typeof child.cloneNode === "function" ? child.cloneNode(true) : child);
+    return clone;
+  }
+  reset() {}
+  showModal() {}
+  close() {}
+  scrollIntoView() {}
+
+  setAttribute(key, value) {
+    this.attributes[key] = String(value);
+    if (key === "href") this.href = String(value);
+    if (key === "id") this.id = String(value);
+    if (key === "role" && this.ownerDocument) this.ownerDocument.roleNodes.add(this);
+  }
+
+  getAttribute(key) { return this.attributes[key] ?? null; }
+  removeAttribute(key) { delete this.attributes[key]; }
+
+  focus() {
+    if (this.ownerDocument) this.ownerDocument.activeElement = this;
+  }
+
+  querySelector(selector) {
+    return this.ownerDocument ? this.ownerDocument.querySelector(`${this.selector || this.tag} ${selector}`) : new FakeNode(selector);
+  }
+
+  querySelectorAll(selector) {
+    return this.ownerDocument ? this.ownerDocument.querySelectorAll(`${this.selector || this.tag} ${selector}`) : [];
+  }
+
+  allText() {
+    return [
+      this.textContent,
+      ...this.children.map((child) => (child && typeof child.allText === "function" ? child.allText() : String(child || ""))),
+    ].join("");
+  }
+}
+
+function createDocument() {
+  const document = {
+    nodes: new Map(),
+    roleNodes: new Set(),
+    activeElement: null,
+    querySelector(selector) {
+      if (!this.nodes.has(selector)) {
+        const node = new FakeNode(selector, this);
+        node.selector = selector;
+        if (selector.startsWith("#") && !selector.includes(" ")) {
+          node.id = selector.slice(1);
+          node.attributes.id = node.id;
+        }
+        this.nodes.set(selector, node);
+      }
+      return this.nodes.get(selector);
+    },
+    querySelectorAll(selector) {
+      if (selector === '[role="alert"], [role=alert]') return [...this.roleNodes];
+      return [...this.nodes.entries()].filter(([key]) => key === selector).map(([, node]) => node);
+    },
+    createElement(tag) { return new FakeNode(tag, this); },
+    createTextNode(text) {
+      const node = new FakeNode("#text", this);
+      node.textContent = String(text);
+      return node;
+    },
+  };
+  for (const id of [
+    "skip-link", "workspace-nav", "nav-website", "nav-answers", "nav-reports",
+    "view-website", "view-answers", "view-reports",
+    "scan-form", "scan-url", "scan-button", "scan-progress", "scan-result", "scan-history", "scan-status-pill",
+    "mission-form", "mission-intent", "launch-button", "mission-list", "project-list", "result-summary", "source-list",
+    "health-pill", "capability-pill", "configure-openai", "live-mode-option", "mode-label", "research-mode-help", "start-mode-note", "scan-mode-note",
+    "project-form", "project-name", "project-brand", "project-domain", "project-scenario", "project-select", "reports-project-select", "brand-setup", "edit-brand", "cancel-brand-edit", "save-brand",
+    "try-example", "use-my-brand", "use-sample-question", "selected-brand-label", "cancel-button", "inspection-panel",
+    "decision-form", "decision-status", "decision-note", "forge-form", "forge-finding", "forge-candidate", "forge-result",
+    "export-markdown", "export-json", "task-map", "answer-list", "finding-list", "run-details", "inspector", "evidence-grid", "passage-test",
+    "scan-max-pages", "scan-max-requests", "scan-max-seconds", "max-calls", "max-seconds", "max-cost", "toast",
+  ]) document.querySelector(`#${id}`);
+  document.querySelector(".app-shell");
+  document.querySelector(".inspector");
+  document.querySelector(".evidence-grid");
+  document.querySelector(".findings-panel");
+  document.querySelector("#live-mode-option input");
+  document.querySelector("#decision-form button");
+  document.querySelector("#forge-form button");
+  document.querySelector("#view-website h2");
+  document.querySelector("#view-answers h2");
+  document.querySelector("#view-reports h2");
+  document.querySelector("#skip-link").setAttribute("href", "#scan-title");
+  document.querySelector("[data-error-for='scan-url']").setAttribute("role", "alert");
+  document.querySelector("[data-error-for='mission-intent']").setAttribute("role", "alert");
+  document.querySelector("#scan-max-pages").value = "10";
+  document.querySelector("#scan-max-requests").value = "24";
+  document.querySelector("#scan-max-seconds").value = "60";
+  document.querySelector("#max-calls").value = "8";
+  document.querySelector("#max-seconds").value = "120";
+  document.querySelector("#max-cost").value = "0.50";
+  return document;
+}
+
+function jsonResponse(payload, ok = true, status = 200) {
+  return { ok, status, headers: { get: () => "application/json" }, async json() { return payload; } };
+}
+
+function loadApp(fetchImpl) {
+  const document = createDocument();
+  const context = {
+    console,
+    document,
+    fetch: fetchImpl,
+    crypto: { randomUUID: () => "uuid-test" },
+    URL,
+    Intl,
+    Date,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Map,
+    Set,
+    window: { setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {} },
+  };
+  context.globalThis = context;
+  const expose = `\nglobalThis.__app = {\n    state, els,\n    showWorkspace: typeof showWorkspace === "undefined" ? undefined : showWorkspace,\n    handleScanSubmit: typeof handleScanSubmit === "undefined" ? undefined : handleScanSubmit,\n    handleMissionSubmit: typeof handleMissionSubmit === "undefined" ? undefined : handleMissionSubmit,\n    useScanQuestion: typeof useScanQuestion === "undefined" ? undefined : useScanQuestion,\n    loadScan: typeof loadScan === "undefined" ? undefined : loadScan,\n    loadMission: typeof loadMission === "undefined" ? undefined : loadMission,\n    renderScanResult: typeof renderScanResult === "undefined" ? undefined : renderScanResult,\n    renderMission: typeof renderMission === "undefined" ? undefined : renderMission,\n    renderSources: typeof renderSources === "undefined" ? undefined : renderSources,\n    renderProjects: typeof renderProjects === "undefined" ? undefined : renderProjects,\n    setActiveProject: typeof setActiveProject === "undefined" ? undefined : setActiveProject,\n    renderCapabilities: typeof renderCapabilities === "undefined" ? undefined : renderCapabilities,\n    renderScanFinding: typeof renderScanFinding === "undefined" ? undefined : renderScanFinding,\n    inspectAnswer: typeof inspectAnswer === "undefined" ? undefined : inspectAnswer,\n    inspectSource: typeof inspectSource === "undefined" ? undefined : inspectSource,\n    inspectFinding: typeof inspectFinding === "undefined" ? undefined : inspectFinding,\n    preparePassageTest: typeof preparePassageTest === "undefined" ? undefined : preparePassageTest\n  };\n`;
+  vm.runInNewContext(appSource.replace(/\ninit\(\);\s*$/, expose), context, { filename: "public/app.js" });
+  context.__app.state.csrfToken = "csrf-test";
+  context.__app.document = document;
+  return context.__app;
+}
+
+function requireFunction(app, name) {
+  assert.equal(typeof app[name], "function", `${name} must be exposed by public/app.js`);
+}
+
+function currentCalls(calls) {
+  return calls.map((call) => `${call.method} ${call.url}`);
+}
+
+
+function installModeRadios(app, initialValue = "") {
+  const radios = ["sandbox", "live"].map((value) => ({ value, checked: value === initialValue, name: "mode" }));
+  Object.defineProperty(app.els.missionForm.elements, "mode", {
+    configurable: true,
+    get() {
+      return {
+        get value() {
+          const selected = radios.find((radio) => radio.checked);
+          return selected ? selected.value : "";
+        },
+        set value(next) {
+          for (const radio of radios) radio.checked = radio.value === next;
+        },
+      };
+    },
+  });
+  app.els.missionForm.querySelectorAll = (selector) => selector === 'input[name="mode"]' ? radios : [];
+  return radios;
+}
+
+await test("dashboard exposes one visible main view and aria-current nav state", () => {
+  assert.match(html, /id=["']workspace-nav["']/);
+  for (const id of ["nav-website", "nav-answers", "nav-reports", "view-website", "view-answers", "view-reports"]) {
+    assert.match(html, new RegExp(`id=["']${id}["']`), `missing #${id}`);
+  }
+  const app = loadApp(async () => jsonResponse({}));
+  requireFunction(app, "showWorkspace");
+
+  app.showWorkspace("website");
+  assert.equal(app.document.querySelector("#view-website").hidden, false);
+  assert.equal(app.document.querySelector("#view-answers").hidden, true);
+  assert.equal(app.document.querySelector("#view-reports").hidden, true);
+  assert.equal(app.document.querySelector("#nav-website").getAttribute("aria-current"), "page");
+
+  app.showWorkspace("answers", { focus: true });
+  assert.equal(app.document.querySelector("#view-website").hidden, true);
+  assert.equal(app.document.querySelector("#view-answers").hidden, false);
+  assert.equal(app.document.querySelector("#nav-answers").getAttribute("aria-current"), "page");
+  assert.ok([app.document.querySelector("#view-answers h2"), app.document.querySelector("#answers-title")].includes(app.document.activeElement));
+});
+
+await test("website check is the initial no-key workspace", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  requireFunction(app, "showWorkspace");
+  app.state.capabilities = { openai_configured: false, live_available: false };
+  app.showWorkspace("website");
+  assert.equal(app.document.querySelector("#view-website").hidden, false);
+  assert.equal(app.document.querySelector("#scan-button").disabled, false);
+  assert.equal(app.document.querySelector("#configure-openai").hidden, true);
+});
+
+await test("scan question handoff opens AI answers without posting a mission", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/api/projects") return jsonResponse({ id: "proj_scan", brand: "Acme", domain: "acme.example", scenario: "software" });
+    throw new Error(`unexpected request ${url}`);
+  });
+  requireFunction(app, "showWorkspace");
+  app.state.activeScan = { id: "scan_1", url: "https://acme.example/", project_hint: { brand: "Acme", domain: "acme.example", scenario: "software" } };
+  app.state.capabilities = { openai_configured: true, live_available: true };
+
+  await app.useScanQuestion({ question: "What purpose does Acme serve?", evidence_urls: ["https://acme.example/"] });
+
+  assert.equal(app.document.querySelector("#view-answers").hidden, false);
+  assert.equal(app.els.missionIntent.value, "What purpose does Acme serve?");
+  assert.equal(calls.some((call) => call.url === "/api/missions"), false);
+});
+
+
+await test("scan question handoff updates launch button after mode changes", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/api/projects") return jsonResponse({ id: "proj_mode", brand: "Acme", domain: "acme.example", scenario: "software" });
+    if (url === "/api/missions") return jsonResponse({ id: "mission_unexpected" });
+    return jsonResponse([]);
+  });
+  app.state.activeScan = { id: "scan_mode", url: "https://acme.example/", project_hint: { brand: "Acme", domain: "acme.example", scenario: "software" } };
+  app.state.capabilities = { openai_configured: true, live_available: true };
+  installModeRadios(app, "");
+
+  await app.useScanQuestion({ question: "What purpose does Acme serve?", evidence_urls: ["https://acme.example/"] });
+
+  assert.equal(app.els.missionForm.elements.mode.value, "live");
+  assert.equal(app.els.launchButton.disabled, false);
+  assert.equal(calls.some((call) => call.url === "/api/missions"), false);
+
+  app.state.activeScan = { id: "scan_mode_2", url: "https://acme.example/next", project_hint: { brand: "Acme", domain: "acme.example", scenario: "software" } };
+  app.state.capabilities = { openai_configured: false, live_available: false };
+  installModeRadios(app, "sandbox");
+  app.els.launchButton.disabled = false;
+  calls.length = 0;
+
+  await app.useScanQuestion({ question: "What proof does Acme show?", evidence_urls: ["https://acme.example/"] });
+
+  assert.equal(app.els.missionForm.elements.mode.value, "");
+  assert.equal(app.els.launchButton.disabled, true);
+  assert.equal(calls.some((call) => call.url === "/api/missions"), false);
+});
+
+await test("no-key scan question cannot submit as implicit demo", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/api/projects") return jsonResponse({ id: "proj_no_key", brand: "Acme", domain: "acme.example", scenario: "software" });
+    if (url === "/api/missions") return jsonResponse({ id: "mission_bad" });
+    return jsonResponse([]);
+  });
+  app.state.activeScan = { id: "scan_1", url: "https://acme.example/", project_hint: { brand: "Acme", domain: "acme.example", scenario: "software" } };
+  app.state.capabilities = { openai_configured: false, live_available: false };
+
+  await app.useScanQuestion({ question: "What purpose does Acme serve?", evidence_urls: ["https://acme.example/"] });
+  assert.notEqual(app.els.missionForm.elements.mode.value, "sandbox");
+  await app.handleMissionSubmit({ preventDefault() {} });
+
+  assert.equal(calls.some((call) => call.url === "/api/missions"), false);
+  assert.match(app.document.querySelector("[data-error-for='mission-intent']").textContent, /connect openai|choose demo|demo choice/i);
+});
+
+await test("explicit demo choice can still post a sandbox mission", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/api/missions") return jsonResponse({ id: "mission_demo", project_id: "proj_demo", intent: "Demo question", mode: "sandbox", status: "queued" });
+    return jsonResponse([]);
+  });
+  app.state.projects = [{ id: "proj_demo", brand: "Acme", domain: "acme.example", scenario: "software" }];
+  app.state.activeProjectId = "proj_demo";
+  app.state.missionsByProject.set("proj_demo", []);
+  app.els.missionIntent.value = "Demo question";
+  app.els.missionForm.elements.mode.value = "sandbox";
+
+  await app.handleMissionSubmit({ preventDefault() {} });
+
+  assert.deepEqual(currentCalls(calls), ["POST /api/missions"]);
+  assert.equal(calls[0].body.mode, "sandbox");
+});
+
+await test("opening cached scan navigates to Website via GET only", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET" });
+    assert.equal(options.method || "GET", "GET");
+    assert.match(url, /^\/api\/site-scans\/scan_saved/);
+    return jsonResponse({ id: "scan_saved", url: "https://example.com/", status: "completed", pages: [], findings: [], buyer_questions: [] });
+  });
+  requireFunction(app, "showWorkspace");
+
+  await app.loadScan("scan_saved");
+
+  assert.deepEqual(currentCalls(calls), ["GET /api/site-scans/scan_saved"]);
+  assert.equal(app.document.querySelector("#view-website").hidden, false);
+});
+
+await test("opening saved mission navigates to AI answers via GET only", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET" });
+    assert.equal(options.method || "GET", "GET");
+    assert.match(url, /^\/api\/missions\/mission_saved/);
+    return jsonResponse({ id: "mission_saved", project_id: "proj_1", intent: "Saved question", mode: "live", status: "completed", answers: [], sources: [], findings: [] });
+  });
+  requireFunction(app, "showWorkspace");
+
+  await app.loadMission("mission_saved");
+
+  assert.deepEqual(currentCalls(calls), ["GET /api/missions/mission_saved"]);
+  assert.equal(app.document.querySelector("#view-answers").hidden, false);
+});
+
+await test("inline input errors persist near forms", async () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.state.projects = [];
+  app.els.missionIntent.value = "";
+  app.els.missionForm.elements.mode.value = "";
+
+  await app.handleMissionSubmit({ preventDefault() {} });
+
+  const alerts = [...app.document.roleNodes].map((node) => node.textContent).filter(Boolean).join("\n");
+  assert.match(alerts, /project|question|demo|openai/i);
+  assert.match(app.document.querySelector("#mission-intent").getAttribute("aria-describedby") || "", /error/i);
+});
+
+await test("page-limit partial scan reads as a finished sample, not an error", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.renderScanResult({
+    id: "scan_partial",
+    url: "https://example.com/",
+    status: "partial",
+    stopping_reason: "page_limit",
+    progress: { pages_scanned: 10, requests: 12, elapsed_seconds: 3 },
+    limits: { max_pages: 10, max_requests: 24, max_seconds: 60 },
+    pages: [],
+    findings: [],
+    buyer_questions: [],
+    resources: [],
+    roles: [],
+    warnings: [],
+  });
+
+  const text = app.els.scanResult.allText().toLowerCase();
+  assert.match(text, /finished|sample|page limit/);
+  assert.doesNotMatch(text, /error:/);
+});
+
+await test("source facts are rendered as escaped text", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.state.activeMission = {
+    id: "mission_1",
+    project_id: "proj_1",
+    intent: "Question",
+    mode: "live",
+    status: "completed",
+    budget: {},
+    tasks: [],
+    answers: [],
+    sources: [{ id: "src_1", title: "<img src=x onerror=alert(1)>", url: "https://example.com/?q=<bad>", kind: "consulted" }],
+    findings: [],
+    events: [],
+  };
+
+  app.renderMission();
+
+  const text = app.els.sourceList.allText();
+  assert.match(text, /<img src=x onerror=alert\(1\)>/);
+  assert.equal("innerHTML" in app.els.sourceList, false);
+});
+
+
+await test("demo mode is not checked by default in HTML", () => {
+  const sandboxInput = html.match(/<input[^>]+name=["']mode["'][^>]+value=["']sandbox["'][^>]*>/s);
+  assert.ok(sandboxInput, "missing sandbox mode input");
+  assert.doesNotMatch(sandboxInput[0], /\bchecked\b/i);
+});
+
+await test("no-key manual query cannot post until demo is explicitly chosen", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/api/missions") return jsonResponse({ id: "mission_unexpected" });
+    return jsonResponse([]);
+  });
+  app.state.projects = [{ id: "proj_manual", brand: "Acme", domain: "acme.example", scenario: "software" }];
+  app.state.activeProjectId = "proj_manual";
+  app.state.missionsByProject.set("proj_manual", []);
+  app.state.capabilities = { openai_configured: false, live_available: false };
+  app.els.missionIntent.value = "What purpose does Acme serve?";
+  app.els.missionForm.elements.mode.value = "";
+
+  await app.handleMissionSubmit({ preventDefault() {} });
+
+  assert.equal(calls.some((call) => call.url === "/api/missions"), false);
+  assert.match(app.document.querySelector("[data-error-for='mission-intent']").textContent, /choose demo|connect openai|live research/i);
+});
+
+await test("OpenAI key controls are contextual to AI answers", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  requireFunction(app, "showWorkspace");
+
+  app.showWorkspace("website");
+  assert.equal(app.els.configureOpenAI.hidden, true);
+
+  app.showWorkspace("answers");
+  assert.equal(app.els.configureOpenAI.hidden, false);
+});
+
+await test("skip link follows the active workspace heading", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  requireFunction(app, "showWorkspace");
+
+  app.showWorkspace("website", { focus: false });
+  assert.equal(app.document.querySelector("#skip-link").getAttribute("href"), "#scan-title");
+  app.showWorkspace("answers", { focus: false });
+  assert.equal(app.document.querySelector("#skip-link").getAttribute("href"), "#answers-title");
+  app.showWorkspace("reports", { focus: false });
+  assert.equal(app.document.querySelector("#skip-link").getAttribute("href"), "#reports-title");
+});
+
+await test("reports brand filter mirrors active project without writes", () => {
+  assert.match(html, /id=["']reports-project-select["']/);
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET" });
+    return jsonResponse([]);
+  });
+  requireFunction(app, "renderProjects");
+  requireFunction(app, "setActiveProject");
+  assert.ok(app.els.reportsProjectSelect, "reports-project-select must be wired in els");
+
+  app.state.projects = [
+    { id: "proj_a", brand: "Acme", domain: "acme.example", scenario: "software" },
+    { id: "proj_b", brand: "Bravo", domain: "bravo.example", scenario: "local" },
+  ];
+  app.state.missionsByProject.set("proj_a", []);
+  app.state.missionsByProject.set("proj_b", []);
+  app.setActiveProject("proj_b");
+
+  assert.equal(app.els.projectSelect.value, "proj_b");
+  assert.equal(app.els.reportsProjectSelect.value, "proj_b");
+  assert.equal(calls.every((call) => call.method === "GET"), true);
+});
+
+await test("post-result details are collapsed by default", () => {
+  assert.doesNotMatch(html, /<details[^>]+id=["']run-details["'][^>]*\bopen\b/i);
+  assert.doesNotMatch(html, /<details[^>]+class=["'][^"']*post-result-details[^"']*["'][^>]*\bopen\b/i);
+});
+
+
+await test("scan finding keeps source proof recheck and impact inside a closed details disclosure", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  requireFunction(app, "renderScanFinding");
+
+  const card = app.renderScanFinding({
+    category: "content",
+    severity: "medium",
+    title: "Missing comparison proof",
+    summary: "The scan saw a broad claim without nearby support.",
+    proposed_action: "Add a factual comparison example.",
+    verification_plan: "Re-scan and confirm the claim has nearby evidence.",
+    impact_status: "unmeasured",
+    evidence: [{ field: "title", url: "https://example.com/", observed: "Best option" }],
+  });
+
+  const visibleText = card.children
+    .filter((child) => child && child.tag !== "details")
+    .map((child) => child.allText())
+    .join("\n");
+  const details = card.children.find((child) => child && child.tag === "details");
+
+  assert.match(visibleText, /Missing comparison proof/);
+  assert.match(visibleText, /broad claim without nearby support/);
+  assert.match(visibleText, /Add a factual comparison example/);
+  assert.ok(details, "source proof/recheck/impact must be in a details disclosure");
+  assert.equal(details.open, false);
+  assert.match(details.allText(), /Field\/source proof/);
+  assert.match(details.allText(), /How to verify/);
+  assert.match(details.allText(), /Measured impact/);
+});
+
+await test("inspection and passage actions open post-result details before focusing targets", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  requireFunction(app, "inspectAnswer");
+  requireFunction(app, "inspectSource");
+  requireFunction(app, "inspectFinding");
+  requireFunction(app, "preparePassageTest");
+
+  app.els.postResultDetails.open = false;
+  app.inspectAnswer({ id: "answer_1", query: "Question", text: "Answer text", citations: [] });
+  assert.equal(app.els.postResultDetails.open, true);
+  assert.match(app.els.inspectionPanel.allText(), /Answer inspection/);
+
+  app.els.postResultDetails.open = false;
+  app.inspectSource({ id: "source_1", title: "Source title", url: "https://example.com/", text: "Source excerpt", kind: "consulted" });
+  assert.equal(app.els.postResultDetails.open, true);
+  assert.match(app.els.inspectionPanel.allText(), /Source inspection/);
+
+  app.els.postResultDetails.open = false;
+  app.inspectFinding({ id: "finding_1", title: "Finding title", summary: "Finding summary", proposed_action: "Act", verification_plan: "Verify", evidence: [] });
+  assert.equal(app.els.postResultDetails.open, true);
+  assert.match(app.els.inspectionPanel.allText(), /Finding inspection/);
+
+  app.els.postResultDetails.open = false;
+  app.state.activeMission = {
+    findings: [{ id: "finding_2", title: "Improve answer", summary: "Needs proof", proposed_action: "Add passage", verification_plan: "Compare", evidence: [] }],
+  };
+  app.preparePassageTest();
+  assert.equal(app.els.postResultDetails.open, true);
+  assert.equal(app.document.activeElement, app.els.forgeCandidate);
+});
