@@ -55,6 +55,17 @@ for a connection; a fictional demo requires an explicit choice. **Try an example
 runs a fictional demo. Demo answer research uses fictional evidence even when your
 own brand is selected.
 
+AI answers now loads **recommended investigations** from the selected brand's
+latest saved website scan. The first ready question is prefilled; each suggestion
+shows its reason and exact source page. More questions and scan-based fixes are
+expandable. Editing a question is optional, and manual edits are preserved.
+Recommendations do not start research or call a model. A brand without a saved
+scan gets **Scan this brand** rather than a generic question template.
+
+When Live is disabled, the nearby explanation and **Connect OpenAI** button open
+the local key dialog. Recommendations work without a key. A configured key enables
+the Live option; authentication is only exercised when a live request is run.
+
 Open **Saved reports** to revisit a scan or research run. Filter research by brand;
 opening a record does not start new research. Supporting scan evidence, project
 management, passage tests, decisions and task details are expandable.
@@ -125,6 +136,7 @@ node tests/test_scan_ui.mjs
 node tests/test_dashboard_ui.mjs
 node tests/e2e_dashboard.mjs
 node tests/e2e_full_scan.mjs
+node tests/e2e_recommendations.mjs
 ```
 
 Unit/client tests use temporary data and offline transports. The browser E2E

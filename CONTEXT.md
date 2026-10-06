@@ -112,3 +112,15 @@ after truncation or operational stops. Legacy samples remain distinct. The real
 QuoteOtter crawl completed 40 discovered URLs with 40 checked, none pending or
 failed, and six excluded tracking variants. See docs/full-site-crawl.md for the
 contract and current evidence; the 40-page result is persisted in the local app.
+
+## Guided recommendations and Live setup (2026-10-05)
+
+The user rejected the bracketed buyer-question scaffold and opaque disabled Live
+mode. The server has no configured OpenAI API key; Live remains unavailable until
+one is supplied through its local dialog. That setup action is now next to Live.
+Read-only project recommendations use the latest exact-domain saved scan, prefill
+a real question, expose source/reason and provide scan-based fixes without model
+access. Real brands never get scenario-based fictional fallback prompts. Explicit
+demo examples remain labeled. Manual edits and stale-response guards are preserved.
+Recommendations do not measure visibility or start paid research automatically.
+See docs/recommendations-build.md, recommendations.py and its browser/API tests.

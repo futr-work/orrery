@@ -55,3 +55,28 @@ read-only recommendation loading and missing-key/live setup interaction. Browser
 E2E uses a real server/store with saved fixture evidence and no paid API calls.
 Verify recommendations against the actual saved 40-page QuoteOtter crawl as well.
 Keep the existing lightweight design, dependencies, data and API safety controls.
+
+## Implemented verification
+
+The actual local server reports `openai_configured=false` and `live_available=false`.
+No credentials were retrieved or supplied. The nearby setup button opens/cancels
+the local dialog, while recommendation reads remain independent of model access.
+
+The saved QuoteOtter crawl yields seven concrete investigations, including moving
+estimate comparisons, home-insurance comparisons, plumbing repair comparisons and
+reading an auto-insurance declarations page. It also yields two deduplicated fixes:
+verify server-delivered H1 headings and make duplicate raw titles specific. Source
+URLs/fields and rendered-heading uncertainty are preserved; info-only canonical
+observations are not disguised as fixes, and HTTP error pages do not seed queries.
+
+Verification: 111 Python tests, 41 client checks, six recommendation browser journeys,
+five existing dashboard journeys and four full-crawl journeys passed. The browser
+suite uses a real server/store with explicitly seeded evidence. A placeholder key
+tests option enablement only in the isolated fixture; it is not authentication
+proof and no live model calls run. Native real-site inspection confirmed prefilled
+questions, source links and the inline dialog. Mobile390px overflow is zero.
+
+Changed surfaces: recommendations.py; sitescan.py buyer-question wrapper;
+orrery.py read-only API/store lookup/capability reason; dashboard HTML/JS/CSS;
+recommendation unit/API/browser fixtures and existing client/neutral-question tests.
+No new dependencies, publication, external tickets or recurring work were added.
