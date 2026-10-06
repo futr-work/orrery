@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 2,
+  "title": "Orrery design system",
+  "extensions": {
+    "shadows": [{ "name": "overlay", "value": "0 12px 28px rgba(23, 33, 55, 0.08)", "purpose": "Dialogs and transient feedback" }],
+    "breakpoints": [{ "name": "compact", "value": "1024px" }, { "name": "phone", "value": "680px" }]
+  },
+  "components": [
+    {
+      "name": "Primary action",
+      "kind": "button",
+      "description": "A concrete next step with a 44px minimum target",
+      "html": "<button class=\"ds-action\">Scan website</button>",
+      "css": ".ds-action{min-height:44px;padding:10px 14px;border:0;border-radius:8px;background:var(--primary);color:white;font:600 14px system-ui}.ds-action:hover{background:var(--primary-deep)}.ds-action:focus-visible{outline:3px solid var(--primary);outline-offset:3px}.ds-action:disabled{opacity:.55}"
+    },
+    {
+      "name": "Website input",
+      "kind": "input",
+      "description": "A labeled URL or domain field",
+      "html": "<label class=\"ds-field\">Website<input placeholder=\"example.com\" /></label>",
+      "css": ".ds-field{display:grid;gap:6px;font:600 14px system-ui;color:var(--text)}.ds-field input{min-height:44px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font:400 14px system-ui}.ds-field input:focus-visible{outline:3px solid var(--primary);outline-offset:2px}"
+    },
+    {
+      "name": "Workspace navigation",
+      "kind": "nav",
+      "description": "Compact destination buttons with a clear current state",
+      "html": "<nav class=\"ds-nav\"><button aria-current=\"page\">Website check</button><button>AI answers</button></nav>",
+      "css": ".ds-nav{display:grid;gap:4px;align-content:start}.ds-nav button{min-height:44px;border:0;border-radius:8px;padding:10px 12px;text-align:left;background:transparent;color:var(--secondary);font:600 14px system-ui}.ds-nav button[aria-current=page]{background:var(--selection);color:var(--primary-deep)}.ds-nav button:hover{background:var(--selection)}.ds-nav button:focus-visible{outline:3px solid var(--primary)}"
+    },
+    {
+      "name": "Evidence status",
+      "kind": "chip",
+      "description": "Text status, without a fabricated score",
+      "html": "<span class=\"ds-status\">Finished sample</span>",
+      "css": ".ds-status{display:inline-block;border-radius:999px;padding:3px 8px;background:var(--warning-bg);color:var(--warning);font:600 12px system-ui}"
+    },
+    {
+      "name": "Working report",
+      "kind": "card",
+      "description": "One surface containing flat findings and optional native evidence disclosures",
+      "html": "<article class=\"ds-report\"><h2>Website report</h2><p>2 improvements found</p><details><summary>Source proof</summary><p>Captured HTML evidence</p></details></article>",
+      "css": ".ds-report{padding:20px;border:1px solid var(--border);border-radius:12px;background:var(--surface);color:var(--text);font:400 14px system-ui}.ds-report h2{margin:0;font-size:18px}.ds-report summary{min-height:44px;cursor:pointer}.ds-report summary:focus-visible{outline:3px solid var(--primary)}"
+    }
+  ]
+}
