@@ -6,8 +6,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+REPO_ROOT = Path("/Users/admin/orrery")
+for candidate in (REPO_ROOT, ROOT):
+    if str(candidate) not in sys.path:
+        sys.path.insert(0, str(candidate))
 
 import orrery  # noqa: E402
 from tests.test_nvidia_missions import FakeNvidiaProvider, QUOTE_DOMAIN, completed_scan  # noqa: E402

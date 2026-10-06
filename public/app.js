@@ -1089,7 +1089,7 @@ function renderResultSummary(mission) {
   const active = ACTIVE_STATUSES.has(mission.status);
   const nvidiaMode = mission.mode === "nvidia";
   const title = active ? (nvidiaMode ? "Analyzing saved website evidence…" : "Researching your question…") : nvidiaMode
-    ? answer ? "NVIDIA analyzed the captured website evidence." : "NVIDIA analysis stopped before a response was saved."
+    ? (answer || findings.length || mission.quality_report ? "NVIDIA checked the captured website evidence." : "NVIDIA analysis stopped before a response was saved.")
     : answer
       ? brand + (answer.brand_present ? " appeared in the first answer." : " was missing from the first answer.")
       : "Research stopped before an answer was saved.";
@@ -1149,29 +1149,104 @@ function renderResultSummary(mission) {
   ]));
 }
 
+function qualityReportFor(mission) {
+  return mission && mission.quality_report && typeof mission.quality_report === "object" ? mission.quality_report : null;
+}
+
+function isEvidenceBackedFinding(finding) {
+  return finding && finding.status === "supported_observation";
+}
+
+function isHistoricalModelProposal(finding) {
+  return finding && finding.status === "model_proposal";
+}
+
+function primaryTrustedFinding(mission) {
+  const findings = mission.findings || [];
+  return findings.find(isEvidenceBackedFinding) || findings[0] || null;
+}
+
+function findingStatusLabel(finding) {
+  if (isEvidenceBackedFinding(finding)) return "evidence-backed observation";
+  if (isHistoricalModelProposal(finding)) return "unchecked model proposal";
+  if (finding && finding.status === "supported") return "supported finding";
+  return text(finding && finding.status, "unknown");
+}
+
+function findingStatusClass(finding) {
+  if (isEvidenceBackedFinding(finding) || (finding && finding.status === "supported")) return "good";
+  if (isHistoricalModelProposal(finding) || (finding && finding.status === "hypothesis")) return "warn";
+  return "muted";
+}
+
+const REJECTION_REASON_TEXT = {
+  unknown_issue_id: "The proposal did not match a known observed issue.",
+  source_ids_do_not_support_issue: "The cited sources do not support the proposed issue.",
+  no_supported_catalog_issue: "No supported observed issue remained after evidence checks.",
+  unsupported_or_policy_rejected: "The proposal was unsupported or rejected by policy checks.",
+  duplicate_catalog_issue: "The proposal duplicated another kept issue.",
+  invalid_source_ids: "The proposal cited source IDs that were not in the saved evidence.",
+  missing_supporting_source_ids: "The proposal omitted evidence for its claim.",
+  unknown_source_ids: "The proposal cited sources outside this saved scan.",
+  false_premise_unsupported_by_catalog: "The captured facts contradict the claimed problem.",
+  false_canonical_cycle: "The claimed canonical loop was not supported by the captured page data.",
+};
+
+function rejectionReasonText(reason) {
+  return REJECTION_REASON_TEXT[reason] || text(reason, "No rejection reason recorded.");
+}
+
+function qualityRejectedDetails(report) {
+  const rejections = report && Array.isArray(report.rejections) ? report.rejections : [];
+  if (!rejections.length) return null;
+  return el("details", { class: "recommendation-details compact" }, [
+    el("summary", { text: `Withheld proposals (${rejections.length})` }),
+    ...rejections.map((item) => el("div", { class: "citation-row" }, [
+      el("strong", { text: text(item.title, "Untitled proposal") }),
+      el("p", { text: rejectionReasonText(item.reason) }),
+    ])),
+  ]);
+}
+
+function qualityScopeText(report) {
+  const scope = text(report && report.scope, "raw HTML capture");
+  const rendering = text(report && report.rendering_status, "not_measured").replace(/_/g, " ");
+  return `${scope.replace(/\.$/, "")}. Re-scan verifies page changes; search impact needs separate measurement.`;
+}
+
 function renderNvidiaResultSummary(mission, finding, answer) {
+  const report = qualityReportFor(mission);
+  const trusted = primaryTrustedFinding(mission);
+  const accepted = Number(report && report.accepted_count);
+  const evidenceCount = Number.isFinite(accepted) && accepted >= 0 ? accepted : (mission.findings || []).filter(isEvidenceBackedFinding).length;
   els.resultSummary.append(el("div", { class: "result-flags" }, [
-    el("span", { text: `Model proposals: ${(mission.findings || []).length}` }),
+    el("span", { text: `Evidence-backed checks: ${evidenceCount}` }),
     el("span", { text: `Captured sources: ${(mission.sources || []).length}` }),
-    el("span", { text: "Evidence mode: saved website scan" }),
+    el("span", { text: "Rendering: " + text(report && report.rendering_status, "not_measured").replace(/_/g, " ") }),
   ]));
-  if (mission.status !== "completed") {
-    els.resultSummary.append(el("p", { class: "help-text", text: "This run ended early: " + text(mission.error || mission.stopping_reason, mission.status) + ". The saved proposals may be partial." }));
+  if (report) {
+    els.resultSummary.append(el("p", { class: "help-text", text: `Checked ${numberText(report.catalog_count, "0")} observed issue${Number(report.catalog_count) === 1 ? "" : "s"}; kept ${numberText(report.accepted_count, "0")}, withheld ${numberText(report.rejected_count, "0")}, duplicates ${numberText(report.duplicate_count, "0")}. ${qualityScopeText(report)}` }));
+  } else {
+    els.resultSummary.append(el("p", { class: "help-text", text: "Saved-source analysis. Re-scan verifies page changes; indexing, rankings and AI citations need separate measurement." }));
   }
-  if (finding) {
+  if (mission.status !== "completed") {
+    els.resultSummary.append(el("p", { class: "help-text", text: "This run ended early: " + text(mission.error || mission.stopping_reason, mission.status) + ". The saved checks may be partial." }));
+  }
+  if (trusted) {
+    const historical = isHistoricalModelProposal(trusted);
     els.resultSummary.append(
-      el("h3", { text: "Model proposal · needs verification" }),
-      el("p", { text: text(finding.title, "Review NVIDIA proposal") }),
-      el("p", { text: text(finding.summary, "No summary recorded.") }),
-      el("p", { class: "finding-action", text: "Action: " + text(finding.proposed_action, "No proposed action recorded.") }),
-      el("p", { class: "help-text", text: "This is a model proposal from NVIDIA over saved website evidence. Verify the cited source IDs before changing production content." }),
+      el("h3", { text: historical ? "Historical model proposal · unchecked" : "Evidence-backed check" }),
+      el("p", { text: text(trusted.title, historical ? "Review historical NVIDIA proposal" : "Review evidence-backed action") }),
+      el("p", { text: text(trusted.summary, "No summary recorded.") }),
+      el("p", { class: "finding-action", text: "Action: " + text(trusted.proposed_action, "No proposed action recorded.") }),
+      el("p", { class: "help-text", text: historical
+        ? "This older item is an unchecked model proposal. Treat it as draft advice until the cited evidence is reviewed."
+        : "The observation is supported by the saved scan. The proposed repair still needs verification." }),
       el("div", { class: "result-next" }, [
-        el("h3", { text: "What to do next" }),
-        el("p", { text: text(finding.verification_plan, "Review the cited evidence, make the smallest matching page change, then re-scan the website.") }),
+        el("h3", { text: "Verification" }),
+        el("p", { text: text(trusted.verification_plan, "Review the cited evidence, make the smallest matching page change, then re-scan to verify the page changed.") }),
         el("div", { class: "form-actions" }, [
-          ["completed", "partial"].includes(mission.status)
-            ? el("button", { class: "button button-primary", type: "button", text: "Test a better passage", onClick: preparePassageTest }) : null,
-          el("button", { class: "button button-primary", type: "button", text: "Inspect proposal evidence", onClick: () => inspectFinding(finding) }),
+          el("button", { class: "button button-primary", type: "button", text: historical ? "Inspect proposal evidence" : "Inspect evidence-backed check", onClick: () => inspectFinding(trusted) }),
           el("button", { class: "button button-secondary", type: "button", text: "Read captured sources", onClick: () => {
             els.evidenceDetails.open = true;
             const source = (mission.sources || [])[0];
@@ -1181,17 +1256,36 @@ function renderNvidiaResultSummary(mission, finding, answer) {
         ]),
       ]),
     );
+    for (const other of (mission.findings || []).filter((item) => isEvidenceBackedFinding(item) && item.id !== trusted.id)) {
+      els.resultSummary.append(el("details", { class: "recommendation-details compact" }, [
+        el("summary", { text: other.title }),
+        el("p", { text: other.summary }),
+        el("p", { class: "finding-action", text: "Action: " + other.proposed_action }),
+        el("p", { text: "Verify: " + other.verification_plan }),
+        el("button", { class: "button button-secondary", type: "button", text: "Inspect " + other.title.toLowerCase(), onClick: () => inspectFinding(other) }),
+      ]));
+    }
+    const rejected = qualityRejectedDetails(report);
+    if (rejected) els.resultSummary.append(rejected);
+    if (answer) {
+      els.resultSummary.append(el("details", { class: "recommendation-details compact" }, [
+        el("summary", { text: "Model draft · claims not individually verified" }),
+        el("p", { text: text(answer.text, "No draft text recorded.") }),
+      ]));
+    }
     return;
   }
+  const rejected = qualityRejectedDetails(report);
+  if (rejected) els.resultSummary.append(rejected);
   if (answer) {
     els.resultSummary.append(
-      el("h3", { text: "What NVIDIA returned" }),
+      el("h3", { text: "Model draft · claims not individually verified" }),
       el("p", { text: text(answer.text, "No answer text recorded.") }),
-      el("p", { class: "help-text", text: "This is saved-source analysis, not a consumer AI visibility observation." }),
+      el("p", { class: "help-text", text: "This is saved-source drafting, not approved advice or a consumer AI visibility observation." }),
     );
     return;
   }
-  els.resultSummary.append(el("p", { text: text(mission.error || mission.stopping_reason, "No NVIDIA proposal was saved for this run.") }));
+  els.resultSummary.append(el("p", { text: text(mission.error || mission.stopping_reason, "No evidence-backed check was saved for this run.") }));
 }
 
 function setEmpty(container, message, baseClass) {
@@ -1584,12 +1678,12 @@ function renderFindings(findings) {
       onClick: () => inspectFinding(finding),
     }, [
       el("div", { class: "task-top" }, [
-        el("span", { class: "role", text: text(finding.type, "finding") }),
-        el("span", { class: `mini-pill ${finding.status === "supported" ? "good" : finding.status === "hypothesis" ? "warn" : "muted"}`, text: text(finding.status, "unknown") }),
+        el("span", { class: "role", text: text(finding.issue_type || finding.type, "finding") }),
+        el("span", { class: `mini-pill ${findingStatusClass(finding)}`, text: findingStatusLabel(finding) }),
       ]),
       el("h3", { text: text(finding.title, "Untitled finding") }),
       el("p", { text: text(finding.summary, "No summary recorded.") }),
-      el("small", { text: `${text(finding.severity, "severity")} severity` }),
+      el("small", { text: `${text(finding.issue_type || finding.type, "finding")} · ${text(finding.verification_status, isEvidenceBackedFinding(finding) ? "verified against raw HTML" : "verification not recorded")} · ${text(finding.impact_status, "impact unmeasured")}` }),
     ]);
     els.findingList.append(button);
   }
@@ -1694,16 +1788,26 @@ function inspectSource(source) {
 function inspectFinding(finding) {
   openPostResultDetails();
   state.selectedInspection = { type: "finding", id: finding.id };
+  const affectedUrls = Array.isArray(finding.affected_urls) ? finding.affected_urls : [];
   els.inspectionPanel.className = "inspection-panel";
   els.inspectionPanel.replaceChildren(
     el("p", { class: "eyebrow", text: "Finding inspection" }),
     el("h3", { text: text(finding.title, "Untitled finding") }),
     el("p", { text: text(finding.summary, "No summary recorded.") }),
+    el("div", { class: "flag-row" }, [
+      el("span", { class: `mini-pill ${findingStatusClass(finding)}`, text: findingStatusLabel(finding) }),
+      el("span", { class: "mini-pill muted", text: text(finding.verification_status, "verification not recorded") }),
+      el("span", { class: "mini-pill muted", text: text(finding.impact_status, "impact unmeasured") }),
+    ]),
     el("dl", { class: "forge-dl" }, [
+      el("dt", { text: "Issue type" }),
+      el("dd", { text: text(finding.issue_type || finding.type, "unknown") }),
       el("dt", { text: "Action" }),
       el("dd", { text: text(finding.proposed_action, "No proposed action recorded.") }),
       el("dt", { text: "Verification" }),
       el("dd", { text: text(finding.verification_plan, "No verification plan recorded.") }),
+      el("dt", { text: "Affected URLs" }),
+      el("dd", {}, affectedUrls.length ? affectedUrls.map((url) => sourceLink(url, url)) : [el("span", { text: `${numberText(finding.affected_url_count, "0")} recorded; sample unavailable.` })]),
     ]),
     evidenceList(finding.evidence || []),
   );
@@ -1727,10 +1831,17 @@ function citationList(citations) {
 
 function evidenceList(items) {
   if (!items.length) return el("p", { class: "muted", text: "No evidence items recorded." });
-  return el("div", { class: "citation-list" }, items.map((item) => el("div", { class: "citation-row" }, [
-    el("strong", { text: `Answer ${text(item.answer_id, "-")} | Source ${text(item.source_id, "-")}` }),
-    el("p", { text: text(item.quote, "No quote recorded.") }),
-  ])));
+  return el("div", { class: "citation-list" }, items.map((item) => {
+    const link = safeUrl(item.url || item.source_url || item.target_url);
+    const sourceId = text(item.source_id || item.id, "-");
+    const heading = `Source ${sourceId}${item.answer_id ? ` · Answer ${item.answer_id}` : ""}`;
+    const proof = text(item.quote || item.observed || item.summary || item.reason, "No evidence excerpt recorded.");
+    return el("div", { class: "citation-row" }, [
+      link ? el("a", { href: link, target: "_blank", rel: "noreferrer", text: heading }) : el("strong", { text: heading }),
+      item.field ? el("small", { text: text(item.field, "field") }) : null,
+      el("p", { text: proof }),
+    ]);
+  }));
 }
 
 function updateModeLabel() {

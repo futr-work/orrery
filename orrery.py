@@ -1184,7 +1184,8 @@ def captured_scan_sources(scan: dict[str, Any], project: dict[str, Any], intent:
     if not pages:
         return []
     sid = scan["id"] + ":summary"
-    root_url = scan["url"].rstrip("/") + "/"
+    parsed_root = urllib.parse.urlparse(scan["url"])
+    root_url = urllib.parse.urlunparse((parsed_root.scheme, parsed_root.netloc, "/", "", "", ""))
     root_pages = [page for page in pages if page["url"].rstrip("/") + "/" != root_url
                   and str(page.get("canonical") or "").rstrip("/") + "/" == root_url]
     title_groups: dict[str, list[dict[str, Any]]] = {}
