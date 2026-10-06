@@ -646,7 +646,7 @@ function renderActionCard(action, options = {}) {
   const cardClass = options.className || `recommendation-card action-card${options.primary ? " primary" : ""}`;
   return el(tag, { class: cardClass }, [
     el("div", { class: "recommendation-copy" }, [
-      el("p", { class: "eyebrow", text: options.primary ? "Scan-based fixes · primary" : "Scan-based fix" }),
+      el("p", { class: "eyebrow", text: options.primary ? "Recommended change" : "Additional change" }),
       el("h3", { text: text(action.title, "Review captured page issue") }),
       el("p", { class: "help-text", text: actionProblem(action) }),
       el("dl", { class: "recommendation-dl" }, [
@@ -673,31 +673,68 @@ function renderActionCard(action, options = {}) {
   ]);
 }
 
+function recommendationAnalysis(record) {
+  return (record && record.analysis && typeof record.analysis === "object") ? record.analysis : {};
+}
+
+function contentCoverage(record) {
+  const analysis = recommendationAnalysis(record);
+  const coverage = record && record.content_coverage ? record.content_coverage : analysis.content_coverage;
+  return coverage && typeof coverage === "object" ? coverage : {};
+}
+
 function observedStrengthItems(record) {
-  const raw = record && (record.observed_strengths || record.strengths || record.strengths_observed);
-  if (!Array.isArray(raw)) return [];
-  return raw.map((item) => typeof item === "string" ? item : text(item.title || item.observed || item.label || item.summary, "")).filter(Boolean);
+  const raw = record && Array.isArray(record.strengths) ? record.strengths : [];
+  return raw.map((item) => typeof item === "string" ? item : text(item.title || item.observed || item.summary, "")).filter(Boolean);
 }
 
 function observedStrengthDetails(record) {
   const strengths = observedStrengthItems(record);
   if (!strengths.length) return null;
+  const entries = record.strengths || [];
   return el("details", { class: "recommendation-details compact" }, [
-    el("summary", { text: `Observed strengths: ${strengths.slice(0, 3).join(", ")}` }),
-    el("ul", { class: "evidence-mini-list" }, strengths.map((item) => el("li", { text: item }))),
+    el("summary", { text: `Existing content strengths · ${entries.length} pages` }),
+    el("ul", { class: "evidence-mini-list" }, entries.map((item) => el("li", {}, [
+      typeof item === "string" ? item : text(item.title, "Captured content structure"),
+      typeof item === "object" && item.url ? sourceLink(item.url) : null,
+    ]))),
   ]);
 }
 
 function hasBodyEvidence(record) {
+  const analysis = recommendationAnalysis(record);
+  if (Number(analysis.content_evidence_pages) > 0) return true;
+  const coverage = contentCoverage(record);
+  if (coverage.available === true || coverage.body_evidence === true) return true;
+  if (coverage.available === false || coverage.status === "metadata_only") return false;
   const pages = Array.isArray(record && record.pages) ? record.pages : [];
-  if (["public-html-body", "body-structure", "body-structural"].includes(text(record && record.evidence_mode, ""))) return true;
-  return pages.some((page) => page.body_evidence || page.structural_evidence || page.body_signals || page.content_features || page.main_content_excerpt || page.visible_text_excerpt);
+  return pages.some((page) => page.content_evidence && typeof page.content_evidence === "object" && Object.keys(page.content_evidence).length > 0);
+}
+
+function coverageStatusText(record) {
+  const analysis = recommendationAnalysis(record);
+  if (analysis.pages_evaluated === 0) return "No usable captured pages are available.";
+  if (Number(analysis.body_unknown) > 0) return `${numberText(analysis.body_unknown, "0")} pages have incomplete or unavailable body evidence.`;
+  if (Number(analysis.content_evidence_pages) > 0) return `${numberText(analysis.content_evidence_pages, "0")} pages have captured body structure.`;
+  const coverage = contentCoverage(record);
+  if (coverage.status === "metadata_only" || coverage.available === false) return "Only metadata evidence is available for this saved scan.";
+  if (coverage.checked_pages !== undefined) return `${numberText(coverage.checked_pages, "0")} page${Number(coverage.checked_pages) === 1 ? "" : "s"} checked for body evidence.`;
+  return "Saved public HTML was checked; no specific page change was found.";
 }
 
 function refreshScanPrompt(project) {
   return el("div", { class: "recommendation-refresh" }, [
     el("p", { class: "help-text", text: `No body-level scan evidence is available for ${text(project && project.brand, "this brand")}. Refresh the website scan to collect structural content evidence before Orrery suggests page fixes.` }),
     el("button", { class: "button button-secondary", type: "button", onClick: prepareScanForActiveProject, text: "Refresh website scan" }),
+  ]);
+}
+
+function noObservedGapsPanel(record, project) {
+  const strengths = observedStrengthDetails(record);
+  return el("div", { class: "recommendation-refresh" }, [
+    el("p", { class: "help-text", text: `${coverageStatusText(record)} No observed content gaps are being recommended for ${text(project && project.brand, "this brand")} right now.` }),
+    strengths,
+    !hasBodyEvidence(record) ? el("button", { class: "button button-secondary", type: "button", onClick: prepareScanForActiveProject, text: "Refresh website scan" }) : null,
   ]);
 }
 
@@ -783,7 +820,7 @@ function renderRecommendations(data) {
 
   if (data.status === "no_evidence" || (!investigations.length && !actions.length)) {
     els.recommendationsPanel.classList.add("empty");
-    els.recommendationsPanel.append(refreshScanPrompt(project));
+    els.recommendationsPanel.append(noObservedGapsPanel(data, project));
     return;
   }
 
@@ -796,7 +833,7 @@ function renderRecommendations(data) {
   const strengths = observedStrengthDetails(data);
   if (strengths) children.push(strengths);
   if (primaryAction) children.push(renderActionCard(primaryAction, { primary: true }));
-  else if (!hasBodyEvidence(data)) children.push(refreshScanPrompt(project));
+  else children.push(noObservedGapsPanel(data, project));
   if (actions.length > 1) {
     children.push(el("details", { class: "recommendation-details" }, [
       el("summary", { text: "Additional scan-based fixes" }),
@@ -1041,7 +1078,7 @@ function renderScanAction(action, options = {}) {
 function renderScanActions(scan, actions) {
   if (ACTIVE_STATUSES.has(scan.status)) return [el("p", { class: "empty", text: "Findings available when crawl finishes." })];
   if (!actions.length) {
-    return [hasBodyEvidence(scan) ? el("p", { class: "empty", text: noFindingsMessage(scan) }) : refreshScanPrompt(projectForScan(scan) || activeProject())];
+    return [hasBodyEvidence(scan) ? el("p", { class: "empty", text: noFindingsMessage(scan) }) : noObservedGapsPanel(scanRecommendationData(scan), projectForScan(scan) || activeProject())];
   }
   const [primary, ...rest] = actions;
   return [
@@ -1092,14 +1129,14 @@ function renderScanResult(scan) {
       ]),
       scanExportActions(scan),
     ]),
-    el("p", { class: "report-summary", text: active ? `Crawl running · ${checked} checked · ${discovered} discovered · ${numberText(elapsedSeconds, "0")}s elapsed` : scanSummaryText(scan, counts, improvements.length, elapsedSeconds) }),
+    el("p", { class: "report-summary", text: active ? `Crawl running · ${checked} checked · ${discovered} discovered · ${numberText(elapsedSeconds, "0")}s elapsed` : scanSummaryText(scan, counts, actions.length, elapsedSeconds) }),
     skipped ? el("p", { class: "help-text", text: `${skipped} URL${skipped === 1 ? "" : "s"} skipped by scope or filters.` }) : null,
     el("p", { class: "help-text", text: "Public HTML only. This does not render JavaScript, check private pages, verify Google indexing, or measure search rankings." }),
     statusNote ? el("p", { class: isPartialFullCrawl(scan) || scan.error ? "scan-error" : "help-text", text: statusNote }) : null,
     coverage.discovery_limited ? el("p", { class: "scan-error", text: "Discovery was limited before the crawlable frontier was exhausted." }) : null,
     scan.error ? el("p", { class: "scan-error", text: "Error: " + scan.error }) : null,
     scanSection("Scan-based fixes", renderScanActions(scan, actions)),
-    resultsReady && investigations.length ? scanSection("Untested buyer visibility tests", [
+    resultsReady && investigations.length ? scanDetails("Untested buyer visibility tests", [
       el("p", { class: "help-text", text: "These questions check whether your brand appears in AI answers. Selecting one prepares the form; it does not start research." }),
       ...investigations.map(renderScanQuestion),
     ]) : null,

@@ -1040,6 +1040,22 @@ button.list-item,
   font-size: 16px;
 }
 
+.recommendation-dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 10px;
+  margin: 8px 0 0;
+}
+
+.recommendation-dl dt {
+  color: var(--secondary);
+  font-weight: 700;
+}
+
+.recommendation-dl dd {
+  margin: 0;
+}
+
 .recommendation-question {
   margin: 0 0 6px;
   color: var(--text);

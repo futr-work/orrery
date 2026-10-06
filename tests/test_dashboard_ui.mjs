@@ -773,7 +773,9 @@ await test("recommendations render scan fixes even when no investigation exists"
   });
 
   const panelText = app.els.recommendationsPanel.allText();
-  assert.match(panelText, /Scan-based fixes/);
+  assert.match(panelText, /Recommended change/);
+  assert.match(panelText, /Change.*Add a short customer comparison/);
+  assert.match(panelText, /Verify.*Re-scan the page/);
   assert.match(panelText, /Add comparison proof/);
   assert.doesNotMatch(panelText, /No buyer-question recommendation/);
 });
