@@ -48,3 +48,17 @@ The current suite passed 135 Python tests, 41 client checks and 19 browser
 journeys (including four dedicated NVIDIA journeys). Browser fixtures are
 separate from the real hosted-model results. Quota and invoice totals remain
 unknown; zero local cost estimates are not a billing receipt.
+
+## Stale-dashboard correction
+
+The actual in-app tab was still running the older two-mode dashboard while the
+server already had NVIDIA configured. A fresh-browser test missed this state.
+The operator tab was inspected, updated and used to run NVIDIA successfully;
+five proposals were saved from that interface.
+
+The served UI now has a version marker. Focus, navigation and submission check
+for an update without invoking a model. Reload preserves question, brand, mode,
+limits and the loaded mission. A server-restart CSRF rejection refreshes the
+session and retries exactly once with the same request identity. Other forbidden
+responses do not retry. Tests cover stale tabs, draft restoration and one logical
+mission after token rotation.

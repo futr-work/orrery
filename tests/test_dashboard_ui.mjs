@@ -198,7 +198,7 @@ function loadApp(fetchImpl) {
     window: { setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {} },
   };
   context.globalThis = context;
-  const expose = `\nglobalThis.__app = {\n    state, els,\n    showWorkspace: typeof showWorkspace === "undefined" ? undefined : showWorkspace,\n    handleScanSubmit: typeof handleScanSubmit === "undefined" ? undefined : handleScanSubmit,\n    handleMissionSubmit: typeof handleMissionSubmit === "undefined" ? undefined : handleMissionSubmit,\n    useScanQuestion: typeof useScanQuestion === "undefined" ? undefined : useScanQuestion,\n    loadScan: typeof loadScan === "undefined" ? undefined : loadScan,\n    loadMission: typeof loadMission === "undefined" ? undefined : loadMission,\n    renderScanResult: typeof renderScanResult === "undefined" ? undefined : renderScanResult,\n    renderMission: typeof renderMission === "undefined" ? undefined : renderMission,\n    renderSources: typeof renderSources === "undefined" ? undefined : renderSources,\n    renderProjects: typeof renderProjects === "undefined" ? undefined : renderProjects,\n    setActiveProject: typeof setActiveProject === "undefined" ? undefined : setActiveProject,\n    renderCapabilities: typeof renderCapabilities === "undefined" ? undefined : renderCapabilities,\n    renderScanFinding: typeof renderScanFinding === "undefined" ? undefined : renderScanFinding,\n    inspectAnswer: typeof inspectAnswer === "undefined" ? undefined : inspectAnswer,\n    inspectSource: typeof inspectSource === "undefined" ? undefined : inspectSource,\n    inspectFinding: typeof inspectFinding === "undefined" ? undefined : inspectFinding,\n    preparePassageTest: typeof preparePassageTest === "undefined" ? undefined : preparePassageTest,\n    applyCrawlModeDefaults: typeof applyCrawlModeDefaults === "undefined" ? undefined : applyCrawlModeDefaults,\n    loadRecommendationsForActiveProject: typeof loadRecommendationsForActiveProject === "undefined" ? undefined : loadRecommendationsForActiveProject,\n    renderRecommendations: typeof renderRecommendations === "undefined" ? undefined : renderRecommendations,\n    selectRecommendation: typeof selectRecommendation === "undefined" ? undefined : selectRecommendation,\n    sampleQuestion: typeof sampleQuestion === "undefined" ? undefined : sampleQuestion,\n    bindEvents: typeof bindEvents === "undefined" ? undefined : bindEvents\n  };\n`;
+  const expose = `\nglobalThis.__app = {\n    state, els, api,\n    showWorkspace: typeof showWorkspace === "undefined" ? undefined : showWorkspace,\n    handleScanSubmit: typeof handleScanSubmit === "undefined" ? undefined : handleScanSubmit,\n    handleMissionSubmit: typeof handleMissionSubmit === "undefined" ? undefined : handleMissionSubmit,\n    useScanQuestion: typeof useScanQuestion === "undefined" ? undefined : useScanQuestion,\n    loadScan: typeof loadScan === "undefined" ? undefined : loadScan,\n    loadMission: typeof loadMission === "undefined" ? undefined : loadMission,\n    renderScanResult: typeof renderScanResult === "undefined" ? undefined : renderScanResult,\n    renderMission: typeof renderMission === "undefined" ? undefined : renderMission,\n    renderSources: typeof renderSources === "undefined" ? undefined : renderSources,\n    renderProjects: typeof renderProjects === "undefined" ? undefined : renderProjects,\n    setActiveProject: typeof setActiveProject === "undefined" ? undefined : setActiveProject,\n    renderCapabilities: typeof renderCapabilities === "undefined" ? undefined : renderCapabilities,\n    renderScanFinding: typeof renderScanFinding === "undefined" ? undefined : renderScanFinding,\n    inspectAnswer: typeof inspectAnswer === "undefined" ? undefined : inspectAnswer,\n    inspectSource: typeof inspectSource === "undefined" ? undefined : inspectSource,\n    inspectFinding: typeof inspectFinding === "undefined" ? undefined : inspectFinding,\n    preparePassageTest: typeof preparePassageTest === "undefined" ? undefined : preparePassageTest,\n    applyCrawlModeDefaults: typeof applyCrawlModeDefaults === "undefined" ? undefined : applyCrawlModeDefaults,\n    loadRecommendationsForActiveProject: typeof loadRecommendationsForActiveProject === "undefined" ? undefined : loadRecommendationsForActiveProject,\n    renderRecommendations: typeof renderRecommendations === "undefined" ? undefined : renderRecommendations,\n    selectRecommendation: typeof selectRecommendation === "undefined" ? undefined : selectRecommendation,\n    sampleQuestion: typeof sampleQuestion === "undefined" ? undefined : sampleQuestion,\n    bindEvents: typeof bindEvents === "undefined" ? undefined : bindEvents\n  };\n`;
   vm.runInNewContext(appSource.replace(/\ninit\(\);\s*$/, expose), context, { filename: "public/app.js" });
   context.__app.state.csrfToken = "csrf-test";
   context.__app.document = document;
@@ -953,4 +953,34 @@ await test("inspection and passage actions open post-result details before focus
   app.preparePassageTest();
   assert.equal(app.els.postResultDetails.open, true);
   assert.equal(app.document.activeElement, app.els.forgeCandidate);
+});
+
+
+await test("expired CSRF refreshes once and preserves the rejected mutation payload", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method, headers: options.headers, body: options.body });
+    if (url === "/api/bootstrap") return jsonResponse({ csrf_token: "fresh-csrf", capabilities: { openai_configured: false, live_available: false } });
+    return calls.length === 1 ? jsonResponse({ error: "csrf validation failed" }, false, 403) : jsonResponse({ id: "created-once" });
+  });
+  const body = { project_id: "project", intent: "Keep this exact draft", mode: "sandbox", client_request_id: "fixed-request" };
+  const result = await app.api("/api/missions", { method: "POST", body });
+  assert.equal(result.id, "created-once");
+  assert.deepEqual(calls.map((call) => call.url), ["/api/missions", "/api/bootstrap", "/api/missions"]);
+  assert.equal(calls[0].body, calls[2].body);
+  assert.equal(calls[2].headers["X-CSRF-Token"], "fresh-csrf");
+});
+
+await test("CSRF retry is finite and unrelated forbidden responses never retry", async () => {
+  const calls = [];
+  const app = loadApp(async (url) => {
+    calls.push(url);
+    return url === "/api/bootstrap" ? jsonResponse({ csrf_token: "fresh-csrf" }) : jsonResponse({ error: "csrf validation failed" }, false, 403);
+  });
+  await assert.rejects(app.api("/api/missions", { method: "POST", body: { client_request_id: "same-request" } }), /csrf validation failed/);
+  assert.deepEqual(calls, ["/api/missions", "/api/bootstrap", "/api/missions"]);
+  const otherCalls = [];
+  const forbidden = loadApp(async (url) => { otherCalls.push(url); return jsonResponse({ error: "permission denied" }, false, 403); });
+  await assert.rejects(forbidden.api("/api/missions", { method: "POST", body: {} }), /permission denied/);
+  assert.deepEqual(otherCalls, ["/api/missions"]);
 });
