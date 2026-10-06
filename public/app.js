@@ -1,6 +1,6 @@
 const TERMINAL_STATUSES = new Set(["completed", "partial", "cancelled", "budget_exceeded", "failed"]);
 const ACTIVE_STATUSES = new Set(["queued", "running"]);
-const NVIDIA_DEFAULT_PROMPT = "Analyze captured evidence for this brand. Recommend specific SEO/AEO changes, cite source IDs and give verification steps. Recognize existing content strengths.";
+const NVIDIA_DEFAULT_PROMPT = "Review this website and recommend the most useful SEO/AEO changes. Explain the source evidence and how to verify each change. Recognize what already works.";
 
 const state = {
   csrfToken: "",
@@ -646,7 +646,7 @@ function openNvidiaDialog() {
 }
 
 function renderLiveSetupHelp() {
-  els.liveSetupHelp.hidden = openAIConfigured();
+  els.liveSetupHelp.hidden = openAIConfigured() || els.missionForm.elements.mode.value === "nvidia";
 }
 
 function renderNvidiaSetupHelp() {
@@ -1103,6 +1103,8 @@ function renderNvidiaResultSummary(mission, finding, answer) {
         el("h3", { text: "What to do next" }),
         el("p", { text: text(finding.verification_plan, "Review the cited evidence, make the smallest matching page change, then re-scan the website.") }),
         el("div", { class: "form-actions" }, [
+          ["completed", "partial"].includes(mission.status)
+            ? el("button", { class: "button button-primary", type: "button", text: "Test a better passage", onClick: preparePassageTest }) : null,
           el("button", { class: "button button-primary", type: "button", text: "Inspect proposal evidence", onClick: () => inspectFinding(finding) }),
           el("button", { class: "button button-secondary", type: "button", text: "Read captured sources", onClick: () => {
             els.evidenceDetails.open = true;
@@ -1678,6 +1680,7 @@ function updateModeLabel() {
     : mode === "nvidia"
       ? "This will ask NVIDIA to analyze saved website evidence. It does not run web search or measure consumer AI visibility."
       : "Demo uses a fictional " + (project ? project.scenario : "software") + " example. To research your real brand, connect OpenAI or NVIDIA.";
+  renderLiveSetupHelp();
 }
 
 function updateLaunchState() {
