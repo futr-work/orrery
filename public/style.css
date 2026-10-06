@@ -1078,6 +1078,7 @@ button.list-item,
 }
 
 .live-setup-help .button {
+  width: auto;
   flex-shrink: 0;
   white-space: nowrap;
 }
