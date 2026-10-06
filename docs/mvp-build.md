@@ -106,3 +106,39 @@ Each contributor is not alone in the codebase. Do not revert others' changes.
 Use /Users/admin/orca/workspaces/agent-workspace/operator-live/bin/aw run orrery
 for repository commands. Do not commit; root stages coherent owned-file batches.
 Tests exercise externally meaningful behavior. No unrelated modules or dependencies.
+
+
+## NVIDIA recommendation evidence protocol
+
+NVIDIA is a captured-source prototype, separate from the OpenAI web-search mode.
+A mission freezes the matching saved scan at admission. Its fact pack reserves
+an affected route, a healthy article control and the homepage before extra
+excerpts, preserving schema types, raw body counts and valid JSON within 6,500
+bytes. Crawl counts cover captured pages; URL examples and paragraph excerpts
+are explicitly sampled. The full URL ledger remains in the saved scan.
+
+`quality.py` derives typed raw-title, homepage-canonical, sparse raw-body and
+proven two-node canonical-cycle checks. NVIDIA selects and prioritizes those
+checks. The validator requires known supporting source IDs, rejects unsupported
+premises, and supplies public action/verification text from trusted templates.
+New ideas outside those checks are withheld, not promoted to verified advice.
+A sparse raw body is a delivery-inspection cue, never a minimum-content target.
+Rendered content, indexing and consumer-engine citations remain unmeasured.
+
+Each mission saves a quality report and the original model drafts. Supported
+observations have `status=supported_observation`; proposed repairs and effects
+are unmeasured. UI and exports keep model drafts distinct from checked findings.
+Historical missions remain intact and labeled as unchecked proposals.
+
+Repeated issue IDs are merged across passes. A complete catalog stops after
+one analyzer call. Otherwise a coordinator can select one uncovered issue;
+human clarification requests, repeated questions and unsupported actions stop.
+One follow-up is allowed, and no new supported finding ends the loop. Existing
+call/time/cost admission controls apply to every model request. NVIDIA local
+estimated charge is zero; provider billing and quota are not reconciled.
+
+Evaluation covers sparse and healthy source retention, wrong-target/word-count/
+schema/circular claims, complete-catalog stopping, useful adaptation, repeated
+follow-up stopping, a one-call budget, export provenance, report reopening and
+mobile usability. Fake-provider browser tests run without paid remote calls;
+a separate bounded live replay verifies the real NVIDIA adapter and dashboard.

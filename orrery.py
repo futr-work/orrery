@@ -1316,6 +1316,7 @@ def render_mission_markdown(mission: dict[str, Any]) -> str:
                 f"- Collection mode: {answer['collection_mode']}",
                 f"- Brand present: {answer['brand_present']}",
                 f"- Owned citation: {answer['owned_citation']}",
+                *(["- Claims status: unchecked model draft; source references do not verify every claim."] if mission["mode"] == "nvidia" else []),
                 "",
                 answer["text"],
                 "",
@@ -1325,6 +1326,15 @@ def render_mission_markdown(mission: dict[str, Any]) -> str:
             lines.append(f"- Source: {citation.get('title') or citation.get('url')} ({citation.get('url')})")
             if citation.get("quote"):
                 lines.append(f"  Quote: {citation['quote']}")
+        lines.append("")
+    quality_report = mission.get("quality_report")
+    if quality_report:
+        lines.extend(["## Evidence checks", "", quality_report["scope"],
+                      "- Kept checks: " + str(quality_report["accepted_count"]),
+                      "- Withheld proposals: " + str(quality_report["rejected_count"]),
+                      "- Re-scan verifies page changes. Search impact requires separate measurement.", ""])
+        for rejected in quality_report.get("rejections", []):
+            lines.append("- Withheld: " + rejected["title"] + "; " + rejected["reason"])
         lines.append("")
     lines.append("## Findings")
     for finding in mission["findings"]:
@@ -1336,6 +1346,7 @@ def render_mission_markdown(mission: dict[str, Any]) -> str:
                 f"- Summary: {finding['summary']}",
                 f"- Proposed action: {finding['proposed_action']}",
                 f"- Verification plan: {finding['verification_plan']}",
+                *(["- Impact status: unmeasured; supported observation does not prove the proposed repair or search effect."] if finding.get("status") == "supported_observation" else []),
                 "",
             ]
         )
