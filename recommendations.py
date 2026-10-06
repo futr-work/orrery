@@ -7,11 +7,13 @@ import urllib.parse
 from typing import Any
 
 EXCLUDED_PATH_RE = re.compile(r"/(?:about|contact|privacy|legal|terms|support|help|login|account|admin|cart|checkout)(?:/|$)", re.I)
-GENERIC_TITLE_RE = re.compile(r"^(home|homepage|welcome|untitled|index|services|products|blog|resources)$", re.I)
-COMPARISON_RE = re.compile(r"\b(compare|comparison|versus|vs\.?|estimate|estimates|quote|quotes|fees|costs|prices|pricing|best|how to|guide)\b", re.I)
-CLAIM_RE = re.compile(r"\b(rank(?:ing)?|traffic|conversion|revenue|visibility lift|guarantee|competition|competitors?)\b", re.I)
+GENERIC_TITLE_RE = re.compile(r"^(home|homepage|welcome|untitled|index|services|products|blog|resources|buyer guide)$", re.I)
+COMPARISON_RE = re.compile(r"\b(compare|comparison|versus|vs\.?|estimate|estimates|quote|quotes|fees|costs|prices|pricing|best|guide)\b", re.I)
+CLAIM_RE = re.compile(r"\b(rank(?:ing)?|visibility lift|guarantee)\b", re.I)
 BRACKET_RE = re.compile(r"[\[\]{}]")
 ERROR_HEADING_RE = re.compile(r"^(?:not found|404(?:\s+not found)?|access denied|forbidden|unauthorized|error)$", re.I)
+BUYER_ROUTE_STOPWORDS = {"read", "blog", "blogs", "article", "articles", "guide", "guides", "resource", "resources", "learn", "page", "pages"}
+CRITERIA_WORDS = {"coverage", "deductible", "deductibles", "exclusion", "exclusions", "endorsement", "endorsements", "carrier", "carriers", "scope", "rate", "rates", "fee", "fees", "cost", "costs", "price", "prices", "warranty", "timeline", "timing", "labor", "parts", "materials", "terms", "limits"}
 
 
 def clean_text(value: Any, limit: int = 220) -> str:
@@ -40,9 +42,12 @@ def same_project_page(page: dict[str, Any], domain: str) -> bool:
     return bool(domain and page_domain(str(page.get("url") or "")) == domain)
 
 
+def url_path(url: str) -> str:
+    return urllib.parse.urlparse(str(url or "")).path or "/"
+
+
 def path_tokens(url: str) -> list[str]:
-    parsed = urllib.parse.urlparse(str(url or ""))
-    path = parsed.path.strip("/")
+    path = url_path(url).strip("/")
     if not path:
         return []
     tokens: list[str] = []
@@ -53,33 +58,20 @@ def path_tokens(url: str) -> list[str]:
 
 
 def excluded_route(url: str) -> bool:
-    parsed = urllib.parse.urlparse(str(url or ""))
-    return bool(EXCLUDED_PATH_RE.search(parsed.path or "/"))
+    return bool(EXCLUDED_PATH_RE.search(url_path(url)))
 
 
-def explicit_success_status(page: dict[str, Any]) -> bool:
-    if "status_code" not in page or page.get("status_code") in (None, ""):
-        return True
-    try:
-        status = int(page.get("status_code"))
-    except (TypeError, ValueError):
-        return False
-    return 200 <= status <= 399
-
-
-def error_heading_page(page: dict[str, Any]) -> bool:
-    values: list[str] = []
-    raw_h1 = page.get("h1") or []
-    if isinstance(raw_h1, list):
-        values.extend(clean_text(item, 80) for item in raw_h1)
-    else:
-        values.append(clean_text(raw_h1, 80))
-    values.append(clean_text(page.get("title"), 100))
-    return any(ERROR_HEADING_RE.match(value) for value in values if value)
-
-
-def investigation_candidate_page(page: dict[str, Any]) -> bool:
-    return explicit_success_status(page) and not error_heading_page(page)
+def buyer_route_priority(page: dict[str, Any]) -> tuple[int, str]:
+    url = str(page.get("url") or "")
+    path = url_path(url).lower()
+    if EXCLUDED_PATH_RE.search(path):
+        return (3, url)
+    tokens = set(path_tokens(url))
+    if tokens & {"insurance", "moving", "plumbing", "roofing", "quotes", "quote", "estimates", "estimate", "service", "services"}:
+        return (0, url)
+    if path.rstrip("/") not in {"", "/"}:
+        return (1, url)
+    return (2, url)
 
 
 def remove_brand(text: str, brand: str = "", domain: str = "") -> str:
@@ -96,77 +88,44 @@ def remove_brand(text: str, brand: str = "", domain: str = "") -> str:
 def title_from_topic(topic: str) -> str:
     topic = clean_text(topic, 120).strip("?.")
     topic = re.sub(r"^(how to|how should customers|how customers can)\s+", "", topic, flags=re.I)
-    topic = re.sub(r"^(compare|choose|find)\s+", lambda m: m.group(1).capitalize() + " ", topic, flags=re.I)
-    if not topic:
-        return "Buyer investigation"
-    return topic[:1].upper() + topic[1:]
+    return "Provider choice test: " + (topic[:1].lower() + topic[1:] if topic else "buyer investigation")
 
 
 def question_from_topic(topic: str) -> str:
-    original = clean_text(topic, 150).strip("?.")
-    lowered = original.lower()
-    if lowered in {"service quotes", "compare service quotes"}:
-        question = "How should customers compare service quotes before requesting one?"
-    elif re.match(r"^how\s+(?:do|does|can|should)\b", original, re.I):
-        question = original + "?"
-    elif re.match(r"^how to\s+", original, re.I):
-        task = re.sub(r"^how to\s+", "", original, flags=re.I).strip()
-        question = "How do I " + task[:1].lower() + task[1:] + "?" if task else original + "?"
-    elif re.match(r"^(compare|choose|evaluate|estimate|request|read)\b", original, re.I):
-        question = "How should customers " + original[:1].lower() + original[1:] + "?"
-    else:
-        question = "What should customers compare before choosing " + original + "?"
-    question = BRACKET_RE.sub("", question)
-    return re.sub(r"\s+", " ", question).strip()
+    topic = clean_text(topic, 120)
+    if topic.endswith("quotes"):
+        return f"Which websites help buyers compare {topic} from multiple providers?"
+    return f"Which {topic} should buyers compare for cost, service and reliability?"
 
 
-def topic_from_page(page: dict[str, Any], brand: str, domain: str) -> tuple[str, str, str] | None:
-    h1_values = [clean_text(item, 160) for item in page.get("h1") or [] if clean_text(item)]
-    title = clean_text(page.get("title"), 180)
-    meta = clean_text(page.get("meta_description"), 220)
-    candidates: list[tuple[str, str, int]] = []
-    for h1 in h1_values:
-        score = 30 + (20 if COMPARISON_RE.search(h1) else 0) + (8 if meta else 0)
-        candidates.append((h1, "h1", score))
-    if title and not GENERIC_TITLE_RE.match(title):
-        score = 15 + (15 if COMPARISON_RE.search(title) else 0)
-        candidates.append((title, "title", score))
-    tokens = path_tokens(str(page.get("url") or ""))
-    if tokens:
-        inferred = " ".join(tokens[:8])
-        score = 5 + (8 if COMPARISON_RE.search(inferred) else 0)
-        candidates.append((inferred, "url_path_inferred", score))
-    cleaned: list[tuple[str, str, int]] = []
-    for value, basis, score in candidates:
-        value = remove_brand(value, brand, domain)
-        value = clean_text(value, 150)
-        if not value or GENERIC_TITLE_RE.match(value):
-            continue
-        if basis == "url_path_inferred" and not COMPARISON_RE.search(value):
-            continue
-        cleaned.append((value, basis, score))
-    if not cleaned:
-        return None
-    cleaned.sort(key=lambda item: (-item[2], item[1]))
-    topic, basis, _score = cleaned[0]
-    evidence_field = "h1" if basis == "h1" else "title" if basis == "title" else "url"
-    return topic, basis, evidence_field
+def explicit_success_status(page: dict[str, Any]) -> bool:
+    if "status_code" not in page or page.get("status_code") in (None, ""):
+        return True
+    try:
+        status = int(page.get("status_code"))
+    except (TypeError, ValueError):
+        return False
+    return 200 <= status <= 399
+
+
+def error_heading_page(page: dict[str, Any]) -> bool:
+    values: list[str] = []
+    raw_h1 = page.get("h1") or []
+    values.extend(clean_text(item, 80) for item in raw_h1) if isinstance(raw_h1, list) else values.append(clean_text(raw_h1, 80))
+    values.append(clean_text(page.get("title"), 100))
+    return any(ERROR_HEADING_RE.match(value) for value in values if value)
+
+
+def investigation_candidate_page(page: dict[str, Any]) -> bool:
+    return explicit_success_status(page) and not error_heading_page(page)
 
 
 def evidence(page: dict[str, Any], field: str, observed: Any | None = None) -> dict[str, str]:
     value = observed
     if value is None:
         raw = page.get(field)
-        if isinstance(raw, list):
-            value = " | ".join(clean_text(item, 100) for item in raw if clean_text(item))
-        else:
-            value = raw
-    return {
-        "page_id": str(page.get("id") or ""),
-        "url": str(page.get("url") or ""),
-        "field": field,
-        "observed": clean_text(value, 240),
-    }
+        value = " | ".join(clean_text(item, 100) for item in raw if clean_text(item)) if isinstance(raw, list) else raw
+    return {"page_id": str(page.get("id") or ""), "url": str(page.get("url") or ""), "field": field, "observed": clean_text(value, 240)}
 
 
 def stable_id(prefix: str, *parts: str) -> str:
@@ -174,43 +133,66 @@ def stable_id(prefix: str, *parts: str) -> str:
     return f"{prefix}_{digest}"
 
 
-def finding_pages(scan: dict[str, Any], title: str) -> list[dict[str, Any]]:
-    pages_by_url = {str(page.get("url") or ""): page for page in scan.get("pages") or []}
-    out: list[dict[str, Any]] = []
-    for finding in scan.get("findings") or []:
-        if clean_text(finding.get("title"), 120).lower() != title.lower():
-            continue
-        for item in finding.get("evidence") or []:
-            page = pages_by_url.get(str(item.get("url") or ""))
-            if page and page not in out:
-                out.append(page)
-    return out
+def action_record(action_id: str, title: str, reason: str, proposed_action: str, verification_plan: str, affected_urls: list[str], evidence_items: list[dict[str, str]], **extra: Any) -> dict[str, Any]:
+    record: dict[str, Any] = {"id": action_id, "title": title, "reason": reason, "proposed_action": proposed_action, "verification_plan": verification_plan, "affected_urls": affected_urls, "evidence": evidence_items[:8], "impact_status": "unmeasured", "observation_status": "verified_observation"}
+    record.update(extra)
+    return record
+
+
+def body_evidence(page: dict[str, Any]) -> dict[str, Any]:
+    content = page.get("content_evidence")
+    if not isinstance(content, dict):
+        return {"available": False, "unknown": True, "coverage": "missing", "basis": "missing", "text": "", "word_count": 0, "table_count": 0, "external_source_count": 0, "date_count": 0, "tables": [], "list_item_count": 0, "criteria_terms": []}
+    paragraphs = [clean_text(item.get("excerpt"), 400) for item in content.get("paragraphs", []) if isinstance(item, dict)]
+    sections = [clean_text(item.get("heading"), 120) for item in content.get("sections", []) if isinstance(item, dict)]
+    coverage = content.get("coverage", "unknown")
+    return {**content, "available": coverage == "full", "unknown": coverage != "full", "coverage": coverage, "basis": "content_evidence", "text": " ".join(sections + paragraphs)}
+
+
+def route_topic(page: dict[str, Any], brand: str, domain: str) -> tuple[str, str] | None:
+    url = str(page.get("url") or "")
+    if excluded_route(url) or not investigation_candidate_page(page):
+        return None
+    tokens = set(path_tokens(url))
+    if tokens & {"read", "declarations", "declaration"} and "quotes" not in tokens:
+        return None
+    signals = " ".join(path_tokens(url))
+    basis = "url_path_inferred"
+    if not signals:
+        signals = clean_text(str(page.get("title", "")) + " " + str(page.get("meta_description", "")), 600).lower()
+        basis = "metadata_category_inferred"
+    categories = [
+        (r"home insurance", "home insurance quotes"),
+        (r"auto insurance", "auto insurance quotes"),
+        (r"health insurance", "health insurance quotes"),
+        (r"roof|roofing", "roofing contractors"),
+        (r"plumb|plumbing", "plumbing services"),
+        (r"pest control", "pest control services"),
+        (r"mov|moving", "moving companies"),
+        (r"field service software", "field service software providers"),
+        (r"service quotes|local service", "local service quotes"),
+        (r"compare services", "local service providers"),
+    ]
+    for pattern, topic in categories:
+        if re.search(r"\b(?:" + pattern + r")\b", signals):
+            return topic, basis
+    return None
 
 
 def inferred_title_for_page(page: dict[str, Any], domain: str) -> dict[str, str]:
-    tokens = path_tokens(str(page.get("url") or ""))
-    if not tokens:
-        tokens = ["page"]
+    tokens = [token for token in path_tokens(str(page.get("url") or "")) if token not in BUYER_ROUTE_STOPWORDS] or ["page"]
     draft = " ".join(token.capitalize() for token in tokens[:7])
     site = domain.split(".")[0].capitalize() if domain else "Site"
     return {"url": str(page.get("url") or ""), "title": f"{draft} | {site}", "basis": "inferred_from_path", "impact": "not_measured"}
 
 
-def finding_title_key(value: Any) -> str:
-    return clean_text(value, 160).lower()
-
-
 def finding_is_actionable(finding: dict[str, Any]) -> bool:
-    title = finding_title_key(finding.get("title"))
+    title = clean_text(finding.get("title"), 160).lower()
     category = clean_text(finding.get("category"), 80).lower()
     severity = clean_text(finding.get("severity"), 80).lower()
-    if title in {"canonical urls observed"}:
+    if title in {"canonical urls observed", "pages without h1 headings", "duplicate page titles observed"}:
         return False
-    if title in {"pages without h1 headings", "duplicate page titles observed"}:
-        return False
-    if category in {"content", "schema"}:
-        return True
-    if severity in {"medium", "high", "critical"}:
+    if category in {"content", "schema"} or severity in {"medium", "high", "critical"}:
         return True
     proposed = clean_text(finding.get("proposed_action"), 260).lower()
     return bool(proposed and not proposed.startswith(("verify ", "confirm ", "review ", "consider ")))
@@ -228,58 +210,62 @@ def finding_actions(scan: dict[str, Any], pages: list[dict[str, Any]]) -> list[d
             url = str(item.get("url") or "")
             if url not in trusted_urls:
                 continue
-            ev = {
-                "page_id": str(item.get("page_id") or ""),
-                "url": url,
-                "field": clean_text(item.get("field"), 80),
-                "observed": clean_text(item.get("observed"), 240),
-            }
-            evidence_items.append(ev)
+            evidence_items.append({"page_id": str(item.get("page_id") or ""), "url": url, "field": clean_text(item.get("field"), 80), "observed": clean_text(item.get("observed"), 240)})
             if url not in affected_urls:
                 affected_urls.append(url)
-        if not evidence_items:
-            continue
-        title = clean_text(finding.get("title"), 140) or "Review captured scan finding"
-        actions.append(
-            {
-                "id": stable_id("action", str(finding.get("id") or title), "|".join(affected_urls)),
-                "title": title,
-                "reason": clean_text(finding.get("summary"), 240) or "Saved scan finding from public HTML evidence; this is not a measured visibility result.",
-                "proposed_action": clean_text(finding.get("proposed_action"), 260) or "Review the affected captured pages and decide whether the observation needs a content update.",
-                "verification_plan": clean_text(finding.get("verification_plan"), 260) or "Re-scan after changes and confirm the same public HTML fields changed as intended.",
-                "affected_urls": affected_urls,
-                "evidence": evidence_items[:8],
-            }
-        )
+        if evidence_items:
+            title = clean_text(finding.get("title"), 140) or "Review captured scan finding"
+            actions.append(action_record(stable_id("action", str(finding.get("id") or title), "|".join(affected_urls)), title, clean_text(finding.get("summary"), 240) or "Saved scan finding from public HTML evidence; this is not a measured visibility result.", clean_text(finding.get("proposed_action"), 260) or "Review the affected captured pages and decide whether the observation needs a content update.", clean_text(finding.get("verification_plan"), 260) or "Re-scan after changes and confirm the same public HTML fields changed as intended.", affected_urls, evidence_items))
     return actions
+
+
+def canonical_root_actions(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    affected = []
+    for page in pages:
+        canonical = clean_text(page.get("canonical"), 260)
+        page_url = str(page.get("url") or "")
+        if not canonical or page_domain(page_url) != page_domain(canonical):
+            continue
+        page_path = urllib.parse.urlparse(page_url).path.rstrip("/") or "/"
+        canonical_path = urllib.parse.urlparse(canonical).path.rstrip("/") or "/"
+        if page_path != "/" and canonical_path == "/":
+            affected.append(page)
+    if not affected:
+        return []
+    affected_sorted = sorted(affected, key=buyer_route_priority)
+    example = affected_sorted[0]
+    return [action_record(stable_id("action", "canonical-root", "|".join(str(page.get("url") or "") for page in affected_sorted)), "Review non-root routes that canonicalize to the root page", f"Captured raw HTML shows {len(affected)} distinct non-root URL(s) declaring the root URL as canonical; for example {example.get('url')} currently declares {clean_text(example.get('canonical'), 260)}.", "Review the intended preferred page for each route. If a route is distinct, supply a route-specific canonical target for that URL rather than pointing every route at the homepage.", "Re-scan and verify the raw canonical field on each affected URL matches the intended preferred page.", [str(page.get("url") or "") for page in affected_sorted], [evidence(page, "canonical") for page in affected_sorted[:8]])]
 
 
 def duplicate_title_actions(pages: list[dict[str, Any]], domain: str) -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for page in pages:
         title = clean_text(page.get("title"), 180)
-        if not title:
-            continue
-        key = title.lower()
-        groups.setdefault(key, []).append(page)
-    actions: list[dict[str, Any]] = []
-    for title_key, group in groups.items():
+        if title:
+            groups.setdefault(title.lower(), []).append(page)
+    actions = []
+    for _title_key, group in groups.items():
         if len(group) < 2:
             continue
         generic = GENERIC_TITLE_RE.match(clean_text(group[0].get("title"), 180)) is not None
         affected = [str(page.get("url") or "") for page in group]
-        actions.append(
-            {
-                "id": stable_id("action", "duplicate-title", "|".join(affected)),
-                "title": "Make duplicate HTML titles specific",
-                "reason": "Multiple captured public HTML pages share the same title; this is a source observation, not a measured visibility result.",
-                "proposed_action": "Write distinct titles that describe each page's captured topic or route purpose.",
-                "verification_plan": "Re-scan and confirm raw HTML titles differ; do not treat this as proof of ranking or answer-engine impact.",
-                "affected_urls": affected,
-                "evidence": [evidence(page, "title") for page in group[:8]],
-                "suggested_titles": [inferred_title_for_page(page, domain) for page in group[:8]] if generic else [],
-            }
-        )
+        actions.append(action_record(stable_id("action", "duplicate-title", "|".join(affected)), "Make duplicate raw HTML titles specific", "Multiple captured public HTML pages share the same title; this is a source observation, not a measured visibility result.", "Write distinct raw HTML titles only where the affected pages serve different buyer intents.", "Re-scan and confirm raw HTML titles differ; do not treat this as proof of ranking or answer-engine impact.", affected, [evidence(page, "title") for page in group[:8]], suggested_titles=[inferred_title_for_page(page, domain) for page in group[:8]] if generic else []))
+    return actions
+
+
+def raw_content_actions(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    refresh, thin = [], []
+    for page in pages:
+        body = body_evidence(page)
+        if body["unknown"] and body["basis"] in {"missing", "text_excerpt_only"} or body["coverage"] == "truncated":
+            refresh.append(page)
+        elif body["available"] and body["word_count"] < 25:
+            thin.append(page)
+    actions = []
+    if refresh:
+        actions.append(action_record(stable_id("action", "refresh-content-evidence", "|".join(str(page.get("url") or "") for page in refresh)), "Refresh scan before making body-content recommendations", "The saved scan does not include complete body evidence for these pages, so missing-answer or missing-table claims would be speculation.", "Run a fresh passive scan that captures content evidence before deciding whether body content is absent.", "Confirm the refreshed scan records full content evidence, then review recommendations again.", [str(page.get("url") or "") for page in refresh], [evidence(page, "content_evidence", body_evidence(page)["coverage"]) for page in refresh[:8]], observation_status="unknown_content_scope"))
+    if thin:
+        actions.append(action_record(stable_id("action", "thin-raw-content", "|".join(str(page.get("url") or "") for page in thin)), "Review pages with very little server-delivered body content", "Captured public HTML has very low body word counts; rendered content may exist, but the raw source provides little answer evidence.", "Check the rendered page and raw HTML. If the page relies on client-rendered content, decide whether key factual content should also be server-delivered.", "Re-scan and confirm raw content evidence includes the expected page-specific body copy.", [str(page.get("url") or "") for page in thin], [evidence(page, "content_evidence.word_count", body_evidence(page)["word_count"]) for page in thin[:8]], observation_status="rendered_unknown"))
     return actions
 
 
@@ -287,61 +273,75 @@ def missing_h1_actions(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     affected = [page for page in pages if not (page.get("h1") or [])]
     if not affected:
         return []
-    return [
-        {
-            "id": stable_id("action", "missing-h1", "|".join(str(page.get("url") or "") for page in affected)),
-            "title": "Verify server-delivered H1 headings where raw HTML lacks them",
-            "reason": "The saved public HTML evidence has no raw H1 for these pages; rendered content was not checked.",
-            "proposed_action": "Before adding anything, verify the rendered page heading; if the visible main heading exists only in JavaScript, decide whether raw HTML should expose a factual H1 too.",
-            "verification_plan": "Check the rendered page and raw HTML, then re-scan and confirm the affected URLs expose the intended H1 in captured public HTML.",
-            "affected_urls": [str(page.get("url") or "") for page in affected],
-            "evidence": [evidence(page, "h1", "empty") for page in affected[:8]],
-        }
-    ]
+    return [action_record(stable_id("action", "missing-h1", "|".join(str(page.get("url") or "") for page in affected)), "Verify server-delivered H1 headings where raw HTML lacks them", "The saved public HTML evidence has no raw H1 for these pages; rendered content was not checked.", "Before adding anything, verify the rendered page heading; if the visible main heading exists only in JavaScript, decide whether raw HTML should expose a factual H1 too.", "Check the rendered page and raw HTML, then re-scan and confirm the affected URLs expose the intended H1 in captured public HTML.", [str(page.get("url") or "") for page in affected], [evidence(page, "h1", "empty") for page in affected[:8]], observation_status="rendered_unknown")]
+
+
+def has_table(body: dict[str, Any]) -> bool:
+    return int(body.get("table_count") or 0) > 0
+
+
+def criteria_count(text: str) -> int:
+    return len(set(re.findall(r"[a-z]+", text.lower())) & CRITERIA_WORDS)
+
+
+def comparison_promise(page: dict[str, Any]) -> bool:
+    source = " ".join([str(page.get("url") or ""), clean_text(page.get("title"), 180), " ".join(clean_text(item, 120) for item in page.get("h1") or [])]).lower()
+    return bool(COMPARISON_RE.search(source))
+
+
+def content_gap_actions(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    affected = []
+    for page in pages:
+        body = body_evidence(page)
+        if body["available"] and comparison_promise(page) and not has_table(body) and int(body.get("list_item_count", 0)) < 2 and len(body.get("criteria_terms", [])) < 3 and body["word_count"] >= 8:
+            affected.append(page)
+    if not affected:
+        return []
+    return [action_record(stable_id("action", "comparison-structure", "|".join(str(page.get("url") or "") for page in affected)), "Review comparison pages without captured criteria structure", "These pages promise comparison help. The captured HTML has no table, fewer than two list items, and fewer than three recognized criteria terms. Review whether the page helps a buyer make a choice.", "Add a concise criteria list or a table with Criterion, What to compare, and Question to ask. Use facts from the actual service category and link supporting sources; verify the current rendered page before editing.", "Re-scan and confirm the raw content evidence captures the intended criteria list or table if you add one.", [str(page.get("url") or "") for page in affected], [evidence(page, "content_evidence", body_evidence(page)["text"]) for page in affected[:8]], observation_status="structural_review_proposal")]
+
+
+def build_strengths(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    strengths = []
+    for page in pages:
+        body = body_evidence(page)
+        if not body["available"]:
+            continue
+        observed = []
+        lower = body["text"].lower()
+        if "short answer" in lower or "quick answer" in lower:
+            observed.append("short_answer_present")
+        if has_table(body):
+            observed.append("comparison_table_present")
+        if int(body.get("external_source_count") or 0) > 0:
+            observed.append("external_source_links_present")
+        if int(body.get("date_count") or 0) > 0 or re.search(r"\bupdated\b", lower):
+            observed.append("date_signal_present")
+        if observed:
+            strengths.append({"url": str(page.get("url") or ""), "title": "; ".join(check.replace("_present", "").replace("_", " ") for check in observed), "observed_checks": observed, "evidence": [evidence(page, "content_evidence", body["text"])]})
+    return strengths[:8]
 
 
 def build_investigations(pages: list[dict[str, Any]], brand: str, domain: str) -> list[dict[str, Any]]:
-    investigations: list[dict[str, Any]] = []
     seen_questions: set[str] = set()
     scored: list[tuple[int, dict[str, Any]]] = []
-    for page in pages:
-        if excluded_route(str(page.get("url") or "")):
-            continue
-        if not investigation_candidate_page(page):
-            continue
-        topic_info = topic_from_page(page, brand, domain)
+    for page in sorted(pages, key=lambda page: (url_path(str(page.get("url") or "")).startswith(("/blog/", "/read/")), buyer_route_priority(page))):
+        topic_info = route_topic(page, brand, domain)
         if not topic_info:
             continue
-        topic, basis, field = topic_info
+        topic, basis = topic_info
         question = question_from_topic(topic)
         if not question or question.lower() in seen_questions or CLAIM_RE.search(question):
             continue
-        ev = [evidence(page, field)]
-        meta = clean_text(page.get("meta_description"), 220)
-        if meta:
-            ev.append(evidence(page, "meta_description", meta))
-        reason_basis = "captured H1" if basis == "h1" else "captured title" if basis == "title" else "URL path inference"
-        item = {
-            "id": stable_id("investigation", question, str(page.get("url") or "")),
-            "question": question,
-            "title": title_from_topic(topic),
-            "reason": f"Recommended from {reason_basis} in saved public HTML; this is a suggested investigation, not measured AI visibility.",
-            "target_url": str(page.get("url") or ""),
-            "topic_basis": basis,
-            "evidence": ev,
-        }
-        score = 0
-        if basis == "h1":
-            score += 50
-        if COMPARISON_RE.search(topic):
-            score += 40
-        if meta:
-            score += 10
-        scored.append((score, item))
+        item = {"id": stable_id("investigation", question, str(page.get("url") or "")), "question": question, "title": title_from_topic(topic), "reason": "Untested visibility investigation inferred from the saved route/category path, not from measured AI visibility or copied page headings.", "target_url": str(page.get("url") or ""), "topic_basis": basis, "impact_status": "unmeasured", "observation_status": "untested_visibility_test", "evidence": [evidence(page, "url", page.get("url"))]}
+        scored.append((10 + (20 if COMPARISON_RE.search(topic) else 0), item))
         seen_questions.add(question.lower())
-    scored.sort(key=lambda pair: (-pair[0], pair[1]["title"].lower()))
-    investigations = [item for _score, item in scored[:8]]
-    return investigations
+    scored.sort(key=lambda pair: pair[1]["title"].lower())
+    return [item for _score, item in scored[:8]]
+
+
+def analysis_summary(pages: list[dict[str, Any]]) -> dict[str, int]:
+    bodies = [body_evidence(page) for page in pages]
+    return {"pages_evaluated": len(pages), "body_available": sum(1 for body in bodies if body["available"]), "body_unknown": sum(1 for body in bodies if body["unknown"]), "content_evidence_pages": sum(1 for page in pages if isinstance(page.get("content_evidence"), dict))}
 
 
 def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -354,28 +354,23 @@ def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, A
     source_scan_at = str(scan.get("completed_at") or scan.get("updated_at") or scan.get("created_at") or "")
     raw_pages = [page for page in (scan.get("pages") or []) if isinstance(page, dict)]
     trusted_pages = [page for page in raw_pages if same_project_page(page, domain)] if domain else raw_pages
-    base = {
-        "project_id": str(project.get("id") or scan.get("project_id") or ""),
-        "domain": domain,
-        "status": "scan_needed",
-        "source_scan_id": source_scan_id,
-        "source_scan_at": source_scan_at,
-        "evidence_mode": "public-html",
-        "investigations": [],
-        "actions": [],
-    }
+    base: dict[str, Any] = {"project_id": str(project.get("id") or scan.get("project_id") or ""), "domain": domain, "status": "scan_needed", "source_scan_id": source_scan_id, "source_scan_at": source_scan_at, "evidence_mode": "public-html", "analysis": {"pages_evaluated": 0, "body_available": 0, "body_unknown": 0, "content_evidence_pages": 0}, "strengths": [], "investigations": [], "actions": []}
     if not raw_pages:
         base["status"] = "no_evidence" if source_scan_id else "scan_needed"
         return base
     if not trusted_pages:
         base["status"] = "no_evidence"
         return base
-    investigations = build_investigations(trusted_pages, brand, domain)
-    actions = []
-    actions.extend(finding_actions(scan, trusted_pages))
-    actions.extend(missing_h1_actions(trusted_pages))
+    actions: list[dict[str, Any]] = []
+    actions.extend(canonical_root_actions(trusted_pages))
     actions.extend(duplicate_title_actions(trusted_pages, domain))
-    base["investigations"] = investigations
-    base["actions"] = actions[:8]
-    base["status"] = "ready" if investigations or actions else "no_evidence"
+    actions.extend(raw_content_actions(trusted_pages))
+    actions.extend(missing_h1_actions(trusted_pages))
+    actions.extend(content_gap_actions(trusted_pages))
+    actions.extend(finding_actions(scan, trusted_pages))
+    base["analysis"] = analysis_summary(trusted_pages)
+    base["strengths"] = build_strengths(trusted_pages)
+    base["investigations"] = build_investigations(trusted_pages, brand, domain)
+    base["actions"] = actions[:10]
+    base["status"] = "ready" if base["investigations"] or base["actions"] or base["strengths"] else "no_evidence"
     return base

@@ -28,6 +28,11 @@ MAX_LINKS_PER_PAGE = 5_000
 MAX_XML_CHARS = 50 * 1024 * 1024
 MAX_HTML_CHARS = 2 * 1024 * 1024
 HTML_FETCH_MAX_BYTES = 2 * 1024 * 1024
+CONTENT_EVIDENCE_MAX_PARAGRAPHS = 8
+CONTENT_EVIDENCE_MAX_SECTIONS = 8
+CONTENT_EVIDENCE_MAX_TABLES = 6
+CONTENT_EVIDENCE_MAX_SOURCES = 8
+CONTENT_EVIDENCE_MAX_DATES = 6
 SITEMAP_FETCH_MAX_BYTES = 50 * 1024 * 1024
 ROBOTS_FETCH_MAX_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_PAGES = SAMPLE_DEFAULT_MAX_PAGES
@@ -245,6 +250,215 @@ def short_words(value: str, limit: int = 35) -> str:
     if len(words) > limit:
         out += " ..."
     return out
+
+
+
+CONTENT_SUPPRESSED_TAGS = {"script", "style", "nav", "footer", "aside", "noscript", "svg", "head", "template"}
+CONTENT_VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+CONTENT_BLOCK_TAGS = {"p", "li"}
+CONTENT_HEADING_TAGS = {"h1", "h2", "h3", "h4"}
+CONTENT_SCOPE_TAGS = {"main", "article"}
+
+
+def hidden_attrs(attrs: dict[str, str]) -> bool:
+    if "hidden" in attrs:
+        return True
+    if attrs.get("aria-hidden", "").lower() == "true":
+        return True
+    style = attrs.get("style", "").lower().replace(" ", "")
+    return "display:none" in style or "visibility:hidden" in style
+
+
+def same_url_host(left: str, right: str) -> bool:
+    try:
+        return (urllib.parse.urlparse(left).hostname or "").lower().removeprefix("www.") == (urllib.parse.urlparse(right).hostname or "").lower().removeprefix("www.")
+    except Exception:
+        return False
+
+
+class ContentEvidenceParser(HTMLParser):
+    def __init__(self, base_url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.suppressed_depth = 0
+        self.scope_depth = 0
+        self.fallback_text: list[str] = []
+        self.scoped_text: list[str] = []
+        self.main_seen = False
+        self.list_counts = {"document": 0, "main_or_article": 0}
+        self.samples = {scope: {kind: [] for kind in ("paragraphs", "sections", "tables", "external_sources", "dates")} for scope in ("document", "main_or_article")}
+        self.counts = {scope: {kind: 0 for kind in self.samples[scope]} for scope in self.samples}
+        self.current_heading = ""
+        self._block_tag = ""
+        self._block_buffer: list[str] = []
+        self._heading_tag = ""
+        self._heading_buffer: list[str] = []
+        self._link_href = ""
+        self._link_buffer: list[str] = []
+        self._time_active = False
+        self._time_buffer: list[str] = []
+        self._in_table = False
+        self._table_scope = "document"
+        self._table_headers: list[str] = []
+        self._table_rows = 0
+        self._row_has_cell = False
+        self._cell_tag = ""
+        self._cell_buffer: list[str] = []
+
+    def record(self, kind: str, item: Any) -> None:
+        limits = {"paragraphs": CONTENT_EVIDENCE_MAX_PARAGRAPHS, "sections": CONTENT_EVIDENCE_MAX_SECTIONS, "tables": CONTENT_EVIDENCE_MAX_TABLES, "external_sources": CONTENT_EVIDENCE_MAX_SOURCES, "dates": CONTENT_EVIDENCE_MAX_DATES}
+        scopes = ["document"] + (["main_or_article"] if self.scope_depth else [])
+        for scope in scopes:
+            self.counts[scope][kind] += 1
+            if len(self.samples[scope][kind]) < limits[kind]:
+                self.samples[scope][kind].append(item)
+
+    def handle_starttag(self, tag: str, attrs_list: list[tuple[str, str | None]]) -> None:
+        attrs = {key.lower(): (value or "") for key, value in attrs_list}
+        lower = tag.lower()
+        if self.suppressed_depth:
+            if lower not in CONTENT_VOID_TAGS:
+                self.suppressed_depth += 1
+            return
+        if lower in CONTENT_SUPPRESSED_TAGS or hidden_attrs(attrs):
+            if lower not in CONTENT_VOID_TAGS:
+                self.suppressed_depth = 1
+            return
+        if lower in CONTENT_SCOPE_TAGS:
+            if not self.scope_depth:
+                self.current_heading = ""
+            self.main_seen = True
+            self.scope_depth += 1
+        if lower == "li":
+            self.list_counts["document"] += 1
+            if self.scope_depth:
+                self.list_counts["main_or_article"] += 1
+        if lower in CONTENT_BLOCK_TAGS:
+            self._block_tag = lower
+            self._block_buffer = []
+        elif lower in CONTENT_HEADING_TAGS:
+            self._heading_tag = lower
+            self._heading_buffer = []
+        elif lower == "a" and attrs.get("href"):
+            href = urllib.parse.urljoin(self.base_url, html.unescape(attrs["href"]).strip())
+            parsed = urllib.parse.urlparse(href)
+            if parsed.scheme in {"http", "https"} and parsed.hostname and not same_url_host(href, self.base_url):
+                self._link_href = urllib.parse.urlunparse((parsed.scheme, parsed.netloc.lower(), parsed.path or "/", "", parsed.query, ""))
+                self._link_buffer = []
+        elif lower == "time":
+            when = normalize_space(attrs.get("datetime", ""))
+            if when:
+                self.record("dates", when[:80])
+            self._time_active = True
+            self._time_buffer = []
+        elif lower == "table":
+            self._in_table = True
+            self._table_scope = "main_or_article" if self.scope_depth else "document"
+            self._table_headers = []
+            self._table_rows = 0
+        elif lower == "tr" and self._in_table:
+            self._row_has_cell = False
+        elif lower in {"th", "td"} and self._in_table:
+            self._cell_tag = lower
+            self._cell_buffer = []
+
+    def handle_data(self, data: str) -> None:
+        if self.suppressed_depth:
+            return
+        text = normalize_space(data)
+        if not text:
+            return
+        self.fallback_text.append(text)
+        if self.scope_depth:
+            self.scoped_text.append(text)
+        if self._block_tag:
+            self._block_buffer.append(text)
+        if self._heading_tag:
+            self._heading_buffer.append(text)
+        if self._link_href:
+            self._link_buffer.append(text)
+        if self._time_active:
+            self._time_buffer.append(text)
+        if self._cell_tag:
+            self._cell_buffer.append(text)
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        # HTMLParser emits an end event for self-closing <meta/> and <img/>.
+        if lower in CONTENT_VOID_TAGS:
+            return
+        if self.suppressed_depth:
+            self.suppressed_depth -= 1
+            return
+        if lower == self._block_tag:
+            text = short_words(" ".join(self._block_buffer), 42)
+            if text:
+                self.record("paragraphs", {"section": self.current_heading, "excerpt": text, "scope": "main_or_article" if self.scope_depth else "document"})
+            self._block_tag = ""
+            self._block_buffer = []
+        if lower == self._heading_tag:
+            text = short_words(" ".join(self._heading_buffer), 18)
+            if text:
+                self.current_heading = text
+                self.record("sections", {"heading": text, "scope": "main_or_article" if self.scope_depth else "document"})
+            self._heading_tag = ""
+            self._heading_buffer = []
+        if lower == "a" and self._link_href:
+            anchor = short_words(" ".join(self._link_buffer), 12)
+            self.record("external_sources", {"url": self._link_href, "anchor": anchor, "near_text": self.current_heading, "scope": "main_or_article" if self.scope_depth else "document"})
+            self._link_href = ""
+            self._link_buffer = []
+        if lower == "time" and self._time_active:
+            when = short_words(" ".join(self._time_buffer), 10)
+            if when:
+                self.record("dates", when[:80])
+            self._time_active = False
+            self._time_buffer = []
+        if lower == self._cell_tag:
+            cell = short_words(" ".join(self._cell_buffer), 10)
+            if cell:
+                self._row_has_cell = True
+                if self._cell_tag == "th" and len(self._table_headers) < 8:
+                    self._table_headers.append(cell)
+            self._cell_tag = ""
+            self._cell_buffer = []
+        if lower == "tr" and self._in_table and self._row_has_cell:
+            self._table_rows += 1
+            self._row_has_cell = False
+        if lower == "table" and self._in_table:
+            self.record("tables", {"headers": list(dict.fromkeys(self._table_headers))[:8], "row_count": self._table_rows, "scope": self._table_scope})
+            self._in_table = False
+            self._table_headers = []
+            self._table_rows = 0
+        if lower in CONTENT_SCOPE_TAGS and self.scope_depth:
+            self.scope_depth -= 1
+
+    def build(self, raw_truncated: bool) -> dict[str, Any]:
+        scope = "main_or_article" if self.main_seen else "document"
+        preferred = self.scoped_text if self.main_seen else self.fallback_text
+        samples = self.samples[scope]
+        counts = self.counts[scope]
+        from recommendations import CRITERIA_WORDS
+        words = re.findall(r"\b\w+\b", normalize_space(" ".join(preferred)))
+        result = {
+            "scope": scope,
+            "coverage": "truncated" if raw_truncated else "full",
+            "word_count": len(words),
+            "list_item_count": self.list_counts[scope],
+            "criteria_terms": sorted({word.lower() for word in words} & CRITERIA_WORDS),
+            **samples,
+        }
+        for kind, singular in (("paragraphs", "paragraph"), ("sections", "section"), ("tables", "table"), ("external_sources", "external_source"), ("dates", "date")):
+            result[singular + "_count"] = counts[kind]
+            result[kind + "_truncated"] = counts[kind] > len(samples[kind])
+        return result
+
+
+def extract_content_evidence(raw_html: str, final_url: str, raw_truncated: bool = False) -> dict[str, Any]:
+    parser = ContentEvidenceParser(final_url)
+    parser.feed(raw_html[:MAX_HTML_CHARS])
+    parser.close()
+    return parser.build(raw_truncated)
 
 
 class PageHTMLParser(HTMLParser):
@@ -1088,9 +1302,12 @@ def page_from_document(
     allowed_hosts: set[str],
     allowed_ports: set[int] | None = None,
 ) -> dict[str, Any]:
-    raw_html = str(document.get("html") or "")[:MAX_HTML_CHARS]
+    raw_source = str(document.get("html") or "")
+    raw_truncated = len(raw_source) > MAX_HTML_CHARS
+    raw_html = raw_source[:MAX_HTML_CHARS]
     text = strip_html(raw_html)
     parsed = parse_html(raw_html)
+    content_evidence = extract_content_evidence(raw_html, final_url, raw_truncated)
     title = parsed.title_parts[0] if parsed.title_parts else ""
     canonical_raw = ""
     for link in parsed.links:
@@ -1117,6 +1334,7 @@ def page_from_document(
         "word_count": len(re.findall(r"\b\w+\b", text)),
         "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
         "text_excerpt": short_words(text, 45),
+        "content_evidence": content_evidence,
         "internal_links": links,
         "internal_link_count": len(links),
         "internal_links_truncated": links_truncated,

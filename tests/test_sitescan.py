@@ -441,7 +441,7 @@ class SiteScannerRegressionTests(unittest.TestCase):
         self.assertNotIn(private_url, urls)
         self.assertFalse(fetcher.redirect_target_fetch_attempted)
 
-    def test_missing_h1_uses_title_for_supported_questions_without_crashing(self):
+    def test_generic_title_without_buyer_intent_does_not_invent_a_question(self):
         root = "https://example.com/"
         fetcher = FakeFetcher(
             {
@@ -461,8 +461,7 @@ class SiteScannerRegressionTests(unittest.TestCase):
         )
 
         self.assertEqual(result["status"], "completed")
-        self.assertGreater(len(result["buyer_questions"]), 0)
-        self.assertTrue(result["buyer_questions"][0]["evidence_urls"])
+        self.assertEqual(result["buyer_questions"], [])
 
     def test_absent_html_title_is_not_masked_by_fetcher_title_fallback(self):
         root = "https://example.com/"

@@ -17,6 +17,17 @@ def page(page_id, url, title="", h1=None, meta="", **extra):
     return record
 
 
+def json_dump(value):
+    import json
+    return json.dumps(value, sort_keys=True)
+
+
+def html_page(page_id, url, raw_html):
+    record = sitescan.page_from_document({"html": raw_html, "status_code": 200}, url, 0, {"example.com"}, {443})
+    record["id"] = page_id
+    return record
+
+
 class RecommendationBuilderTests(unittest.TestCase):
     def test_quoteotter_comparison_h1_becomes_first_ready_question_with_provenance(self):
         scan = {
@@ -55,14 +66,16 @@ class RecommendationBuilderTests(unittest.TestCase):
         self.assertEqual(result["source_scan_id"], "scan_quoteotter")
         self.assertEqual(result["source_scan_at"], "2026-10-05T12:00:00Z")
         self.assertEqual(result["evidence_mode"], "public-html")
-        self.assertIn("compare full-service moving estimates and fees", first["question"].lower())
-        self.assertNotIn("QuoteOtter", first["question"])
-        self.assertNotRegex(first["question"], r"[\[\]]")
-        self.assertEqual(first["topic_basis"], "h1")
-        self.assertEqual(first["target_url"], "https://quoteotter.com/moving/full-service-moving-estimates/")
-        self.assertEqual(first["evidence"][0]["field"], "h1")
-        self.assertEqual(first["evidence"][0]["url"], first["target_url"])
-        self.assertNotRegex(first["reason"].lower(), r"traffic|ranking|competitor")
+        moving = next(item for item in result["investigations"] if item["target_url"] == "https://quoteotter.com/moving/full-service-moving-estimates/")
+        self.assertEqual(moving["question"], "Which moving companies should buyers compare for cost, service and reliability?")
+        self.assertNotIn("QuoteOtter", moving["question"])
+        self.assertNotRegex(moving["question"], r"[\[\]]")
+        self.assertEqual(moving["topic_basis"], "url_path_inferred")
+        self.assertRegex(moving["title"], r"(?i)provider choice test")
+        self.assertEqual(moving["evidence"][0]["field"], "url")
+        self.assertEqual(moving["evidence"][0]["url"], moving["target_url"])
+        self.assertNotRegex(json_dump(moving), r"(?i)traffic|ranking|competitor|measured impact")
+        self.assertTrue(first["question"])
 
     def test_cross_domain_pages_are_not_trusted_for_project_recommendations(self):
         scan = {
@@ -111,7 +124,7 @@ class RecommendationBuilderTests(unittest.TestCase):
         self.assertIn("https://example.com/moving-estimates", action["affected_urls"])
         self.assertEqual(action["evidence"][0]["observed"], "empty")
 
-    def test_how_to_read_topic_keeps_natural_question_form(self):
+    def test_general_article_read_path_without_service_provider_intent_is_not_forced_into_investigation(self):
         scan = {
             "id": "scan_read",
             "url": "https://example.com/",
@@ -123,20 +136,37 @@ class RecommendationBuilderTests(unittest.TestCase):
                     "How to read an auto insurance declarations page | Example",
                     ["How to read an auto insurance declarations page"],
                     "Review limits, deductibles, named insureds, covered vehicles, exclusions, and endorsements.",
+                    text_excerpt="Policyholders can review limits, deductibles, named insureds, covered vehicles, exclusions, and endorsements.",
+                    body_text="Policyholders can review limits, deductibles, named insureds, covered vehicles, exclusions, and endorsements.",
                 )
             ],
         }
 
         result = recommendations.build_scan_recommendations(scan, {"domain": "example.com", "brand": "Example"})
 
-        self.assertEqual(result["investigations"][0]["question"], "How do I read an auto insurance declarations page?")
-        self.assertNotIn("compare before choosing read", result["investigations"][0]["question"].lower())
+        self.assertFalse(any("auto insurance declarations" in item["question"].lower() for item in result["investigations"]))
 
-    def test_weak_service_quote_fallback_is_meaningful_compare_question(self):
-        question = recommendations.question_from_topic("service quotes")
+    def test_service_provider_buyer_question_is_neutral_and_unmeasured(self):
+        scan = {
+            "id": "scan_service",
+            "url": "https://example.com/",
+            "pages": [
+                page(
+                    "page_service",
+                    "https://example.com/home-services/plumbing-repair-estimates/",
+                    "Plumbing repair estimates | Example",
+                    ["How to compare plumbing repair estimates before booking"],
+                    "Compare diagnostic fees, parts, labor, warranty and emergency timing before requesting service.",
+                )
+            ],
+        }
 
-        self.assertEqual(question, "How should customers compare service quotes before requesting one?")
-        self.assertNotIn("customer purpose", question.lower())
+        result = recommendations.build_scan_recommendations(scan, {"domain": "example.com", "brand": "Example"})
+        first = result["investigations"][0]
+
+        self.assertRegex(first["question"], r"(?i)(compare|plumbing|repair|service)")
+        self.assertNotIn("Example", first["question"])
+        self.assertNotRegex(json_dump(first), r"(?i)(measured impact|visibility lift|traffic|ranking)")
 
     def test_known_scan_findings_do_not_duplicate_specialized_actions_or_info_observations(self):
         scan = {
@@ -197,7 +227,7 @@ class RecommendationBuilderTests(unittest.TestCase):
         titles = [action["title"] for action in result["actions"]]
 
         self.assertEqual(titles.count("Verify server-delivered H1 headings where raw HTML lacks them"), 1)
-        self.assertEqual(titles.count("Make duplicate HTML titles specific"), 1)
+        self.assertEqual(titles.count("Make duplicate raw HTML titles specific"), 1)
         self.assertNotIn("Canonical URLs observed", titles)
         self.assertNotIn("Pages without H1 headings", titles)
         self.assertNotIn("Duplicate page titles observed", titles)
@@ -282,6 +312,251 @@ class RecommendationBuilderTests(unittest.TestCase):
         self.assertNotIn(">", joined)
         self.assertNotRegex(joined.lower(), r"ranking|traffic|guarantee")
 
+
+
+
+    def test_content_evidence_parser_self_closing_head_and_nav_void_tags_do_not_leak_or_hide_main(self):
+        raw_html = """
+        <html>
+          <head>
+            <meta name="description" content="Head secret should be excluded"/>
+            <link rel="canonical" href="https://example.com/roofing/guide"/>
+            <title>Head title should be excluded</title>
+          </head>
+          <body>
+            <nav><img src="/logo.png"/><input type="search" value="nav secret"/></nav>
+            <main><p>Main buyer text survives after self-closing head and nav tags.</p></main>
+          </body>
+        </html>
+        """
+
+        evidence = sitescan.extract_content_evidence(raw_html, "https://example.com/roofing/guide")
+        evidence_text = json_dump(evidence)
+
+        self.assertEqual(evidence["scope"], "main_or_article")
+        self.assertIn("Main buyer text survives", evidence_text)
+        self.assertNotIn("Head secret", evidence_text)
+        self.assertNotIn("Head title", evidence_text)
+        self.assertNotIn("nav secret", evidence_text)
+
+    def test_content_evidence_parser_keeps_main_body_after_void_tags_in_head_and_nav(self):
+        raw_html = """
+        <!doctype html>
+        <html>
+          <head>
+            <meta charset="utf-8">
+            <link rel="canonical" href="https://example.com/roofing/guide">
+            <title>Roofing Guide</title>
+          </head>
+          <body>
+            <nav><img src="/logo.png"><input type="search" value="ignored"></nav>
+            <main>
+              <h1>Roofing estimate comparison guide</h1>
+              <p>Compare scope, materials, warranty and timeline before requesting bids.</p>
+              <table><tr><th>Criterion</th><th>Why it matters</th></tr><tr><td>Warranty</td><td>Protects the project.</td></tr></table>
+              <p>Check <a href="https://licensing.example/roofing">state licensing guidance</a> before selecting a contractor.</p>
+            </main>
+          </body>
+        </html>
+        """
+
+        evidence = sitescan.extract_content_evidence(raw_html, "https://example.com/roofing/guide")
+
+        self.assertEqual(evidence["scope"], "main_or_article")
+        self.assertEqual(evidence["coverage"], "full")
+        self.assertGreaterEqual(evidence["word_count"], 18)
+        self.assertTrue(any("Compare scope" in item["excerpt"] for item in evidence["paragraphs"]))
+        self.assertEqual(evidence["tables"][0]["headers"], ["Criterion", "Why it matters"])
+        self.assertEqual(evidence["external_sources"][0]["url"], "https://licensing.example/roofing")
+
+    def test_content_evidence_prefers_main_scope_over_conflicting_header_content(self):
+        raw_html = """
+        <html><body>
+          <header>
+            <h1>Generic Site Header</h1>
+            <p>Navigation copy should not make the page look complete.</p>
+            <table><tr><th>Nav</th></tr><tr><td>Ignored</td></tr></table>
+          </header>
+          <main>
+            <h1>Roofing estimate comparison guide</h1>
+            <p>Main article explains quote scope, materials, warranty and contractor timing.</p>
+          </main>
+        </body></html>
+        """
+
+        evidence = sitescan.extract_content_evidence(raw_html, "https://example.com/roofing/guide")
+
+        self.assertEqual(evidence["scope"], "main_or_article")
+        self.assertTrue(any(item["scope"] == "main_or_article" and "Main article" in item["excerpt"] for item in evidence["paragraphs"]))
+        self.assertFalse(any(item["scope"] == "document" and "Navigation copy" in item["excerpt"] for item in evidence["paragraphs"][:1]))
+
+    def test_content_evidence_caps_do_not_let_header_starve_main_counts_or_truncation_flags(self):
+        raw_html = "<html><body><header>" + "".join(
+            f"<p>Header paragraph {idx} should not consume the main sample budget.</p>" for idx in range(30)
+        ) + "</header><main>" + "".join(
+            f"<p>Main paragraph {idx} compares scope materials warranty timing cost.</p>" for idx in range(12)
+        ) + "</main></body></html>"
+
+        evidence = sitescan.extract_content_evidence(raw_html, "https://example.com/roofing/guide", raw_truncated=True)
+
+        self.assertEqual(evidence["scope"], "main_or_article")
+        self.assertEqual(evidence["coverage"], "truncated")
+        self.assertEqual(evidence["paragraph_count"], 12)
+        self.assertGreater(evidence["paragraph_count"], len(evidence["paragraphs"]))
+        self.assertTrue(evidence["paragraphs_truncated"])
+        self.assertTrue(all("Main paragraph" in item["excerpt"] for item in evidence["paragraphs"]))
+
+    def test_empty_main_does_not_treat_outside_header_as_body_proof(self):
+        raw_html = """
+        <html><body>
+          <header><p>Header-only marketing copy should not prove body content.</p></header>
+          <main></main>
+        </body></html>
+        """
+
+        evidence = sitescan.extract_content_evidence(raw_html, "https://example.com/roofing/guide")
+
+        self.assertEqual(evidence["scope"], "main_or_article")
+        self.assertEqual(evidence["word_count"], 0)
+        self.assertEqual(evidence["paragraphs"], [])
+        self.assertNotIn("Header-only", json_dump(evidence))
+
+    def test_content_evidence_drives_gap_actions_for_same_title_without_false_rich_page_fixes(self):
+        thin_url = "https://example.com/roofing/estimate-guide-thin"
+        rich_url = "https://example.com/roofing/estimate-guide-rich"
+        scan = {
+            "id": "scan_body_gaps",
+            "url": "https://example.com/",
+            "pages": [
+                html_page(
+                    "page_thin",
+                    thin_url,
+                    """
+                    <html><head><title>Roofing Estimate Guide | Example</title></head><body>
+                      <main>
+                        <h1>Roofing Estimate Guide</h1>
+                        <p>Compare roofing estimate options before requesting quotes.</p>
+                      </main>
+                    </body></html>
+                    """,
+                ),
+                html_page(
+                    "page_rich",
+                    rich_url,
+                    """
+                    <html><head><title>Roofing Estimate Guide | Example</title></head><body>
+                      <main>
+                        <h1>Roofing Estimate Guide</h1>
+                        <p>Compare roofing estimates by scope, materials, warranty, insurance and timeline before calling contractors.</p>
+                        <ul><li>Scope of work</li><li>Material grade</li><li>Warranty length</li><li>Start date</li></ul>
+                        <table><tr><th>Criterion</th><th>What to verify</th></tr><tr><td>Warranty</td><td>Labor and manufacturer terms</td></tr></table>
+                        <p>Confirm licensing with the <a href="https://licensing.example/roofing">state licensing board</a>.</p>
+                      </main>
+                    </body></html>
+                    """,
+                ),
+            ],
+        }
+
+        result = recommendations.build_scan_recommendations(scan, {"domain": "example.com", "brand": "Example"})
+        gap_actions_by_url = {
+            url: [
+                action
+                for action in result["actions"]
+                if url in action.get("affected_urls", []) and "duplicate" not in action.get("title", "").lower()
+            ]
+            for url in [thin_url, rich_url]
+        }
+
+        thin_text = json_dump(gap_actions_by_url[thin_url])
+        rich_text = json_dump(gap_actions_by_url[rich_url])
+
+        self.assertRegex(thin_text, r"(?i)(comparison table|list|source|citation|evidence)")
+        self.assertNotEqual(thin_text, rich_text)
+        self.assertNotRegex(rich_text, r"(?i)(add.*table|add.*list|add.*source|missing.*citation)")
+
+    def test_metadata_only_or_truncated_content_is_unknown_not_absent(self):
+        scan = {
+            "id": "scan_metadata_only",
+            "url": "https://example.com/",
+            "pages": [
+                page(
+                    "page_meta_only",
+                    "https://example.com/roofing/metadata-only",
+                    "Roofing Estimate Guide | Example",
+                    ["Roofing Estimate Guide"],
+                    "Metadata survived but body content was not captured.",
+                    text_excerpt="",
+                    body_text="",
+                    content_truncated=True,
+                )
+            ],
+        }
+
+        result = recommendations.build_scan_recommendations(scan, {"domain": "example.com", "brand": "Example"})
+        action_text = json_dump(result["actions"])
+
+        self.assertNotRegex(action_text, r"(?i)(add.*short answer|add.*comparison table|add.*citations|missing sources)")
+
+    def test_wrong_canonical_and_duplicate_raw_titles_are_reported_with_evidence_and_verification(self):
+        scan = {
+            "id": "scan_technical_gaps",
+            "url": "https://example.com/",
+            "pages": [
+                page(
+                    "page_a",
+                    "https://example.com/plumbing/repair-estimates",
+                    "Home",
+                    ["Plumbing repair estimates"],
+                    "Compare diagnostic fees and emergency timing.",
+                    canonical="https://example.com/",
+                ),
+                page(
+                    "page_b",
+                    "https://example.com/roofing/estimate-guide",
+                    "Home",
+                    ["Roofing estimate guide"],
+                    "Compare materials and warranty terms.",
+                    canonical="https://example.com/roofing/estimate-guide",
+                ),
+            ],
+        }
+
+        result = recommendations.build_scan_recommendations(scan, {"domain": "example.com", "brand": "Example"})
+        canonical_action = next(action for action in result["actions"] if "canonical" in action["title"].lower())
+        duplicate_action = next(action for action in result["actions"] if "duplicate" in action["title"].lower())
+
+        self.assertIn("https://example.com/plumbing/repair-estimates", canonical_action["affected_urls"])
+        self.assertRegex(canonical_action["proposed_action"], r"(?i)(canonical|target)")
+        self.assertRegex(canonical_action["verification_plan"], r"(?i)(re-scan|raw HTML|canonical)")
+        self.assertEqual(canonical_action["evidence"][0]["field"], "canonical")
+        self.assertEqual(canonical_action["evidence"][0]["observed"], "https://example.com/")
+        self.assertEqual(len(duplicate_action["affected_urls"]), 2)
+        self.assertEqual(duplicate_action["evidence"][0]["field"], "title")
+
+    def test_recommendation_headline_is_not_just_the_captured_h1(self):
+        captured_h1 = "Compare Local Service Quotes by ZIP"
+        scan = {
+            "id": "scan_headline",
+            "url": "https://example.com/",
+            "pages": [
+                page(
+                    "page_quotes",
+                    "https://example.com/read/local-service-quotes",
+                    "Compare Local Service Quotes by ZIP | Example",
+                    [captured_h1],
+                    "Customers can compare service quote timing, scope and contact requirements.",
+                )
+            ],
+        }
+
+        result = recommendations.build_scan_recommendations(scan, {"domain": "example.com", "brand": "Example"})
+        first = result["investigations"][0]
+
+        self.assertNotEqual(first["title"].strip().lower(), captured_h1.lower())
+        self.assertRegex(first["question"], r"(?i)(customers|buyers|providers|services)")
+        self.assertNotRegex(json_dump(first), r"(?i)(measured impact|visibility lift|traffic|ranking)")
+
     def test_sitescan_buyer_questions_use_shared_generator(self):
         pages = [
             {
@@ -297,7 +572,7 @@ class RecommendationBuilderTests(unittest.TestCase):
         questions = sitescan.build_buyer_questions(pages, "https://quoteotter.com/")
 
         self.assertGreater(len(questions), 0)
-        self.assertIn("compare full-service moving estimates and fees", questions[0]["question"].lower())
+        self.assertEqual(questions[0]["question"], "Which moving companies should buyers compare for cost, service and reliability?")
         self.assertNotRegex(questions[0]["question"], r"[\[\]]")
         self.assertEqual(questions[0]["evidence_urls"], ["https://quoteotter.com/moving/full-service-moving-estimates/"])
 
