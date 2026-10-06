@@ -617,6 +617,90 @@ function evidenceSummary(evidence = []) {
   ])));
 }
 
+function actionProblem(action) {
+  return text(action.problem || action.reason || action.summary, "Saved scan evidence found a page issue to review.");
+}
+
+function actionProposedChange(action) {
+  return text(action.proposed_change || action.proposed_action || action.proposed, "Review the captured page and decide the smallest factual update.");
+}
+
+function actionVerification(action) {
+  return text(action.verify || action.verification_plan || action.verification, "Re-scan and confirm the observed public HTML changed as intended.");
+}
+
+function actionEvidenceItems(action) {
+  return Array.isArray(action.evidence) ? action.evidence : [];
+}
+
+function actionSourceUrl(action) {
+  const evidence = actionEvidenceItems(action);
+  const affected = Array.isArray(action.affected_urls) ? action.affected_urls : [];
+  return text(action.target_url || action.url || (evidence[0] && evidence[0].url) || affected[0], "");
+}
+
+function renderActionCard(action, options = {}) {
+  const evidence = actionEvidenceItems(action);
+  const sourceUrl = actionSourceUrl(action);
+  const tag = options.tag || "article";
+  const cardClass = options.className || `recommendation-card action-card${options.primary ? " primary" : ""}`;
+  return el(tag, { class: cardClass }, [
+    el("div", { class: "recommendation-copy" }, [
+      el("p", { class: "eyebrow", text: options.primary ? "Scan-based fixes · primary" : "Scan-based fix" }),
+      el("h3", { text: text(action.title, "Review captured page issue") }),
+      el("p", { class: "help-text", text: actionProblem(action) }),
+      el("dl", { class: "recommendation-dl" }, [
+        el("dt", { text: "Change" }),
+        el("dd", { text: actionProposedChange(action) }),
+        el("dt", { text: "Verify" }),
+        el("dd", { text: actionVerification(action) }),
+        el("dt", { text: "Evidence page" }),
+        el("dd", {}, [sourceUrl ? sourceLink(sourceUrl) : text("unknown")]),
+      ]),
+      evidence.length || Array.isArray(action.affected_urls) && action.affected_urls.length > 1 || Array.isArray(action.suggested_titles) && action.suggested_titles.length
+        ? el("details", { class: "recommendation-details compact" }, [
+          el("summary", { text: "More evidence" }),
+          evidenceSummary(evidence),
+          Array.isArray(action.affected_urls) && action.affected_urls.length > 1
+            ? el("p", { class: "item-meta", text: `Other affected URLs: ${action.affected_urls.slice(1, 5).join(", ")}` })
+            : null,
+          Array.isArray(action.suggested_titles) && action.suggested_titles.length
+            ? el("p", { class: "item-meta", text: `Suggested titles: ${action.suggested_titles.slice(0, 4).join("; ")}` })
+            : null,
+        ])
+        : null,
+    ]),
+  ]);
+}
+
+function observedStrengthItems(record) {
+  const raw = record && (record.observed_strengths || record.strengths || record.strengths_observed);
+  if (!Array.isArray(raw)) return [];
+  return raw.map((item) => typeof item === "string" ? item : text(item.title || item.observed || item.label || item.summary, "")).filter(Boolean);
+}
+
+function observedStrengthDetails(record) {
+  const strengths = observedStrengthItems(record);
+  if (!strengths.length) return null;
+  return el("details", { class: "recommendation-details compact" }, [
+    el("summary", { text: `Observed strengths: ${strengths.slice(0, 3).join(", ")}` }),
+    el("ul", { class: "evidence-mini-list" }, strengths.map((item) => el("li", { text: item }))),
+  ]);
+}
+
+function hasBodyEvidence(record) {
+  const pages = Array.isArray(record && record.pages) ? record.pages : [];
+  if (["public-html-body", "body-structure", "body-structural"].includes(text(record && record.evidence_mode, ""))) return true;
+  return pages.some((page) => page.body_evidence || page.structural_evidence || page.body_signals || page.content_features || page.main_content_excerpt || page.visible_text_excerpt);
+}
+
+function refreshScanPrompt(project) {
+  return el("div", { class: "recommendation-refresh" }, [
+    el("p", { class: "help-text", text: `No body-level scan evidence is available for ${text(project && project.brand, "this brand")}. Refresh the website scan to collect structural content evidence before Orrery suggests page fixes.` }),
+    el("button", { class: "button button-secondary", type: "button", onClick: prepareScanForActiveProject, text: "Refresh website scan" }),
+  ]);
+}
+
 function recommendationEvidenceDetails(item) {
   const hasEvidence = Array.isArray(item.evidence) && item.evidence.length;
   const hasBasis = Boolean(item.topic_basis);
@@ -650,13 +734,7 @@ function recommendationCard(item, data, primary = false) {
 function actionDetails(action) {
   return el("details", { class: "recommendation-details" }, [
     el("summary", { text: text(action.title, "Suggested fix") }),
-    el("p", { text: text(action.reason, "Grounded in saved public HTML evidence.") }),
-    el("p", {}, [el("strong", { text: "Proposed action: " }), text(action.proposed_action, "Unknown")]),
-    el("p", {}, [el("strong", { text: "How to verify: " }), text(action.verification_plan, "Re-scan and review the changed pages.")]),
-    Array.isArray(action.affected_urls) && action.affected_urls.length
-      ? el("p", { class: "item-meta", text: `Affected URLs: ${action.affected_urls.slice(0, 3).join(", ")}` })
-      : null,
-    evidenceSummary(action.evidence || []),
+    renderActionCard(action, { className: "recommendation-card action-card nested" }),
   ]);
 }
 
@@ -705,26 +783,31 @@ function renderRecommendations(data) {
 
   if (data.status === "no_evidence" || (!investigations.length && !actions.length)) {
     els.recommendationsPanel.classList.add("empty");
-    els.recommendationsPanel.append(el("p", { text: `No buyer-question recommendation is available for ${project.brand}. Saved evidence may be too sparse.` }));
+    els.recommendationsPanel.append(refreshScanPrompt(project));
     return;
   }
 
-  const primary = investigations[0];
-  if (primary && shouldPrefillQuestion() && els.missionIntent.value.trim() !== text(primary.question, "")) {
-    selectRecommendation(primary, { focus: false, forceModeUpdate: false, silent: true });
+  const firstTest = investigations[0];
+  if (firstTest && shouldPrefillQuestion() && els.missionIntent.value.trim() !== text(firstTest.question, "")) {
+    selectRecommendation(firstTest, { focus: false, forceModeUpdate: false, silent: true });
   }
+  const primaryAction = actions[0];
   const children = [];
-  if (primary) children.push(recommendationCard(primary, data, true));
-  if (investigations.length > 1) {
+  const strengths = observedStrengthDetails(data);
+  if (strengths) children.push(strengths);
+  if (primaryAction) children.push(renderActionCard(primaryAction, { primary: true }));
+  else if (!hasBodyEvidence(data)) children.push(refreshScanPrompt(project));
+  if (actions.length > 1) {
     children.push(el("details", { class: "recommendation-details" }, [
-      el("summary", { text: "More recommended questions" }),
-      ...investigations.slice(1).map((item) => recommendationCard(item, data, false)),
+      el("summary", { text: "Additional scan-based fixes" }),
+      ...actions.slice(1).map(actionDetails),
     ]));
   }
-  if (actions.length) {
-    children.push(el("details", { class: "recommendation-details", open: !primary }, [
-      el("summary", { text: "Scan-based fixes" }),
-      ...actions.map(actionDetails),
+  if (investigations.length) {
+    children.push(el("details", { class: "recommendation-details" }, [
+      el("summary", { text: "Untested buyer visibility tests" }),
+      el("p", { class: "help-text", text: "These are research questions from captured pages. They are not measured wins or required page fixes." }),
+      ...investigations.map((item) => recommendationCard(item, data, false)),
     ]));
   }
   els.recommendationsPanel.append(...children);
@@ -916,6 +999,57 @@ function renderScanProgress(scan) {
   );
 }
 
+function scanRecommendationData(scan) {
+  return (scan && scan.recommendations && typeof scan.recommendations === "object") ? scan.recommendations : {};
+}
+
+function legacyFindingAction(finding) {
+  return {
+    id: finding.id,
+    title: text(finding.title, "Review captured scan finding"),
+    problem: text(finding.summary, "Saved scan finding from public HTML evidence."),
+    proposed_action: text(finding.proposed_action, "Review the affected captured page."),
+    verification_plan: text(finding.verification_plan, "Re-scan and confirm the field changed as intended."),
+    affected_urls: (finding.evidence || []).map((item) => item.url).filter(Boolean),
+    evidence: finding.evidence || [],
+  };
+}
+
+function scanActions(scan, improvements) {
+  const recommendations = scanRecommendationData(scan);
+  if (Array.isArray(recommendations.actions)) return recommendations.actions;
+  if (Array.isArray(scan.actions)) return scan.actions;
+  return (improvements || []).map(legacyFindingAction);
+}
+
+function scanInvestigations(scan, questions) {
+  const recommendations = scanRecommendationData(scan);
+  if (Array.isArray(recommendations.investigations)) return recommendations.investigations;
+  return (questions || []).map((question, index) => ({
+    id: `legacy_question_${index}`,
+    question: question.question,
+    title: "Buyer visibility test",
+    reason: question.rationale,
+    evidence: (question.evidence_urls || []).map((url) => ({ url, field: "source", observed: "question evidence" })),
+  }));
+}
+
+function renderScanAction(action, options = {}) {
+  return renderActionCard(action, { primary: options.primary, className: `scan-card action-card${options.primary ? " primary" : ""}` });
+}
+
+function renderScanActions(scan, actions) {
+  if (ACTIVE_STATUSES.has(scan.status)) return [el("p", { class: "empty", text: "Findings available when crawl finishes." })];
+  if (!actions.length) {
+    return [hasBodyEvidence(scan) ? el("p", { class: "empty", text: noFindingsMessage(scan) }) : refreshScanPrompt(projectForScan(scan) || activeProject())];
+  }
+  const [primary, ...rest] = actions;
+  return [
+    renderScanAction(primary, { primary: true }),
+    rest.length ? scanDetails("Additional scan-based fixes", rest.map((action) => renderScanAction(action))) : null,
+  ].filter(Boolean);
+}
+
 function renderScanResult(scan) {
   if (!scan) {
     setEmpty(els.scanResult, "Scan a website or load saved scans to view coverage, findings and questions.", "scan-result");
@@ -927,6 +1061,9 @@ function renderScanResult(scan) {
   const improvements = findings.filter((finding) => finding.severity !== "info");
   const observations = findings.filter((finding) => finding.severity === "info");
   const questions = scan.buyer_questions || [];
+  const recommendations = scanRecommendationData(scan);
+  const actions = scanActions(scan, improvements);
+  const investigations = scanInvestigations(scan, questions);
   const resources = scan.resources || [];
   const roles = scan.roles || [];
   const warnings = scan.warnings || [];
@@ -961,15 +1098,17 @@ function renderScanResult(scan) {
     statusNote ? el("p", { class: isPartialFullCrawl(scan) || scan.error ? "scan-error" : "help-text", text: statusNote }) : null,
     coverage.discovery_limited ? el("p", { class: "scan-error", text: "Discovery was limited before the crawlable frontier was exhausted." }) : null,
     scan.error ? el("p", { class: "scan-error", text: "Error: " + scan.error }) : null,
-    scanSection("Recommended improvements", improvements.length ? improvements.map(renderScanFinding) : [el("p", { class: "empty", text: noFindingsMessage(scan) })]),
-    resultsReady && questions.length ? scanSection("Next: research an AI answer", [
-      el("p", { class: "help-text", text: "Choose a buyer question to see whether your brand appears in an AI answer. Selecting one prepares the form; it does not start research." }),
-      ...questions.map(renderScanQuestion),
+    scanSection("Scan-based fixes", renderScanActions(scan, actions)),
+    resultsReady && investigations.length ? scanSection("Untested buyer visibility tests", [
+      el("p", { class: "help-text", text: "These questions check whether your brand appears in AI answers. Selecting one prepares the form; it does not start research." }),
+      ...investigations.map(renderScanQuestion),
     ]) : null,
     scanDetails("Technical evidence and scan coverage", [
       sourceUrl ? el("a", { class: "source-link", href: sourceUrl, target: "_blank", rel: "noreferrer", text: scan.url }) : null,
       ...warnings.map((warning) => el("p", { class: "help-text", text: text(warning, "unknown warning") })),
+      observedStrengthDetails(recommendations) || observedStrengthDetails(scan),
       ...observations.map(renderScanFinding),
+      improvements.length ? scanDetails("Raw recorded findings", improvements.map(renderScanFinding)) : null,
       scanDetails("Page facts", pages.length ? pages.map(renderScanPage) : [el("p", { class: "empty", text: "No page facts saved." })]),
       resources.length ? scanDetails("Discovered resources", resources.map((resource) => el("p", { text: formatStructuredValue(resource, "unknown") }))) : null,
       roles.length ? scanDetails("Deterministic checks", roles.map((role) => el("p", { text: `${text(role.role, "Role")} · ${text(role.status, "unknown")}: ${text(role.summary, "unknown")}` }))) : null,
