@@ -85,9 +85,11 @@ class MissionRunner:
             self.run_mission(mission_id)
         except MissionStopped as stop:
             self.store.finish_mission(mission_id, stop.status, stop.reason, None)
-        except Exception:  # pragma: no cover - surfaced through API state.
+        except Exception as exc:  # pragma: no cover - surfaced through API state.
             self.store.add_event(mission_id, "Coordinator", "Mission failed before completion.", "error")
-            self.store.finish_mission(mission_id, "failed", "error", "mission_failed")
+            message = str(exc)
+            safe_error = message if message.startswith(("NVIDIA Chat API ", "NVIDIA response ", "NVIDIA request exceeded", "NVIDIA API key is not configured")) else "mission_failed"
+            self.store.finish_mission(mission_id, "failed", "error", safe_error)
 
     def check_admission(self, mission: dict[str, Any], reserve_usd: float, calls: int = 1) -> None:
         ok, reason = self.store.reserve_budget_if_available(mission["id"], calls, reserve_usd, {"queued", "running"})
@@ -737,7 +739,7 @@ class MissionRunner:
         docs = []
         for doc in baseline_docs:
             next_doc = dict(doc)
-            if not changed and url_matches_domain(next_doc.get("url", ""), project["domain"]):
+            if not changed and not str(next_doc.get("id", "")).endswith(":summary") and url_matches_domain(next_doc.get("url", ""), project["domain"]):
                 next_doc["text"] = candidate
                 next_doc["kind"] = "owned"
                 changed = True

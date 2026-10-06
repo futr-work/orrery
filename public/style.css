@@ -1054,6 +1054,16 @@ button.list-item,
 
 .recommendation-dl dd {
   margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.recommendation-dl dd .source-link {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .recommendation-question {

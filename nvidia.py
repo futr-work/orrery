@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-NVIDIA_MODEL_NAME = "moonshotai/kimi-k3"
+NVIDIA_MODEL_NAME = "z-ai/glm-5.3-flash"
 NVIDIA_CHAT_COMPLETIONS_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 NVIDIA_MAX_INPUT_BYTES = 12_000
 NVIDIA_MAX_OUTPUT_TOKENS = 4096
@@ -187,6 +187,8 @@ class NvidiaChatProvider:
         except urllib.error.URLError as exc:
             reason = exc.reason.__class__.__name__ if hasattr(exc, "reason") else "transport_error"
             raise RuntimeError(f"NVIDIA Chat API request failed: {reason}") from exc
+        except TimeoutError as exc:
+            raise RuntimeError("NVIDIA Chat API request timed out before a response was saved") from exc
         return json.loads(body.decode("utf-8"))
 
 
