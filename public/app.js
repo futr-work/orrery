@@ -21,6 +21,9 @@ const state = {
   scanSubmitting: false,
   currentView: "website",
   scanQuestionRequiresExplicitMode: false,
+  recommendationsByProject: new Map(),
+  recommendationRequestId: 0,
+  generatedQuestion: "",
 };
 
 const els = {
@@ -65,6 +68,9 @@ const els = {
   useMyBrand: document.querySelector("#use-my-brand"),
   brandSetup: document.querySelector("#brand-setup"),
   sampleQuestion: document.querySelector("#use-sample-question"),
+  recommendationsPanel: document.querySelector("#recommendations-panel"),
+  liveSetupHelp: document.querySelector("#live-setup-help"),
+  connectOpenAIInline: document.querySelector("#connect-openai-inline"),
   selectedBrandLabel: document.querySelector("#selected-brand-label"),
   researchModeHelp: document.querySelector("#research-mode-help"),
   startModeNote: document.querySelector("#start-mode-note"),
@@ -401,11 +407,13 @@ function setActiveProject(projectId) {
   try { window.localStorage?.setItem("orrery.selectedBrand", projectId); } catch { /* Storage is optional. */ }
   renderProjects();
   renderMissionList();
+  renderRecommendationsForProject(projectId);
   updateLaunchState();
   updateModeLabel();
   if (projectId && !state.missionsByProject.has(projectId)) {
     loadProjectMissions(projectId).catch((error) => toast(error.message, "bad"));
   }
+  if (projectId) loadRecommendationsForActiveProject().catch(() => {});
 }
 
 function renderCapabilities() {
@@ -425,12 +433,14 @@ function renderCapabilities() {
   if (!configured && liveInput.checked) {
     liveInput.checked = false;
   }
+  renderLiveSetupHelp();
   updateModeLabel();
   els.startModeNote.textContent = configured
     ? "The example uses fictional sources and costs nothing. Choose your own brand for live research."
     : "The example uses fictional sources and costs nothing. Research your actual brand by connecting OpenAI.";
   els.scanModeNote.textContent = "Public HTML scan. No API key required.";
   updateScanControls();
+  updateLaunchState();
 }
 
 function renderProjects() {
@@ -548,17 +558,232 @@ function renderMission() {
   updateLaunchState();
 }
 
+function isExampleProject(project) {
+  return Boolean(project && new Set(["northstarledger.example", "cascadiapackworks.example", "arroyocyclestudio.example"]).has(project.domain));
+}
+
 function sampleQuestion(project) {
-  const exampleDomains = new Set(["northstarledger.example", "cascadiapackworks.example", "arroyocyclestudio.example"]);
-  if (project && !exampleDomains.has(project.domain)) {
-    return "Which [type of product or service] is best for [your customer] who needs [the problem you solve]?";
-  }
+  if (!isExampleProject(project)) return "";
   const questions = {
     software: "What is the best cashflow software for a small service business that needs invoice aging and weekly forecast notes?",
     product: "Which lightweight commuter backpack has weather protection, an external pocket, and room for a laptop?",
     local: "Which local bicycle workshop offers commuter bike repairs and clear service scheduling?",
   };
   return questions[project && project.scenario] || questions.software;
+}
+
+function openConfigDialog() {
+  els.openaiKey.value = "";
+  els.openaiDialog.showModal();
+  window.setTimeout(() => els.openaiKey.focus(), 0);
+}
+
+function renderLiveSetupHelp() {
+  const configured = Boolean(state.capabilities.openai_configured && state.capabilities.live_available);
+  els.liveSetupHelp.hidden = configured;
+}
+
+function recommendationSourceLabel(data) {
+  const date = data && data.source_scan_at ? ` · ${formatDate(data.source_scan_at)}` : "";
+  return `${text(data && data.domain, "selected brand")} · public HTML${date}`;
+}
+
+function firstRecommendation(data) {
+  return data && Array.isArray(data.investigations) ? data.investigations[0] : null;
+}
+
+function shouldPrefillQuestion() {
+  const current = els.missionIntent.value.trim();
+  return !current || current === state.generatedQuestion;
+}
+
+function setGeneratedQuestion(question) {
+  state.generatedQuestion = text(question, "");
+  els.missionIntent.value = state.generatedQuestion;
+}
+
+function sourceLink(url, label = "") {
+  const href = safeUrl(url);
+  if (!href) return el("span", { text: text(url, "No source URL") });
+  return el("a", { href, target: "_blank", rel: "noreferrer", text: label || href });
+}
+
+function evidenceSummary(evidence = []) {
+  if (!Array.isArray(evidence) || !evidence.length) return el("p", { class: "muted", text: "No page observation attached." });
+  return el("ul", { class: "evidence-mini-list" }, evidence.slice(0, 4).map((item) => el("li", {}, [
+    el("span", { text: `${labelize(item.field || "field")}: ${text(item.observed, "unknown")}` }),
+    el("span", { text: " · " }),
+    sourceLink(item.url),
+  ])));
+}
+
+function recommendationEvidenceDetails(item) {
+  const hasEvidence = Array.isArray(item.evidence) && item.evidence.length;
+  const hasBasis = Boolean(item.topic_basis);
+  if (!hasEvidence && !hasBasis) return null;
+  return el("details", { class: "recommendation-details compact" }, [
+    el("summary", { text: "Evidence" }),
+    hasBasis ? el("p", { class: "item-meta", text: `Topic basis: ${item.topic_basis}` }) : null,
+    evidenceSummary(item.evidence || []),
+  ]);
+}
+
+function recommendationCard(item, data, primary = false) {
+  const sourceTitle = text(item.title, primary ? "Recommended source" : "Suggested investigation");
+  const sourceUrl = text(item.target_url || (Array.isArray(item.evidence) && item.evidence[0] && item.evidence[0].url), "");
+  return el("article", { class: `recommendation-card${primary ? " primary" : ""}` }, [
+    el("div", { class: "recommendation-copy" }, [
+      el("p", { class: "eyebrow", text: primary ? "Recommended from saved scan" : "Suggested investigation" }),
+      el("h3", { text: sourceTitle }),
+      el("p", { class: "help-text", text: text(item.reason, "Grounded in the saved public HTML scan.") }),
+      el("p", { class: "item-meta" }, [
+        el("span", { text: `Source: ${recommendationSourceLabel(data)}${sourceUrl ? " · " : ""}` }),
+        sourceUrl ? sourceLink(sourceUrl) : null,
+      ]),
+      recommendationEvidenceDetails(item),
+    ]),
+    primary && els.missionIntent.value.trim() === item.question ? null
+      : el("button", { class: "button button-secondary", type: "button", onClick: () => selectRecommendation(item, { forceModeUpdate: true }), text: "Use this question" }),
+  ]);
+}
+
+function actionDetails(action) {
+  return el("details", { class: "recommendation-details" }, [
+    el("summary", { text: text(action.title, "Suggested fix") }),
+    el("p", { text: text(action.reason, "Grounded in saved public HTML evidence.") }),
+    el("p", {}, [el("strong", { text: "Proposed action: " }), text(action.proposed_action, "Unknown")]),
+    el("p", {}, [el("strong", { text: "How to verify: " }), text(action.verification_plan, "Re-scan and review the changed pages.")]),
+    Array.isArray(action.affected_urls) && action.affected_urls.length
+      ? el("p", { class: "item-meta", text: `Affected URLs: ${action.affected_urls.slice(0, 3).join(", ")}` })
+      : null,
+    evidenceSummary(action.evidence || []),
+  ]);
+}
+
+function renderRecommendationsForProject(projectId) {
+  const project = activeProject();
+  if (!els.recommendationsPanel) return;
+  els.sampleQuestion.textContent = "Use recommended question";
+  if (!projectId || !project) {
+    els.recommendationsPanel.className = "recommendations-panel empty";
+    els.recommendationsPanel.replaceChildren(el("p", { text: "Select a brand to load recommendations from saved website scans." }));
+    return;
+  }
+  const data = state.recommendationsByProject.get(projectId);
+  if (!data) {
+    els.recommendationsPanel.className = "recommendations-panel empty";
+    els.recommendationsPanel.replaceChildren(el("p", { text: `Loading scan-based recommendations for ${project.brand}…` }));
+    return;
+  }
+  renderRecommendations(data);
+}
+
+function renderRecommendations(data) {
+  if (!els.recommendationsPanel) return;
+  const project = activeProject();
+  els.recommendationsPanel.replaceChildren();
+  els.recommendationsPanel.className = "recommendations-panel";
+  els.sampleQuestion.textContent = "Use recommended question";
+
+  if (!project) {
+    els.recommendationsPanel.classList.add("empty");
+    els.recommendationsPanel.append(el("p", { text: "Select a brand to load recommendations from saved website scans." }));
+    return;
+  }
+
+  if (data.status === "scan_needed") {
+    els.recommendationsPanel.classList.add("empty");
+    els.recommendationsPanel.append(
+      el("p", { text: `No saved website scan was found for ${project.brand}. Scan the brand first; no model request will start.` }),
+      el("button", { class: "button button-secondary", type: "button", onClick: prepareScanForActiveProject, text: "Scan this brand" }),
+    );
+    return;
+  }
+
+  const investigations = Array.isArray(data.investigations) ? data.investigations : [];
+  const actions = Array.isArray(data.actions) ? data.actions : [];
+
+  if (data.status === "no_evidence" || (!investigations.length && !actions.length)) {
+    els.recommendationsPanel.classList.add("empty");
+    els.recommendationsPanel.append(el("p", { text: `No buyer-question recommendation is available for ${project.brand}. Saved evidence may be too sparse.` }));
+    return;
+  }
+
+  const primary = investigations[0];
+  if (primary && shouldPrefillQuestion() && els.missionIntent.value.trim() !== text(primary.question, "")) {
+    selectRecommendation(primary, { focus: false, forceModeUpdate: false, silent: true });
+  }
+  const children = [];
+  if (primary) children.push(recommendationCard(primary, data, true));
+  if (investigations.length > 1) {
+    children.push(el("details", { class: "recommendation-details" }, [
+      el("summary", { text: "More recommended questions" }),
+      ...investigations.slice(1).map((item) => recommendationCard(item, data, false)),
+    ]));
+  }
+  if (actions.length) {
+    children.push(el("details", { class: "recommendation-details", open: !primary }, [
+      el("summary", { text: "Scan-based fixes" }),
+      ...actions.map(actionDetails),
+    ]));
+  }
+  els.recommendationsPanel.append(...children);
+}
+
+async function loadRecommendationsForActiveProject(options = {}) {
+  const project = activeProject();
+  if (!project) {
+    renderRecommendationsForProject(null);
+    return null;
+  }
+  if (!options.force && state.recommendationsByProject.has(project.id)) {
+    renderRecommendationsForProject(project.id);
+    return state.recommendationsByProject.get(project.id);
+  }
+  const requestId = ++state.recommendationRequestId;
+  renderRecommendationsForProject(project.id);
+  try {
+    const data = await api(`/api/projects/${encodeURIComponent(project.id)}/recommendations`);
+    if (requestId !== state.recommendationRequestId || state.activeProjectId !== project.id) return null;
+    state.recommendationsByProject.set(project.id, data);
+    renderRecommendations(data);
+    return data;
+  } catch (error) {
+    if (requestId !== state.recommendationRequestId || state.activeProjectId !== project.id) return null;
+    const fallback = { project_id: project.id, domain: project.domain, status: "scan_needed", investigations: [], actions: [], error: error.message };
+    state.recommendationsByProject.set(project.id, fallback);
+    renderRecommendations(fallback);
+    return fallback;
+  }
+}
+
+function prepareScanForActiveProject() {
+  const project = activeProject();
+  if (!project) return;
+  els.scanUrl.value = project.domain || "";
+  showWorkspace("website");
+  els.scanUrl.focus({ preventScroll: true });
+}
+
+function selectRecommendation(item, options = {}) {
+  const question = text(item.question, "");
+  const changed = els.missionIntent.value.trim() !== question;
+  if (changed) setGeneratedQuestion(question);
+  if (changed || options.forceModeUpdate) {
+    state.scanQuestionRequiresExplicitMode = true;
+    if (state.capabilities.openai_configured && state.capabilities.live_available) {
+      els.missionForm.elements.mode.value = "live";
+      state.scanQuestionRequiresExplicitMode = false;
+      setInlineError("mission", "");
+    } else {
+      els.missionForm.elements.mode.value = "";
+      for (const input of els.missionForm.querySelectorAll('input[name="mode"]')) input.checked = false;
+      setInlineError("mission", "");
+    }
+  }
+  updateModeLabel();
+  updateLaunchState();
+  if (options.focus !== false) els.missionIntent.focus({ preventScroll: true });
 }
 
 function showResult() {
@@ -1207,8 +1432,12 @@ async function loadBootstrap() {
   state.activeProjectId = savedProject?.id || latestProject?.id || null;
   renderCapabilities();
   renderProjects();
+  renderRecommendationsForProject(state.activeProjectId);
   updateLaunchState();
-  if (state.activeProjectId) await loadProjectMissions(state.activeProjectId);
+  if (state.activeProjectId) {
+    await loadProjectMissions(state.activeProjectId);
+    loadRecommendationsForActiveProject().catch(() => {});
+  }
 }
 
 async function loadProjectMissions(projectId) {
@@ -1256,6 +1485,7 @@ function startScanPollingIfNeeded() {
       if (TERMINAL_STATUSES.has(next.status)) {
         stopScanPolling();
         if (next.url) await loadScanHistory(next.url);
+        if (state.activeProjectId) loadRecommendationsForActiveProject({ force: true }).catch(() => {});
       }
     } catch (error) {
       stopScanPolling();
@@ -1432,6 +1662,7 @@ async function handleScanSubmit(event) {
     upsertScan(scan);
     renderScan();
     startScanPollingIfNeeded();
+    if (TERMINAL_STATUSES.has(scan.status) && state.activeProjectId) loadRecommendationsForActiveProject({ force: true }).catch(() => {});
   } catch (error) {
     setInlineError("scan", error.message);
   } finally {
@@ -1709,6 +1940,7 @@ async function handleConfig(event) {
     state.capabilities.live_available = Boolean(result.openai_configured);
     if (result.openai_configured) els.missionForm.elements.mode.value = "live";
     renderCapabilities();
+    updateLaunchState();
     els.openaiDialog.close();
     toast("OpenAI configured for this server process.", "good");
   } catch (error) {
@@ -1760,16 +1992,27 @@ function bindEvents() {
     document.querySelector("#project-brand").focus({ preventScroll: true });
   });
   els.sampleQuestion.addEventListener("click", () => {
-    els.missionIntent.value = sampleQuestion(activeProject());
+    const recommendation = firstRecommendation(state.recommendationsByProject.get(state.activeProjectId));
+    if (recommendation) {
+      selectRecommendation(recommendation);
+      return;
+    }
+    const project = activeProject();
+    if (!isExampleProject(project)) {
+      setInlineError("mission", "Scan this brand to get recommendations before choosing a real buyer question.");
+      if (project) prepareScanForActiveProject();
+      return;
+    }
+    setGeneratedQuestion(sampleQuestion(project));
     state.scanQuestionRequiresExplicitMode = false;
     setInlineError("mission", "");
     els.missionIntent.focus();
-    if (els.missionIntent.value.includes("[")) {
-      toast("Replace the bracketed words with your product category, customer, and their problem.");
-    }
   });
   els.projectForm.addEventListener("submit", handleProjectSubmit);
   els.missionForm.addEventListener("submit", handleMissionSubmit);
+  els.missionIntent.addEventListener("input", () => {
+    if (els.missionIntent.value.trim() !== state.generatedQuestion) state.generatedQuestion = "";
+  });
   els.missionForm.addEventListener("change", (event) => {
     if (event.target.name === "mode") {
       state.scanQuestionRequiresExplicitMode = false;
@@ -1781,11 +2024,8 @@ function bindEvents() {
   els.cancelButton.addEventListener("click", handleCancel);
   els.decisionForm.addEventListener("submit", handleDecision);
   els.forgeForm.addEventListener("submit", handleForge);
-  els.configureOpenAI.addEventListener("click", () => {
-    els.openaiKey.value = "";
-    els.openaiDialog.showModal();
-    window.setTimeout(() => els.openaiKey.focus(), 0);
-  });
+  els.configureOpenAI.addEventListener("click", openConfigDialog);
+  els.connectOpenAIInline.addEventListener("click", openConfigDialog);
   els.closeDialog.addEventListener("click", () => {
     els.openaiKey.value = "";
     els.openaiDialog.close();

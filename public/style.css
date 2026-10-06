@@ -1015,6 +1015,73 @@ button.list-item,
   white-space: nowrap;
 }
 
+.recommendations-panel {
+  display: grid;
+  gap: 10px;
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--border);
+}
+
+.recommendations-panel.empty {
+  color: var(--secondary);
+}
+
+.recommendation-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.recommendation-card h3 {
+  margin: 2px 0 4px;
+  font-size: 16px;
+}
+
+.recommendation-question {
+  margin: 0 0 6px;
+  color: var(--text);
+}
+
+.recommendation-details {
+  border-bottom: 1px solid var(--border);
+}
+
+.recommendation-details > summary {
+  min-height: 44px;
+}
+
+.evidence-mini-list {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--secondary);
+}
+
+.live-setup-help {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-control);
+  background: var(--warning-bg);
+  color: var(--text);
+  padding: 10px 12px;
+}
+
+.live-setup-help[hidden] {
+  display: none !important;
+}
+
+.live-setup-help .button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .status-panel,
 .task-grid {
   min-width: 0;

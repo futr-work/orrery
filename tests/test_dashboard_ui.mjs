@@ -77,8 +77,8 @@ class FakeNode {
     return clone;
   }
   reset() {}
-  showModal() {}
-  close() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   scrollIntoView() {}
 
   setAttribute(key, value) {
@@ -146,7 +146,7 @@ function createDocument() {
     "mission-form", "mission-intent", "launch-button", "mission-list", "project-list", "result-summary", "source-list",
     "health-pill", "capability-pill", "configure-openai", "live-mode-option", "mode-label", "research-mode-help", "start-mode-note", "scan-mode-note",
     "project-form", "project-name", "project-brand", "project-domain", "project-scenario", "project-select", "reports-project-select", "brand-setup", "edit-brand", "cancel-brand-edit", "save-brand",
-    "try-example", "use-my-brand", "use-sample-question", "selected-brand-label", "cancel-button", "inspection-panel",
+    "try-example", "use-my-brand", "use-sample-question", "recommendations-panel", "live-setup-help", "connect-openai-inline", "selected-brand-label", "cancel-button", "inspection-panel",
     "decision-form", "decision-status", "decision-note", "forge-form", "forge-finding", "forge-candidate", "forge-result",
     "export-markdown", "export-json", "task-map", "answer-list", "finding-list", "run-details", "inspector", "evidence-grid", "passage-test",
     "crawl-mode-full", "crawl-mode-sample", "scan-max-pages", "scan-max-requests", "scan-max-seconds", "max-calls", "max-seconds", "max-cost", "toast",
@@ -198,7 +198,7 @@ function loadApp(fetchImpl) {
     window: { setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {} },
   };
   context.globalThis = context;
-  const expose = `\nglobalThis.__app = {\n    state, els,\n    showWorkspace: typeof showWorkspace === "undefined" ? undefined : showWorkspace,\n    handleScanSubmit: typeof handleScanSubmit === "undefined" ? undefined : handleScanSubmit,\n    handleMissionSubmit: typeof handleMissionSubmit === "undefined" ? undefined : handleMissionSubmit,\n    useScanQuestion: typeof useScanQuestion === "undefined" ? undefined : useScanQuestion,\n    loadScan: typeof loadScan === "undefined" ? undefined : loadScan,\n    loadMission: typeof loadMission === "undefined" ? undefined : loadMission,\n    renderScanResult: typeof renderScanResult === "undefined" ? undefined : renderScanResult,\n    renderMission: typeof renderMission === "undefined" ? undefined : renderMission,\n    renderSources: typeof renderSources === "undefined" ? undefined : renderSources,\n    renderProjects: typeof renderProjects === "undefined" ? undefined : renderProjects,\n    setActiveProject: typeof setActiveProject === "undefined" ? undefined : setActiveProject,\n    renderCapabilities: typeof renderCapabilities === "undefined" ? undefined : renderCapabilities,\n    renderScanFinding: typeof renderScanFinding === "undefined" ? undefined : renderScanFinding,\n    inspectAnswer: typeof inspectAnswer === "undefined" ? undefined : inspectAnswer,\n    inspectSource: typeof inspectSource === "undefined" ? undefined : inspectSource,\n    inspectFinding: typeof inspectFinding === "undefined" ? undefined : inspectFinding,\n    preparePassageTest: typeof preparePassageTest === "undefined" ? undefined : preparePassageTest,\n    applyCrawlModeDefaults: typeof applyCrawlModeDefaults === "undefined" ? undefined : applyCrawlModeDefaults\n  };\n`;
+  const expose = `\nglobalThis.__app = {\n    state, els,\n    showWorkspace: typeof showWorkspace === "undefined" ? undefined : showWorkspace,\n    handleScanSubmit: typeof handleScanSubmit === "undefined" ? undefined : handleScanSubmit,\n    handleMissionSubmit: typeof handleMissionSubmit === "undefined" ? undefined : handleMissionSubmit,\n    useScanQuestion: typeof useScanQuestion === "undefined" ? undefined : useScanQuestion,\n    loadScan: typeof loadScan === "undefined" ? undefined : loadScan,\n    loadMission: typeof loadMission === "undefined" ? undefined : loadMission,\n    renderScanResult: typeof renderScanResult === "undefined" ? undefined : renderScanResult,\n    renderMission: typeof renderMission === "undefined" ? undefined : renderMission,\n    renderSources: typeof renderSources === "undefined" ? undefined : renderSources,\n    renderProjects: typeof renderProjects === "undefined" ? undefined : renderProjects,\n    setActiveProject: typeof setActiveProject === "undefined" ? undefined : setActiveProject,\n    renderCapabilities: typeof renderCapabilities === "undefined" ? undefined : renderCapabilities,\n    renderScanFinding: typeof renderScanFinding === "undefined" ? undefined : renderScanFinding,\n    inspectAnswer: typeof inspectAnswer === "undefined" ? undefined : inspectAnswer,\n    inspectSource: typeof inspectSource === "undefined" ? undefined : inspectSource,\n    inspectFinding: typeof inspectFinding === "undefined" ? undefined : inspectFinding,\n    preparePassageTest: typeof preparePassageTest === "undefined" ? undefined : preparePassageTest,\n    applyCrawlModeDefaults: typeof applyCrawlModeDefaults === "undefined" ? undefined : applyCrawlModeDefaults,\n    loadRecommendationsForActiveProject: typeof loadRecommendationsForActiveProject === "undefined" ? undefined : loadRecommendationsForActiveProject,\n    renderRecommendations: typeof renderRecommendations === "undefined" ? undefined : renderRecommendations,\n    selectRecommendation: typeof selectRecommendation === "undefined" ? undefined : selectRecommendation,\n    sampleQuestion: typeof sampleQuestion === "undefined" ? undefined : sampleQuestion,\n    bindEvents: typeof bindEvents === "undefined" ? undefined : bindEvents\n  };\n`;
   vm.runInNewContext(appSource.replace(/\ninit\(\);\s*$/, expose), context, { filename: "public/app.js" });
   context.__app.state.csrfToken = "csrf-test";
   context.__app.document = document;
@@ -601,6 +601,241 @@ await test("no-key manual query cannot post until demo is explicitly chosen", as
 
   assert.equal(calls.some((call) => call.url === "/api/missions"), false);
   assert.match(app.document.querySelector("[data-error-for='mission-intent']").textContent, /choose demo|connect openai|live research/i);
+});
+
+
+await test("recommendations use real scan questions without bracket templates", async () => {
+  const app = loadApp(async () => jsonResponse({}));
+  requireFunction(app, "renderRecommendations");
+  requireFunction(app, "sampleQuestion");
+  app.state.projects = [{ id: "proj_quote", brand: "QuoteOtter", domain: "quoteotter.com", scenario: "software" }];
+  app.state.activeProjectId = "proj_quote";
+  app.els.missionIntent.value = "";
+
+  app.renderRecommendations({
+    project_id: "proj_quote",
+    domain: "quoteotter.com",
+    status: "ready",
+    evidence_mode: "public-html",
+    source_scan_id: "scan_40",
+    source_scan_at: "2026-10-05T12:00:00Z",
+    investigations: [{
+      id: "inv_moving",
+      title: "Moving insurance buyers",
+      question: "Which moving insurance option best protects a customer comparing QuoteOtter coverage?",
+      reason: "The saved scan found a moving-insurance H1 and title.",
+      target_url: "https://quoteotter.com/moving-insurance",
+      topic_basis: "H1: Moving insurance",
+      evidence: [{ field: "h1", url: "https://quoteotter.com/moving-insurance", observed: "Moving insurance" }],
+    }],
+    actions: [],
+  });
+
+  assert.equal(app.els.missionIntent.value, "Which moving insurance option best protects a customer comparing QuoteOtter coverage?");
+  assert.doesNotMatch(app.els.missionIntent.value, /\[/);
+  assert.match(app.els.recommendationsPanel.allText(), /quoteotter\.com/i);
+  assert.doesNotMatch(app.sampleQuestion(app.state.projects[0]), /\[/);
+});
+
+await test("recommendation prefill preserves manual buyer question edits", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.state.projects = [{ id: "proj_manual_rec", brand: "Acme", domain: "acme.example", scenario: "software" }];
+  app.state.activeProjectId = "proj_manual_rec";
+  app.els.missionIntent.value = "Manual question I already wrote";
+  app.state.generatedQuestion = "Earlier generated question";
+
+  app.renderRecommendations({
+    project_id: "proj_manual_rec",
+    domain: "acme.example",
+    status: "ready",
+    investigations: [{ id: "inv_1", question: "Generated recommendation", title: "Generated", reason: "Evidence", evidence: [] }],
+    actions: [],
+  });
+
+  assert.equal(app.els.missionIntent.value, "Manual question I already wrote");
+});
+
+await test("stale recommendation responses are ignored after brand changes", async () => {
+  let resolveFirst;
+  const first = new Promise((resolve) => { resolveFirst = resolve; });
+  const app = loadApp(async (url) => {
+    if (url.includes("proj_a/recommendations")) return first;
+    if (url.includes("proj_b/recommendations")) return jsonResponse({
+      project_id: "proj_b",
+      domain: "bravo.example",
+      status: "ready",
+      investigations: [{ id: "inv_b", question: "What plumbing proof does Bravo show?", title: "Bravo plumbing", reason: "Saved H1", evidence: [] }],
+      actions: [],
+    });
+    return jsonResponse([]);
+  });
+  app.state.projects = [
+    { id: "proj_a", brand: "Acme", domain: "acme.example", scenario: "software" },
+    { id: "proj_b", brand: "Bravo", domain: "bravo.example", scenario: "local" },
+  ];
+  app.state.missionsByProject.set("proj_a", []);
+  app.state.missionsByProject.set("proj_b", []);
+
+  app.setActiveProject("proj_a");
+  app.setActiveProject("proj_b");
+  await Promise.resolve();
+  resolveFirst(jsonResponse({
+    project_id: "proj_a",
+    domain: "acme.example",
+    status: "ready",
+    investigations: [{ id: "inv_a", question: "What moving proof does Acme show?", title: "Acme moving", reason: "Saved H1", evidence: [] }],
+    actions: [],
+  }));
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.match(app.els.recommendationsPanel.allText(), /Bravo|bravo\.example|plumbing/i);
+  assert.doesNotMatch(app.els.recommendationsPanel.allText(), /Acme moving|acme\.example/i);
+});
+
+
+
+await test("real brand recommendation button scans instead of using canned fallback", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.state.projects = [{ id: "proj_real_no_rec", brand: "QuoteOtter", domain: "quoteotter.com", scenario: "software" }];
+  app.state.activeProjectId = "proj_real_no_rec";
+  app.bindEvents();
+
+  app.els.sampleQuestion.events.click();
+
+  assert.equal(app.els.scanUrl.value, "quoteotter.com");
+  assert.equal(app.document.querySelector("#view-website").hidden, false);
+  assert.equal(app.els.missionIntent.value, "");
+  assert.match(app.document.querySelector("[data-error-for='mission-intent']").textContent, /scan this brand/i);
+  assert.equal(app.sampleQuestion(app.state.projects[0]), "");
+});
+
+await test("fictional demo projects can still use canned sample questions", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.state.projects = [{ id: "proj_demo_sample", brand: "Northstar Ledger", domain: "northstarledger.example", scenario: "software" }];
+  app.state.activeProjectId = "proj_demo_sample";
+  app.bindEvents();
+
+  app.els.sampleQuestion.events.click();
+
+  assert.match(app.els.missionIntent.value, /cashflow software/i);
+  assert.doesNotMatch(app.els.missionIntent.value, /\[/);
+});
+
+await test("primary recommendation stays compact and shows exact target URL", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.state.projects = [{ id: "proj_source", brand: "QuoteOtter", domain: "quoteotter.com", scenario: "software" }];
+  app.state.activeProjectId = "proj_source";
+  const question = "Which moving insurance option best protects a customer comparing QuoteOtter coverage?";
+
+  app.renderRecommendations({
+    project_id: "proj_source",
+    domain: "quoteotter.com",
+    status: "ready",
+    investigations: [{
+      id: "inv_source",
+      title: "Moving insurance page",
+      question,
+      reason: "The saved scan found a moving insurance H1.",
+      target_url: "https://quoteotter.com/moving-insurance",
+      topic_basis: "H1: Moving insurance",
+      evidence: [{ field: "h1", url: "https://quoteotter.com/moving-insurance", observed: "Moving insurance" }],
+    }],
+    actions: [],
+  });
+
+  const panelText = app.els.recommendationsPanel.allText();
+  assert.match(panelText, /Moving insurance page/);
+  assert.match(panelText, /saved scan found/i);
+  assert.match(panelText, /https:\/\/quoteotter\.com\/moving-insurance/);
+  assert.doesNotMatch(panelText, new RegExp(question.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+});
+
+await test("recommendations render scan fixes even when no investigation exists", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.state.projects = [{ id: "proj_actions", brand: "Acme", domain: "acme.example", scenario: "software" }];
+  app.state.activeProjectId = "proj_actions";
+
+  app.renderRecommendations({
+    project_id: "proj_actions",
+    domain: "acme.example",
+    status: "ready",
+    investigations: [],
+    actions: [{
+      id: "action_1",
+      title: "Add comparison proof",
+      reason: "The saved scan found unsupported claims.",
+      proposed_action: "Add a short customer comparison.",
+      verification_plan: "Re-scan the page.",
+      affected_urls: ["https://acme.example/"],
+      evidence: [{ field: "title", url: "https://acme.example/", observed: "Best option" }],
+    }],
+  });
+
+  const panelText = app.els.recommendationsPanel.allText();
+  assert.match(panelText, /Scan-based fixes/);
+  assert.match(panelText, /Add comparison proof/);
+  assert.doesNotMatch(panelText, /No buyer-question recommendation/);
+});
+
+await test("cached recommendation rerender does not clear explicit demo for same question", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  installModeRadios(app, "sandbox");
+  app.state.projects = [{ id: "proj_same", brand: "Acme", domain: "acme.example", scenario: "software" }];
+  app.state.activeProjectId = "proj_same";
+  app.state.capabilities = { openai_configured: false, live_available: false };
+  const question = "Which insurance proof does Acme show?";
+  app.els.missionIntent.value = question;
+  app.state.generatedQuestion = question;
+
+  app.renderRecommendations({
+    project_id: "proj_same",
+    domain: "acme.example",
+    status: "ready",
+    investigations: [{ id: "inv_same", title: "Insurance proof", question, reason: "Saved H1", evidence: [] }],
+    actions: [],
+  });
+
+  assert.equal(app.els.missionForm.elements.mode.value, "sandbox");
+  assert.equal(app.document.querySelector("[data-error-for='mission-intent']").textContent, "");
+});
+
+await test("missing-key live setup is adjacent and opens the OpenAI dialog", () => {
+  assert.match(html, /id=["']live-setup-help["']/);
+  assert.match(html, /id=["']connect-openai-inline["']/);
+  const app = loadApp(async () => jsonResponse({}));
+  app.state.capabilities = { openai_configured: false, live_available: false };
+
+  app.renderCapabilities();
+  assert.equal(app.els.liveSetupHelp.hidden, false);
+  app.bindEvents();
+  app.els.connectOpenAIInline.events.click();
+  assert.equal(app.els.openaiDialog.open, true);
+});
+
+await test("selecting a real recommendation never auto-posts and chooses live only when configured", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null });
+    if (url === "/api/missions") return jsonResponse({ id: "mission_bad" });
+    return jsonResponse([]);
+  });
+  app.state.projects = [{ id: "proj_live_rec", brand: "QuoteOtter", domain: "quoteotter.com", scenario: "software" }];
+  app.state.activeProjectId = "proj_live_rec";
+  installModeRadios(app, "sandbox");
+  app.state.capabilities = { openai_configured: false, live_available: false };
+
+  app.selectRecommendation({ id: "inv_1", question: "Which moving insurance option cites QuoteOtter?", title: "Moving insurance" });
+  assert.equal(app.els.missionForm.elements.mode.value, "");
+  assert.equal(app.document.querySelector("[data-error-for='mission-intent']").hidden, true, "choosing a question is not a failed research request");
+  app.renderCapabilities();
+  assert.equal(app.els.liveSetupHelp.hidden, false, "missing-key guidance stays visible beside Live");
+  assert.equal(calls.some((call) => call.url === "/api/missions"), false);
+
+  app.state.capabilities = { openai_configured: true, live_available: true };
+  app.selectRecommendation({ id: "inv_2", question: "Which plumbing insurance page explains QuoteOtter?", title: "Plumbing" });
+  assert.equal(app.els.missionForm.elements.mode.value, "live");
+  assert.equal(calls.some((call) => call.url === "/api/missions"), false);
 });
 
 await test("OpenAI key controls are contextual to AI answers", () => {

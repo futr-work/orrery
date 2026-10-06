@@ -198,6 +198,9 @@ await test("using a scan question creates or reuses a project without starting a
     if (url === "/api/projects") {
       return jsonResponse({ id: "proj_new", brand: "Acme", domain: "acme.example", scenario: "software" });
     }
+    if (url === "/api/projects/proj_new/recommendations") {
+      return jsonResponse({ project_id: "proj_new", domain: "acme.example", status: "scan_needed", investigations: [], actions: [] });
+    }
     throw new Error(`unexpected request ${url}`);
   });
   app.state.activeScan = {
@@ -209,7 +212,7 @@ await test("using a scan question creates or reuses a project without starting a
 
   await app.useScanQuestion({ question: "How does Acme help buyers?", evidence_urls: ["https://acme.example/"] });
 
-  assert.deepEqual(calls.map((call) => `${call.method} ${call.url}`), ["POST /api/projects"]);
+  assert.deepEqual(calls.map((call) => `${call.method} ${call.url}`), ["POST /api/projects", "GET /api/projects/proj_new/recommendations"]);
   assert.equal(calls[0].body.brand, "Acme");
   assert.equal(app.els.missionIntent.value, "How does Acme help buyers?", app.els.toast.textContent || "mission intent was not filled");
   assert.equal(app.els.missionForm.elements.mode.value, "live");
@@ -224,7 +227,8 @@ await test("using a scan question creates or reuses a project without starting a
   };
   await app.useScanQuestion({ question: "What proof does Acme show?", evidence_urls: ["https://acme.example/"] });
 
-  assert.equal(calls.length, 0);
+  assert.equal(calls.some((call) => call.url === "/api/missions"), false);
+  assert.equal(calls.every((call) => call.method === "GET" && /recommendations$/.test(call.url)), true);
   assert.equal(app.els.missionIntent.value, "What proof does Acme show?");
   assert.equal(app.state.activeProjectId, "proj_new");
 });

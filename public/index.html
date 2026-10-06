@@ -113,7 +113,7 @@
     <section class="start-panel ai-heading" aria-labelledby="answers-title">
       <h2 id="answers-title">AI answers</h2>
       <span id="start-title" class="sr-only">AI answer workspace</span>
-      <p>Ask a buyer question to see whether your brand is mentioned or cited.</p>
+        <p>Review investigations recommended from your website, then check whether your brand is mentioned or cited.</p>
       <button id="use-my-brand" class="button button-secondary" type="button" hidden>Use my brand</button>
       <details class="demo-details">
         <summary>Try fictional demo</summary>
@@ -178,7 +178,7 @@
           <div class="section-head">
             <div>
               <p id="selected-brand-label" class="eyebrow">Choose a brand</p>
-              <h2>Buyer question</h2>
+              <h2>Recommended question</h2>
             </div>
             <span id="mode-label" class="pill pill-teal">Rehearsal</span>
           </div>
@@ -193,9 +193,12 @@
             aria-describedby="mission-error research-mode-help"
           ></textarea>
           <div class="question-helper">
-            <p class="help-text">Ask about the problem your brand solves. A neutral question shows whether your brand appears naturally.</p>
-            <button id="use-sample-question" class="button button-secondary" type="button">Use a sample question</button>
+            <p class="help-text">Ready recommendations come from saved website scans. Edit if needed before research.</p>
+            <button id="use-sample-question" class="button button-secondary" type="button">Use recommended question</button>
           </div>
+          <section id="recommendations-panel" class="recommendations-panel empty" aria-live="polite">
+            Select a brand to load recommendations from saved website scans.
+          </section>
 
           <div class="mode-grid" role="group" aria-label="Mission mode">
             <label class="mode-option">
@@ -212,6 +215,10 @@
                 <small>Uses the OpenAI API and web search. Connect your API key to enable.</small>
               </span>
             </label>
+          </div>
+          <div id="live-setup-help" class="live-setup-help" hidden>
+            <span>Live research needs an OpenAI API key. Recommendations still work from saved scans.</span>
+            <button id="connect-openai-inline" class="button button-secondary" type="button">Connect OpenAI</button>
           </div>
 
           <p id="research-mode-help" class="help-text"></p>
