@@ -61,9 +61,10 @@ class FutureJoinHandle:
 
 
 class MissionRunner:
-    def __init__(self, store, openai_provider: OpenAIResponsesProvider) -> None:  # type: ignore[no-untyped-def]
+    def __init__(self, store, openai_provider: OpenAIResponsesProvider, nvidia_provider=None) -> None:  # type: ignore[no-untyped-def]
         self.store = store
         self.openai = openai_provider
+        self.nvidia = nvidia_provider
         self.corpus = SandboxCorpus()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="orrery-mission")
         self._futures: dict[str, Future] = {}
@@ -109,6 +110,9 @@ class MissionRunner:
             raise MissionStopped(mission["status"], mission.get("stopping_reason") or "not_admitted")
         self.store.add_event(mission_id, "Coordinator", "Mission admitted with finite call, time, and cost limits.", "state")
         project = mission.get("project_snapshot") or self.store.get_project(mission["project_id"])
+        if mission["mode"] == "nvidia":
+            self.run_nvidia_mission(mission, project)
+            return
 
         coordinator_task = self.store.add_task(
             mission_id,
@@ -249,6 +253,55 @@ class MissionRunner:
         self.store.add_event(mission_id, "Verifier", finding["summary"], "finding")
         final_status = "completed"
         self.store.finish_mission(mission_id, final_status, "completed", None)
+
+    def run_nvidia_mission(self, mission: dict[str, Any], project: dict[str, Any]) -> None:
+        if not self.nvidia or not self.nvidia.configured():
+            raise RuntimeError("NVIDIA API key is not configured")
+        sources = mission.get("sources", [])
+        if not sources:
+            raise RuntimeError("NVIDIA mission requires frozen captured source evidence")
+        self.store.add_event(mission["id"], "Source", f"Using {len(sources)} frozen captures from scan {mission.get('source_scan_id')}; no web search is performed.", "observation")
+
+        def analyze(question: str, label: str) -> dict[str, Any]:
+            self.check_admission(mission, 0.0)
+            task = self.store.add_task(mission["id"], "Content analyst", label, "Frozen public HTML evidence")
+            result = self.nvidia.analyze_evidence(project, question, sources, timeout_seconds=self.store.remaining_seconds(mission["id"], 90.0))
+            self.ensure_not_cancelled(mission["id"])
+            citations = result.get("citations") or []
+            allowed = {source["id"]: source for source in sources}
+            citations = [{**item, "citation_basis": "provided-captured-evidence"} for item in citations
+                         if item.get("id") in allowed and item.get("url") == allowed[item["id"]]["url"]]
+            answer = {"id": new_id("ans"), "query": question, "text": result["text"], "citations": citations,
+                      "engine": "NVIDIA " + str(mission["budget"].get("provider_model", "")), "collection_mode": "captured-source-api",
+                      "collected_at": iso_now(), "brand_present": project["brand"].lower() in result["text"].lower(),
+                      "owned_citation": False, "estimated_usd": 0, "cost_status": "free-prototype-unreconciled", "usage": result.get("usage", {})}
+            answer_id = self.store.add_answer(mission["id"], answer)
+            for proposal in result.get("recommendations", [])[:4]:
+                ids = [source_id for source_id in proposal.get("source_ids", []) if source_id in allowed]
+                if not ids:
+                    continue
+                self.store.add_finding(mission["id"], {"id": new_id("find"), "type": "content-proposal", "title": proposal["title"],
+                    "severity": "medium", "status": "model_proposal", "summary": proposal["reason"],
+                    "proposed_action": proposal["proposed_action"], "verification_plan": proposal["verification_plan"],
+                    "impact_status": "unmeasured", "evidence": [{"answer_id": answer_id, "source_id": source_id, "url": allowed[source_id]["url"], "quote": allowed[source_id]["text"][:360]} for source_id in ids]})
+            self.store.complete_task(mission["id"], task, "Model analysis preserved; proposed changes still require verification.")
+            return answer
+
+        analyze(mission["intent"], "Analyze saved website evidence with NVIDIA")
+        self.ensure_not_cancelled(mission["id"])
+        self.check_admission(mission, 0.0)
+        task = self.store.add_task(mission["id"], "Coordinator", "Choose a bounded NVIDIA follow-up", "Initial model analysis and frozen source evidence")
+        fresh = self.store.get_mission(mission["id"])
+        decision = self.nvidia.coordinate_next_action(fresh, project, fresh["answers"], sources, timeout_seconds=self.store.remaining_seconds(mission["id"], 60.0))
+        self.ensure_not_cancelled(mission["id"])
+        self.store.complete_task(mission["id"], task, str(decision.get("reason") or "Coordinator stopped."))
+        question = normalize_space(str(decision.get("question") or ""))[:500]
+        if decision.get("action") == "answer_followup" and question and not any(term in question.lower() for term in ("http:", "https:", "file:", "localhost", "127.0.0.1")):
+            self.store.add_event(mission["id"], "Coordinator", "Follow-up: " + str(decision.get("reason", "")), "decision")
+            analyze(question, "Follow up on the NVIDIA evidence analysis")
+        else:
+            self.store.add_event(mission["id"], "Coordinator", "Stopped: " + str(decision.get("reason", "")), "decision")
+        self.store.finish_mission(mission["id"], "completed", "completed", None)
 
     def run_live_coordinator(self, mission: dict[str, Any], project: dict[str, Any]) -> dict[str, str]:
         mission_id = mission["id"]
@@ -606,23 +659,25 @@ class MissionRunner:
                 "baseline_brand_present": False,
                 "intervention_brand_present": False,
                 "delta": 0,
-                "mode": "api-controlled" if mission["mode"] == "live" else "rehearsal",
+                "mode": "nvidia-controlled" if mission["mode"] == "nvidia" else "api-controlled" if mission["mode"] == "live" else "rehearsal",
                 "conditions": self._forge_conditions(finding_id, mission["intent"], baseline_docs, candidate_text),
             },
         )
         try:
-            if mission["mode"] == "live":
-                if not self.openai.configured():
-                    raise RuntimeError("live Forge requested without a configured OpenAI API key")
+            if mission["mode"] in {"live", "nvidia"}:
+                provider = self.nvidia if mission["mode"] == "nvidia" else self.openai
+                if not provider or not provider.configured():
+                    raise RuntimeError("Forge requires the selected provider's configured API key")
                 baseline_text = self._format_evidence(baseline_docs)
                 intervention_docs = self._intervention_docs(project, baseline_docs, candidate_text)
                 intervention_text = self._format_evidence(intervention_docs)
-                baseline_result = self.openai.answer_fixed_evidence(
+                baseline_result = provider.answer_fixed_evidence(
                     mission["intent"],
                     baseline_text,
                     timeout_seconds=self.store.remaining_seconds(mission_id, 35.0),
                 )
-                intervention_result = self.openai.answer_fixed_evidence(
+                self.ensure_not_cancelled(mission_id)
+                intervention_result = provider.answer_fixed_evidence(
                     mission["intent"],
                     intervention_text,
                     timeout_seconds=self.store.remaining_seconds(mission_id, 35.0),
@@ -634,7 +689,7 @@ class MissionRunner:
                     baseline_result["text"],
                     intervention_result["text"],
                     project["brand"],
-                    "api-controlled",
+                    "nvidia-controlled" if mission["mode"] == "nvidia" else "api-controlled",
                     self._forge_conditions(finding_id, mission["intent"], baseline_docs, candidate_text, intervention_docs),
                 )
                 self.store.add_estimated_cost(

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from providers import MODEL_NAME, OpenAIResponsesProvider, url_matches_domain
+from nvidia import NVIDIA_MODEL_NAME, NvidiaChatProvider
 from swarm import MissionRunner, iso_now, new_id
 from sitescan import SiteScanner, compare_scans, normalize_scan_url, normalize_scan_limits
 
@@ -30,7 +31,7 @@ MAX_JSON_BODY_BYTES = 65_536
 MAX_TEXT_FIELD_BYTES = 12_000
 MAX_SCAN_RECORD_BYTES = 50 * 1024 * 1024
 ALLOWED_SCENARIOS = {"software", "product", "local"}
-ALLOWED_MODES = {"sandbox", "live"}
+ALLOWED_MODES = {"sandbox", "live", "nvidia"}
 ACTIVE_STATUSES = {"queued", "running"}
 
 
@@ -84,6 +85,17 @@ def parse_utc(value: str | None) -> datetime:
 class ProcessConfig:
     def __init__(self) -> None:
         self._openai_api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        self._nvidia_api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
+
+    def set_nvidia_api_key(self, key: str) -> bool:
+        self._nvidia_api_key = key.strip()
+        return bool(self._nvidia_api_key)
+
+    def get_nvidia_api_key(self) -> str:
+        return self._nvidia_api_key
+
+    def nvidia_configured(self) -> bool:
+        return bool(self._nvidia_api_key)
 
     def set_openai_api_key(self, key: str) -> bool:
         self._openai_api_key = key.strip()
@@ -210,6 +222,10 @@ class MissionStore:
         from recommendations import build_scan_recommendations
 
         project = self.get_project(project_id)
+        return build_scan_recommendations(self.latest_project_scan(project_id), project)
+
+    def latest_project_scan(self, project_id: str, require_pages: bool = False) -> dict[str, Any] | None:
+        project = self.get_project(project_id)
 
         def site_identity(value: str) -> tuple[str, int | None]:
             try:
@@ -221,14 +237,13 @@ class MissionStore:
                 return "", None
 
         expected = site_identity(project["domain"])
-        scan_id = None
         with closing(self._connect()) as conn:
             for row in conn.execute("SELECT id, url FROM site_scans ORDER BY created_at DESC, rowid DESC"):
                 if site_identity(row["url"]) == expected:
-                    scan_id = row["id"]
-                    break
-        scan = self.get_site_scan(scan_id) if scan_id else None
-        return build_scan_recommendations(scan, project)
+                    scan = self.get_site_scan(row["id"])
+                    if not require_pages or (scan["status"] in {"completed", "partial"} and scan.get("pages")):
+                        return scan
+        return None
 
     def update_site_scan(self, scan_id: str, values: dict[str, Any]) -> dict[str, Any]:
         allowed = {"status", "completed_at", "progress", "pages", "findings", "buyer_questions", "resources", "roles", "warnings", "project_hint", "stopping_reason", "error", "changes", "coverage", "crawl_mode"}
@@ -398,9 +413,25 @@ class MissionStore:
         if not intent:
             raise ValueError("intent is required")
         if mode not in ALLOWED_MODES:
-            raise ValueError("mode must be sandbox or live")
+            raise ValueError("mode must be sandbox, live or nvidia")
         if not client_request_id:
             raise ValueError("client_request_id is required for deduplication")
+        # Deduplication precedes snapshot admission: old requests remain replayable.
+        try:
+            return self.get_mission_by_request(project_id, client_request_id), False
+        except KeyError:
+            pass
+        frozen_sources = []
+        source_scan = None
+        if mode == "nvidia":
+            if len(intent.encode("utf-8")) > 1500:
+                raise ValueError("NVIDIA question must be at most 1500 UTF-8 bytes")
+            source_scan = self.latest_project_scan(project_id, require_pages=True)
+            if not source_scan:
+                raise ValueError("Scan this brand before NVIDIA analysis; no captured website evidence is available")
+            frozen_sources = captured_scan_sources(source_scan, project, intent)
+            if not frozen_sources:
+                raise ValueError("NVIDIA analysis needs successful captured public HTML pages")
         budget = {
             "max_calls": int(clamp_number(payload.get("max_calls"), 8, 0, 16)),
             "calls": 0,
@@ -412,6 +443,9 @@ class MissionStore:
             "billed_usd": None,
             "estimate_note": "reserved_usd and estimated_usd are conservative local controls; billed_usd is null because provider billing is not fetched or guaranteed by this MVP",
         }
+        if mode == "nvidia":
+            budget.update({"source_scan_id": source_scan["id"], "evidence_mode": "captured-source-api", "provider_model": NVIDIA_MODEL_NAME,
+                           "estimate_note": "NVIDIA prototype endpoint: local estimated charge is zero; actual billing/quota is unverified. Call and time caps remain enforced."})
         mission = {
             "id": new_id("mis"),
             "project_id": project_id,
@@ -426,12 +460,15 @@ class MissionStore:
             "tasks": [],
             "events": [],
             "answers": [],
-            "sources": [],
+            "sources": frozen_sources,
             "findings": [],
             "budget": budget,
             "decision": None,
             "forge": None,
         }
+        if mode == "nvidia":
+            mission["source_scan_id"] = source_scan["id"]
+            mission["evidence_mode"] = "captured-source-api"
         try:
             with closing(self._connect()) as conn:
                 conn.execute(
@@ -460,7 +497,7 @@ class MissionStore:
                         "[]",
                         "[]",
                         "[]",
-                        "[]",
+                        json.dumps(frozen_sources),
                         "[]",
                         json.dumps(project),
                     ),
@@ -507,6 +544,9 @@ class MissionStore:
             "decision": json_loads(row["decision_json"], None),
             "forge": json_loads(row["forge_json"], None),
         }
+        if mission["mode"] == "nvidia":
+            mission["source_scan_id"] = mission["budget"].get("source_scan_id")
+            mission["evidence_mode"] = "captured-source-api"
         return self._reinterpret_source_kinds(mission)
 
     def _reinterpret_source_kinds(self, mission: dict[str, Any]) -> dict[str, Any]:
@@ -933,6 +973,9 @@ class Handler(BaseHTTPRequestHandler):
                         "site_scan_available": True,
                         "recommendations_available": True,
                         "live_unavailable_reason": None if self.server.config.openai_configured() else "openai_key_missing",
+                        "nvidia_configured": self.server.config.nvidia_configured(),
+                        "nvidia_available": self.server.config.nvidia_configured(),
+                        "nvidia_model": NVIDIA_MODEL_NAME,
                     },
                 }
             )
@@ -996,8 +1039,11 @@ class Handler(BaseHTTPRequestHandler):
     def route_post(self, path: str) -> None:
         payload = self.read_json_body()
         if path == "/api/config":
-            key = clean_text(payload.get("openai_api_key"), 20_000)
-            self.json_response({"openai_configured": self.server.config.set_openai_api_key(key)})
+            if "openai_api_key" in payload:
+                self.server.config.set_openai_api_key(clean_text(payload["openai_api_key"], 20_000))
+            if "nvidia_api_key" in payload:
+                self.server.config.set_nvidia_api_key(clean_text(payload["nvidia_api_key"], 20_000))
+            self.json_response({"openai_configured": self.server.config.openai_configured(), "nvidia_configured": self.server.config.nvidia_configured()})
             return
         if path == "/api/site-scans":
             scan, created = self.server.store.create_site_scan(payload)
@@ -1019,6 +1065,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/missions":
             if clean_text(payload.get("mode") or "sandbox", 20) == "live" and not self.server.config.openai_configured():
                 raise ValueError("live mode is unavailable until an OpenAI API key is configured")
+            if clean_text(payload.get("mode"), 20) == "nvidia" and not self.server.config.nvidia_configured():
+                raise ValueError("NVIDIA analysis is unavailable until a NVIDIA API key is configured")
             mission, created = self.server.store.create_mission(payload)
             if created:
                 self.server.runner.dispatch(mission["id"])
@@ -1100,6 +1148,62 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+
+def captured_scan_sources(scan: dict[str, Any], project: dict[str, Any], intent: str) -> list[dict[str, Any]]:
+    """Freeze a bounded selection of actual page facts and excerpts for a model run."""
+    from providers import tokenize
+    from recommendations import clean_domain, same_project_page
+
+    terms = tokenize(intent)
+    domain = clean_domain(project["domain"])
+    candidates = []
+    for page in scan.get("pages", []):
+        if not same_project_page(page, domain) or not 200 <= int(page.get("status_code") or 0) < 400:
+            continue
+        body = page.get("content_evidence") or {}
+        facts = {"http_status": page.get("status_code"), "title": page.get("title"), "canonical": page.get("canonical"),
+                 "h1": page.get("h1"), "raw_body_words": body.get("word_count"), "body_coverage": body.get("coverage", "not_captured"),
+                 "table_count": body.get("table_count"), "list_items": body.get("list_item_count"), "source_link_count": body.get("external_source_count"),
+                 "scope": "raw public HTML; browser rendering unknown", "excerpts_are_sampled": True}
+        paragraphs = [str(item.get("excerpt") or "")[:220] for item in body.get("paragraphs", [])[:2]]
+        text = json.dumps(facts, ensure_ascii=False, separators=(",", ":")) + "\nCaptured paragraph samples: " + " ".join(paragraphs)
+        text = clean_text(text, 1000)
+        score = len(terms & tokenize(str(page.get("title") or "") + " " + " ".join(paragraphs)))
+        candidates.append((score, bool(body.get("word_count")), page, text))
+    candidates.sort(key=lambda item: (-item[0], -int(item[1]), str(item[2].get("url"))))
+    # Include a sparse page when present so the model can examine technical gaps too.
+    ordered = candidates[:6]
+    sparse = next((item for item in candidates if not item[1]), None)
+    if sparse and sparse not in ordered:
+        ordered.append(sparse)
+    successful = [item[2] for item in candidates]
+    root_url = scan["url"].rstrip("/") + "/"
+    root_canonicals = [page for page in successful if str(page.get("url", "")).rstrip("/") + "/" != root_url and str(page.get("canonical", "")).rstrip("/") + "/" == root_url]
+    title_groups = {}
+    for page in successful:
+        title_groups.setdefault(str(page.get("title") or ""), []).append(page["url"])
+    summary = {"scan_id": scan["id"], "coverage": scan.get("coverage", {}),
+               "captured_pages": len(successful), "non_root_pages_declaring_root_canonical": len(root_canonicals),
+               "canonical_examples": [page["url"] for page in root_canonicals[:3]],
+               "duplicate_titles": [{"title": title, "pages": len(urls), "examples": urls[:2]} for title, urls in title_groups.items() if title and len(urls) > 1][:2],
+               "raw_body_under_25_words": sum(1 for page in successful if (page.get("content_evidence") or {}).get("coverage") == "full" and int((page.get("content_evidence") or {}).get("word_count") or 0) < 25),
+               "scope": "Derived from saved raw HTML observations. Browser rendering and indexing are unknown."}
+    # Coverage URL ledgers are preserved in the scan; concise counts suffice here.
+    summary["coverage"] = {key: value for key, value in summary["coverage"].items() if not isinstance(value, list)}
+    sources = [{"id": scan["id"] + ":summary", "url": scan["url"], "requested_url": scan["url"],
+                "title": "Captured crawl summary", "text": clean_text(json.dumps(summary, ensure_ascii=False, separators=(",", ":")), 1200),
+                "kind": "owned", "is_synthetic": False, "collected_at": scan.get("created_at"),
+                "status": "derived-scan-observations", "source_scan_id": scan["id"], "evidence_mode": "captured-public-html", "raw_html_only": True}]
+    for _score, _rich, page, text in ordered:
+        source = {"id": scan["id"] + ":" + str(page["id"]), "url": page["url"], "requested_url": page["url"],
+                  "title": str(page.get("title") or page["url"]), "text": text, "kind": "owned", "is_synthetic": False,
+                  "collected_at": page.get("collected_at") or scan.get("created_at"), "status": "captured-public-html",
+                  "source_scan_id": scan["id"], "evidence_mode": "captured-public-html", "raw_html_only": True}
+        if len(json.dumps(sources + [source], ensure_ascii=False).encode("utf-8")) > 6500:
+            continue
+        sources.append(source)
+    return sources
 
 
 def scan_with_recommendations(scan: dict[str, Any]) -> dict[str, Any]:
@@ -1228,11 +1332,12 @@ def render_mission_markdown(mission: dict[str, Any]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def build_server(port: int, data_dir: Path) -> OrreryHTTPServer:
+def build_server(port: int, data_dir: Path, nvidia_provider=None) -> OrreryHTTPServer:
     config = ProcessConfig()
     store = MissionStore(data_dir)
     provider = OpenAIResponsesProvider(config.get_openai_api_key)
-    runner = MissionRunner(store, provider)
+    nvidia_provider = nvidia_provider or NvidiaChatProvider(config.get_nvidia_api_key)
+    runner = MissionRunner(store, provider, nvidia_provider=nvidia_provider)
     return OrreryHTTPServer(("127.0.0.1", port), Handler, store, runner, config)
 
 
