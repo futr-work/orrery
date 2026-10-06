@@ -852,5 +852,34 @@ class RunnerBudgetAndCancellationTests(unittest.TestCase):
         self.assertEqual(cancelled["findings"], [])
 
 
+class PublicDocumentCrawlTransportTests(unittest.TestCase):
+    def fetch_fixture(self, body, headers=None, max_bytes=None):
+        from unittest.mock import patch
+        import providers
+        with patch.object(providers, "validate_public_destination", return_value={"url": "https://example.com/sitemap.xml.gz", "host_header": "example.com"}), patch.object(providers, "pinned_http_request", return_value={"status": 200, "headers": headers or {"content-type": "application/xml"}, "body": body}) as request:
+            result = providers.fetch_public_document("https://example.com/sitemap.xml.gz", max_bytes=max_bytes)
+            return result, request.call_args
+
+    def test_compressed_sitemap_is_decoded_before_xml_discovery(self):
+        import gzip
+        xml = b'<urlset><url><loc>https://example.com/product</loc></url></urlset>'
+        result, _ = self.fetch_fixture(gzip.compress(xml))
+        self.assertEqual(result["html"], xml.decode())
+
+    def test_expanded_document_obeys_the_requested_byte_limit(self):
+        import gzip
+        with self.assertRaisesRegex(ValueError, "decompressed size limit"):
+            self.fetch_fixture(gzip.compress(b"a" * 256), max_bytes=100)
+
+    def test_large_crawl_document_does_not_change_model_source_defaults(self):
+        import providers
+        body = b"x" * (providers.MAX_SOURCE_BYTES + 1)
+        with self.assertRaisesRegex(ValueError, "size limit"):
+            self.fetch_fixture(body)
+        result, args = self.fetch_fixture(body, max_bytes=300_000)
+        self.assertEqual(len(result["html"]), len(body))
+        self.assertEqual(args.kwargs["max_bytes"], 300_000)
+
+
 if __name__ == "__main__":
     unittest.main()

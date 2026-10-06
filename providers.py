@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import html
+import gzip
+import io
 import ipaddress
 import json
 import os
@@ -25,6 +27,7 @@ PROVIDER_REQUEST_RESERVATION_USD = 0.08
 
 MAX_PROMPT_BYTES = 12_000
 MAX_SOURCE_BYTES = 220_000
+MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 MAX_SOURCE_TEXT_CHARS = 12_000
 MAX_EXCERPT_CHARS = 360
 MAX_OUTPUT_TOKENS = 700
@@ -434,7 +437,11 @@ def fetch_public_document(
     timeout_seconds: float = 6.0,
     max_redirects: int = 3,
     on_request=None,  # type: ignore[no-untyped-def]
+    max_bytes: int | None = None,
 ) -> dict[str, Any]:
+    byte_limit = MAX_SOURCE_BYTES if max_bytes is None else max_bytes
+    if isinstance(byte_limit, bool) or not isinstance(byte_limit, int) or not 1 <= byte_limit <= MAX_DOCUMENT_BYTES:
+        raise ValueError("invalid public document size limit")
     requested_url = url
     current = url
     for _ in range(max_redirects + 1):
@@ -451,7 +458,10 @@ def fetch_public_document(
             "Connection": "close",
         }
         try:
-            response = pinned_http_request(destination, headers, request_timeout)
+            if max_bytes is None:
+                response = pinned_http_request(destination, headers, request_timeout)
+            else:
+                response = pinned_http_request(destination, headers, request_timeout, max_bytes=byte_limit)
         except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
             raise ValueError(f"source fetch failed: {exc.__class__.__name__}") from exc
         status = int(response["status"])
@@ -463,8 +473,16 @@ def fetch_public_document(
             validate_public_destination(current)
             continue
         body = response["body"]
-        if len(body) > MAX_SOURCE_BYTES:
+        if len(body) > byte_limit:
             raise ValueError("source response exceeded size limit")
+        if "gzip" in response["headers"].get("content-encoding", "").lower() or body.startswith(b"\x1f\x8b"):
+            try:
+                with gzip.GzipFile(fileobj=io.BytesIO(body)) as compressed:
+                    body = compressed.read(byte_limit + 1)
+            except (OSError, EOFError) as exc:
+                raise ValueError("invalid compressed public document") from exc
+            if len(body) > byte_limit:
+                raise ValueError("source response exceeded decompressed size limit")
         content_type = response["headers"].get("content-type", "")
         charset = "utf-8"
         charset_match = re.search(r"charset=([^;\s]+)", content_type, re.I)
@@ -501,7 +519,7 @@ def fetch_public_page(url: str, timeout_seconds: float = 6.0, max_redirects: int
     }
 
 
-def pinned_http_request(destination: dict[str, Any], headers: dict[str, str], timeout_seconds: float) -> dict[str, Any]:
+def pinned_http_request(destination: dict[str, Any], headers: dict[str, str], timeout_seconds: float, max_bytes: int = MAX_SOURCE_BYTES) -> dict[str, Any]:
     if destination["scheme"] == "https":
         sock = socket.create_connection((destination["ip"], destination["port"]), timeout=timeout_seconds)
         try:
@@ -511,7 +529,7 @@ def pinned_http_request(destination: dict[str, Any], headers: dict[str, str], ti
             conn.sock = tls_sock
             conn.request("GET", destination["path"], headers=headers)
             response = conn.getresponse()
-            body = response.read(MAX_SOURCE_BYTES + 1)
+            body = response.read(max_bytes + 1)
             header_map = {key.lower(): value for key, value in response.getheaders()}
             conn.close()
             return {"status": response.status, "headers": header_map, "body": body}
@@ -522,7 +540,7 @@ def pinned_http_request(destination: dict[str, Any], headers: dict[str, str], ti
     try:
         conn.request("GET", destination["path"], headers=headers)
         response = conn.getresponse()
-        body = response.read(MAX_SOURCE_BYTES + 1)
+        body = response.read(max_bytes + 1)
         header_map = {key.lower(): value for key, value in response.getheaders()}
         return {"status": response.status, "headers": header_map, "body": body}
     finally:
