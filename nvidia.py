@@ -23,18 +23,19 @@ class NvidiaChatProvider:
         return bool(self._api_key_getter())
 
     def analyze_evidence(self, project: dict[str, Any], intent: str, sources: list[dict[str, Any]], timeout_seconds: float = 45.0) -> dict[str, Any]:
+        from quality import build_issue_catalog
+
         compact_sources, source_map = compact_source_records(sources)
+        catalog = build_issue_catalog(sources)
         instructions = {
-            "task": "Analyze only the provided captured source evidence. Return JSON only.",
+            "task": "Prioritize evidence-backed checks from the issue catalog. Recognize existing strengths. Return JSON only.",
             "schema": {
                 "answer": "string grounded only in provided evidence",
                 "source_ids": ["known source id used by answer"],
                 "recommendations": [
                     {
-                        "title": "string",
-                        "reason": "string",
-                        "proposed_action": "string",
-                        "verification_plan": "string",
+                        "issue_id": "exact id from issue_catalog",
+                        "reason": "why this supported observation is relevant",
                         "source_ids": ["known source id"],
                     }
                 ],
@@ -47,11 +48,17 @@ class NvidiaChatProvider:
                 "Recognize existing comparison structures and source links before suggesting changes. Use only the observed facts.",
                 "Low raw-HTML word counts do not prove thin rendered content. Review rendering or server delivery before recommending new copy.",
                 "Do not prescribe arbitrary minimum word counts, keyword density, or unmeasured ranking improvements.",
-                "Return at most four recommendations.",
+                "Do not invent issues outside issue_catalog; use its exact issue_id and supporting source_ids.",
+                "An About page pointing to a self-canonical homepage is not a canonical cycle.",
+                "Existing Article/BreadcrumbList types are strengths; a table does not prove Product/Offer applicability.",
+                "FAQ rich results were discontinued in May 2026. Never propose schema for FAQ rich results.",
+                "Return at most four distinct catalog issues. Actions will be supplied by deterministic evidence checks.",
             ],
             "project": {"brand": project.get("brand", ""), "domain": project.get("domain", ""), "scenario": project.get("scenario", "")},
             "intent": intent,
             "sources": compact_sources,
+            "issue_catalog": [{key: item[key] for key in ("issue_id", "issue_type", "title", "summary")} |
+                              {"source_ids": sorted({ev["source_id"] for ev in item["evidence"]})} for item in catalog],
         }
         response = self._chat_json(instructions, timeout_seconds=timeout_seconds)
         parsed = parse_json_content(chat_text(response))
@@ -63,17 +70,19 @@ class NvidiaChatProvider:
         for item in (parsed.get("recommendations") or [])[:4]:
             if not isinstance(item, dict):
                 continue
-            title = clean_text(item.get("title"), 180)
+            issue_id = clean_text(item.get("issue_id"), 160)
+            title = clean_text(item.get("title") or issue_id, 180)
             reason = clean_text(item.get("reason"), 360)
             proposed_action = clean_text(item.get("proposed_action"), 360)
             verification_plan = clean_text(item.get("verification_plan"), 360)
-            if not all([title, reason, proposed_action, verification_plan]):
+            if not title or not reason or (not issue_id and not all([proposed_action, verification_plan])):
                 continue
             rec_citations = citations_from_ids(item.get("source_ids") or [], source_map)
             if not rec_citations:
                 continue
             recommendations.append(
                 {
+                    "issue_id": issue_id,
                     "title": title,
                     "reason": reason,
                     "proposed_action": proposed_action,
@@ -100,16 +109,20 @@ class NvidiaChatProvider:
         sources: list[dict[str, Any]],
         timeout_seconds: float = 30.0,
     ) -> dict[str, Any]:
+        from quality import validate_followup
+
         compact_sources, _source_map = compact_source_records(sources, limit=6)
         instructions = {
             "task": "Choose a bounded next action. Return JSON only.",
-            "schema": {"action": "answer_followup or stop", "question": "string", "reason": "string"},
+            "schema": {"action": "answer_followup or stop", "question": "string", "reason": "string", "issue_id": "one remaining issue id"},
             "rules": [
                 "Allowed actions are answer_followup and stop only.",
                 "Do not inspect owned URLs or request network tools.",
-                "If action is answer_followup, question must be neutral and contain no URL.",
+                "If action is answer_followup, select one remaining_issue_id, with a neutral question and no URL.",
+                "Never ask the human for clarification. Stop if nothing new can be checked from the frozen facts.",
             ],
             "mission": {"intent": mission.get("intent", ""), "mode": mission.get("mode", "")},
+            "remaining_issue_ids": mission.get("remaining_issue_ids", []),
             "project": {"brand": project.get("brand", ""), "domain": project.get("domain", "")},
             "answers": [
                 {"query": answer.get("query", ""), "text": clean_text(answer.get("text"), 900)}
@@ -133,7 +146,11 @@ class NvidiaChatProvider:
                 reason = "NVIDIA coordinator did not return a safe neutral follow-up question."
         else:
             question = ""
-        return {"action": action, "question": question, "reason": reason, "estimated_usd": 0}
+        if action == "answer_followup":
+            check = validate_followup(question, mission.get("intent", ""), [answer.get("query", "") for answer in answers])
+            if not check["allowed"]:
+                action, question, reason = "stop", "", check["reason"]
+        return {"action": action, "question": question, "reason": reason, "issue_id": clean_text(parsed.get("issue_id"), 160), "estimated_usd": 0}
 
     def answer_fixed_evidence(self, question: str, evidence: str, timeout_seconds: float = 35.0) -> dict[str, Any]:
         instructions = {
@@ -202,17 +219,17 @@ def clean_text(value: Any, limit: int = 1000) -> str:
     return text[:limit].strip()
 
 
-def compact_source_records(sources: list[dict[str, Any]], limit: int = 10) -> tuple[list[dict[str, str]], dict[str, dict[str, str]]]:
-    compact: list[dict[str, str]] = []
-    source_map: dict[str, dict[str, str]] = {}
+def compact_source_records(sources: list[dict[str, Any]], limit: int = 10) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    compact: list[dict[str, Any]] = []
+    source_map: dict[str, dict[str, Any]] = {}
     for index, source in enumerate(sources[:limit], start=1):
         source_id = clean_text(source.get("id") or source.get("source_id") or f"s{index}", 80)
-        record = {
-            "id": source_id,
-            "url": clean_text(source.get("url"), 500),
-            "title": clean_text(source.get("title"), 220),
-            "text": clean_text(source.get("text") or source.get("excerpt") or source.get("body_text"), 1200),
-        }
+        record = {"id": source_id, "url": clean_text(source.get("url"), 500), "title": clean_text(source.get("title"), 220)}
+        if isinstance(source.get("facts"), dict):
+            # Facts are bounded at admission. Preserve valid structured JSON and schema observations.
+            record["facts"] = source["facts"]
+        else:
+            record["text"] = clean_text(source.get("text") or source.get("excerpt") or source.get("body_text"), 1200)
         compact.append(record)
         source_map[source_id] = record
     return compact, source_map

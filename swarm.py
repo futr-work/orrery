@@ -257,53 +257,82 @@ class MissionRunner:
         self.store.finish_mission(mission_id, final_status, "completed", None)
 
     def run_nvidia_mission(self, mission: dict[str, Any], project: dict[str, Any]) -> None:
+        from quality import build_issue_catalog, validate_followup, validate_proposals
+
         if not self.nvidia or not self.nvidia.configured():
             raise RuntimeError("NVIDIA API key is not configured")
         sources = mission.get("sources", [])
         if not sources:
             raise RuntimeError("NVIDIA mission requires frozen captured source evidence")
-        self.store.add_event(mission["id"], "Source", f"Using {len(sources)} frozen captures from scan {mission.get('source_scan_id')}; no web search is performed.", "observation")
+        allowed = {source["id"]: source for source in sources}
+        catalog = build_issue_catalog(sources)
+        accepted_ids: set[str] = set()
+        report = {"version": 1, "catalog_count": len(catalog), "accepted_count": 0, "rejected_count": 0,
+                  "duplicate_count": 0, "rejections": [], "rendering_status": "not_measured",
+                  "scope": "Checks against captured raw HTML facts. Rendering, indexing and SEO/AEO effects remain unmeasured."}
+        self.store.set_quality_report(mission["id"], report)
+        self.store.add_event(mission["id"], "Source", f"Using {len(sources)} frozen captures from scan {mission.get('source_scan_id')}; affected pages and healthy controls are included. No web search is performed.", "observation")
 
         def analyze(question: str, label: str) -> dict[str, Any]:
             self.check_admission(mission, 0.0)
             task = self.store.add_task(mission["id"], "Content analyst", label, "Frozen public HTML evidence")
             result = self.nvidia.analyze_evidence(project, question, sources, timeout_seconds=self.store.remaining_seconds(mission["id"], 90.0))
             self.ensure_not_cancelled(mission["id"])
-            citations = result.get("citations") or []
-            allowed = {source["id"]: source for source in sources}
-            citations = [{**item, "citation_basis": "provided-captured-evidence"} for item in citations
+            citations = [{**item, "citation_basis": "provided-captured-evidence"} for item in result.get("citations") or []
                          if item.get("id") in allowed and item.get("url") == allowed[item["id"]]["url"]]
+            proposals = (result.get("recommendations") or [])[:4]
             answer = {"id": new_id("ans"), "query": question, "text": result["text"], "citations": citations,
+                      "model_proposals": proposals, "claims_status": "unchecked_model_draft",
                       "engine": "NVIDIA " + str(mission["budget"].get("provider_model", "")), "collection_mode": "captured-source-api",
                       "collected_at": iso_now(), "brand_present": project["brand"].lower() in result["text"].lower(),
                       "owned_citation": False, "estimated_usd": 0, "cost_status": "free-prototype-unreconciled", "usage": result.get("usage", {})}
             answer_id = self.store.add_answer(mission["id"], answer)
-            for proposal in result.get("recommendations", [])[:4]:
-                ids = [source_id for source_id in proposal.get("source_ids", []) if source_id in allowed]
-                if not ids:
+            checked = validate_proposals(proposals, sources)
+            for item in checked["accepted"]:
+                if item["issue_id"] in accepted_ids:
+                    checked["rejected"].append({"proposal": {"title": item["title"]}, "reason": "duplicate_catalog_issue"})
                     continue
-                self.store.add_finding(mission["id"], {"id": new_id("find"), "type": "content-proposal", "title": proposal["title"],
-                    "severity": "medium", "status": "model_proposal", "summary": proposal["reason"],
-                    "proposed_action": proposal["proposed_action"], "verification_plan": proposal["verification_plan"],
-                    "impact_status": "unmeasured", "evidence": [{"answer_id": answer_id, "source_id": source_id, "url": allowed[source_id]["url"], "quote": allowed[source_id]["text"][:360]} for source_id in ids]})
-            self.store.complete_task(mission["id"], task, "Model analysis preserved; proposed changes still require verification.")
+                accepted_ids.add(item["issue_id"])
+                evidence = [{**ev, "answer_id": answer_id, "url": allowed[ev["source_id"]]["url"], "quote": ev["observed"]}
+                            for ev in item["evidence"] if ev["source_id"] in allowed]
+                self.store.add_finding(mission["id"], {**item, "id": new_id("find"), "type": "evidence-check", "severity": "medium", "evidence": evidence})
+            for rejection in checked["rejected"]:
+                reason = rejection["reason"]
+                report["rejections"].append({"title": str(rejection["proposal"].get("title") or rejection["proposal"].get("issue_id") or "Model proposal")[:180], "reason": reason})
+                report["duplicate_count"] += int(reason == "duplicate_catalog_issue")
+            report["accepted_count"] = len(accepted_ids)
+            report["rejected_count"] = len(report["rejections"])
+            self.store.set_quality_report(mission["id"], report)
+            self.store.complete_task(mission["id"], task, "Checked model selections against captured facts; unsupported advice was withheld and repeated issues were merged.")
             return answer
 
-        analyze(mission["intent"], "Analyze saved website evidence with NVIDIA")
+        analyze(mission["intent"], "Prioritize captured evidence checks with NVIDIA")
         self.ensure_not_cancelled(mission["id"])
-        self.check_admission(mission, 0.0)
-        task = self.store.add_task(mission["id"], "Coordinator", "Choose a bounded NVIDIA follow-up", "Initial model analysis and frozen source evidence")
-        fresh = self.store.get_mission(mission["id"])
-        decision = self.nvidia.coordinate_next_action(fresh, project, fresh["answers"], sources, timeout_seconds=self.store.remaining_seconds(mission["id"], 60.0))
-        self.ensure_not_cancelled(mission["id"])
-        self.store.complete_task(mission["id"], task, str(decision.get("reason") or "Coordinator stopped."))
-        question = normalize_space(str(decision.get("question") or ""))[:500]
-        if decision.get("action") == "answer_followup" and question and not any(term in question.lower() for term in ("http:", "https:", "file:", "localhost", "127.0.0.1")):
-            self.store.add_event(mission["id"], "Coordinator", "Follow-up: " + str(decision.get("reason", "")), "decision")
-            analyze(question, "Follow up on the NVIDIA evidence analysis")
-        else:
-            self.store.add_event(mission["id"], "Coordinator", "Stopped: " + str(decision.get("reason", "")), "decision")
-        self.store.finish_mission(mission["id"], "completed", "completed", None)
+        remaining = [item["issue_id"] for item in catalog if item["issue_id"] not in accepted_ids]
+        stopping_reason = "evidence_checks_complete"
+        if remaining:
+            self.check_admission(mission, 0.0)
+            task = self.store.add_task(mission["id"], "Coordinator", "Choose a remaining evidence check", "Uncovered catalog issues only")
+            fresh = self.store.get_mission(mission["id"])
+            fresh["remaining_issue_ids"] = remaining
+            decision = self.nvidia.coordinate_next_action(fresh, project, fresh["answers"], sources, timeout_seconds=self.store.remaining_seconds(mission["id"], 60.0))
+            self.ensure_not_cancelled(mission["id"])
+            question = normalize_space(str(decision.get("question") or ""))[:500]
+            check = validate_followup(question, mission["intent"], [answer["query"] for answer in fresh["answers"]])
+            valid_issue = decision.get("issue_id") in remaining
+            safe = not any(term in question.lower() for term in ("http:", "https:", "file:", "localhost", "127.0.0.1"))
+            if decision.get("action") == "answer_followup" and check["allowed"] and valid_issue and safe:
+                self.store.complete_task(mission["id"], task, "Inspecting one uncovered issue: " + decision["issue_id"])
+                count_before = len(accepted_ids)
+                self.store.add_event(mission["id"], "Coordinator", "Follow-up selected for an uncovered evidence check.", "decision")
+                analyze(question, "Check the remaining captured issue with NVIDIA")
+                stopping_reason = "bounded_followup_complete" if len(accepted_ids) > count_before else "no_new_supported_findings"
+            else:
+                reason = check["reason"] if not check["allowed"] and decision.get("action") == "answer_followup" else "no_supported_next_action"
+                self.store.complete_task(mission["id"], task, "Stopped: " + reason)
+                stopping_reason = reason
+        self.store.add_event(mission["id"], "Coordinator", "Stopped: " + stopping_reason + "; no new calls admitted.", "decision")
+        self.store.finish_mission(mission["id"], "completed", stopping_reason, None)
 
     def run_live_coordinator(self, mission: dict[str, Any], project: dict[str, Any]) -> dict[str, str]:
         mission_id = mission["id"]

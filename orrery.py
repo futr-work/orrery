@@ -556,6 +556,7 @@ class MissionStore:
         if mission["mode"] == "nvidia":
             mission["source_scan_id"] = mission["budget"].get("source_scan_id")
             mission["evidence_mode"] = "captured-source-api"
+            mission["quality_report"] = mission["budget"].get("quality_report")
         return self._reinterpret_source_kinds(mission)
 
     def _reinterpret_source_kinds(self, mission: dict[str, Any]) -> dict[str, Any]:
@@ -599,6 +600,12 @@ class MissionStore:
                     f"UPDATE missions SET {field} = ?, updated_at = ? WHERE id = ?",
                     (json.dumps(value), iso_now(), mission_id),
                 )
+
+    def set_quality_report(self, mission_id: str, report: dict[str, Any]) -> None:
+        with self._lock:
+            budget = self.get_mission(mission_id)["budget"]
+            budget["quality_report"] = report
+            self._update_json_field(mission_id, "budget_json", budget)
 
     def _append_json_list(self, mission_id: str, field: str, item: dict[str, Any]) -> str:
         with self._lock:
@@ -1166,58 +1173,68 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def captured_scan_sources(scan: dict[str, Any], project: dict[str, Any], intent: str) -> list[dict[str, Any]]:
-    """Freeze a bounded selection of actual page facts and excerpts for a model run."""
+    """Freeze a balanced, bounded fact pack; reserve affected pages before controls."""
     from providers import tokenize
     from recommendations import clean_domain, same_project_page
 
     terms = tokenize(intent)
     domain = clean_domain(project["domain"])
-    candidates = []
-    for page in scan.get("pages", []):
-        if not same_project_page(page, domain) or not 200 <= int(page.get("status_code") or 0) < 400:
-            continue
-        body = page.get("content_evidence") or {}
-        facts = {"http_status": page.get("status_code"), "title": page.get("title"), "canonical": page.get("canonical"),
-                 "h1": page.get("h1"), "raw_body_words": body.get("word_count"), "body_coverage": body.get("coverage", "not_captured"),
-                 "table_count": body.get("table_count"), "list_items": body.get("list_item_count"), "source_link_count": body.get("external_source_count"),
-                 "scope": "raw public HTML; browser rendering unknown", "excerpts_are_sampled": True}
-        paragraphs = [str(item.get("excerpt") or "")[:220] for item in body.get("paragraphs", [])[:2]]
-        text = json.dumps(facts, ensure_ascii=False, separators=(",", ":")) + "\nCaptured paragraph samples: " + " ".join(paragraphs)
-        text = clean_text(text, 1000)
-        score = len(terms & tokenize(str(page.get("title") or "") + " " + " ".join(paragraphs)))
-        candidates.append((score, bool(body.get("word_count")), page, text))
-    candidates.sort(key=lambda item: (-item[0], -int(item[1]), str(item[2].get("url"))))
-    # Include a sparse page when present so the model can examine technical gaps too.
-    ordered = candidates[:6]
-    sparse = next((item for item in candidates if not item[1]), None)
-    if sparse and sparse not in ordered:
-        ordered.append(sparse)
-    successful = [item[2] for item in candidates]
+    pages = [page for page in scan.get("pages", []) if same_project_page(page, domain)
+             and 200 <= int(page.get("status_code") or 0) < 400]
+    if not pages:
+        return []
+    sid = scan["id"] + ":summary"
     root_url = scan["url"].rstrip("/") + "/"
-    root_canonicals = [page for page in successful if str(page.get("url", "")).rstrip("/") + "/" != root_url and str(page.get("canonical", "")).rstrip("/") + "/" == root_url]
-    title_groups = {}
-    for page in successful:
-        title_groups.setdefault(str(page.get("title") or ""), []).append(page["url"])
-    summary = {"scan_id": scan["id"], "coverage": scan.get("coverage", {}),
-               "captured_pages": len(successful), "non_root_pages_declaring_root_canonical": len(root_canonicals),
-               "canonical_examples": [page["url"] for page in root_canonicals[:3]],
-               "duplicate_titles": [{"title": title, "pages": len(urls), "examples": urls[:2]} for title, urls in title_groups.items() if title and len(urls) > 1][:2],
-               "raw_body_under_25_words": sum(1 for page in successful if (page.get("content_evidence") or {}).get("coverage") == "full" and int((page.get("content_evidence") or {}).get("word_count") or 0) < 25),
-               "scope": "Derived from saved raw HTML observations. Browser rendering and indexing are unknown."}
-    # Coverage URL ledgers are preserved in the scan; concise counts suffice here.
-    summary["coverage"] = {key: value for key, value in summary["coverage"].items() if not isinstance(value, list)}
-    sources = [{"id": scan["id"] + ":summary", "url": scan["url"], "requested_url": scan["url"],
-                "title": "Captured crawl summary", "text": clean_text(json.dumps(summary, ensure_ascii=False, separators=(",", ":")), 1200),
+    root_pages = [page for page in pages if page["url"].rstrip("/") + "/" != root_url
+                  and str(page.get("canonical") or "").rstrip("/") + "/" == root_url]
+    title_groups: dict[str, list[dict[str, Any]]] = {}
+    for page in pages:
+        title_groups.setdefault(str(page.get("title") or ""), []).append(page)
+    sparse = [page for page in pages if (page.get("content_evidence") or {}).get("coverage") == "full"
+              and int((page.get("content_evidence") or {}).get("word_count") or 0) < 25]
+    summary = {
+        "captured_pages": len(pages),
+        "duplicate_title_groups": [{"title": title[:180], "count": len(group),
+            "urls": [page["url"] for page in group[:2]], "page_ids": [sid], "examples_are_sampled": True}
+            for title, group in title_groups.items() if title and len(group) > 1][:2],
+        "root_canonical_count": len(root_pages),
+        "root_canonical_pages": [{"url": page["url"], "canonical": page.get("canonical"), "page_id": sid}
+                                 for page in root_pages[:2]],
+        "raw_sparse_count": len(sparse),
+        "schema_checked_pages": len(pages),
+        "scope": "Raw HTML census; affected URLs are samples. Full URL ledger is in the saved scan. Rendering and indexing are unknown.",
+    }
+    sources = [{"id": sid, "url": scan["url"], "requested_url": scan["url"],
+                "title": "Captured crawl summary", "text": json.dumps(summary, ensure_ascii=False), "facts": summary,
                 "kind": "owned", "is_synthetic": False, "collected_at": scan.get("created_at"),
                 "status": "derived-scan-observations", "source_scan_id": scan["id"], "evidence_mode": "captured-public-html", "raw_html_only": True}]
-    for _score, _rich, page, text in ordered:
-        source = {"id": scan["id"] + ":" + str(page["id"]), "url": page["url"], "requested_url": page["url"],
-                  "title": str(page.get("title") or page["url"]), "text": text, "kind": "owned", "is_synthetic": False,
-                  "collected_at": page.get("collected_at") or scan.get("created_at"), "status": "captured-public-html",
-                  "source_scan_id": scan["id"], "evidence_mode": "captured-public-html", "raw_html_only": True}
-        if len(json.dumps(sources + [source], ensure_ascii=False).encode("utf-8")) > 6500:
+    rich = sorted([page for page in pages if int((page.get("content_evidence") or {}).get("word_count") or 0) >= 25],
+                  key=lambda page: (-len(terms & tokenize(str(page.get("title") or ""))), page["url"]))
+    # One affected route, a healthy control, and the homepage come before extra excerpts.
+    ordered = (root_pages[:1] or sparse[:1]) + rich[:1] + [page for page in pages if page["url"].rstrip("/") + "/" == root_url][:1]
+    ordered += sparse[:2] + rich[1:3] + pages[:2]
+    seen = set()
+    for page in ordered:
+        if page["id"] in seen:
             continue
-        sources.append(source)
+        seen.add(page["id"])
+        body = page.get("content_evidence") or {}
+        facts = {"url": page["url"], "http_status": page.get("status_code"), "title": str(page.get("title") or "")[:180],
+                 "canonical": page.get("canonical"), "h1": [str(value)[:120] for value in (page.get("h1") or [])[:2]],
+                 "schema_types": (page.get("schema_types") or [])[:8], "jsonld_errors": (page.get("jsonld_errors") or [])[:2],
+                 "raw_body_words": body.get("word_count"), "body_coverage": body.get("coverage", "not_captured"),
+                 "table_count": body.get("table_count"), "list_items": body.get("list_item_count"),
+                 "source_link_count": body.get("external_source_count"),
+                 "paragraph_samples": [str(item.get("excerpt") or "")[:160] for item in body.get("paragraphs", [])[:1]],
+                 "rendered": {"status": "not_measured"}, "excerpts_are_sampled": True}
+        source = {"id": scan["id"] + ":" + str(page["id"]), "url": page["url"], "requested_url": page["url"],
+                  "title": facts["title"] or page["url"], "text": json.dumps(facts, ensure_ascii=False), "facts": facts,
+                  "kind": "owned", "is_synthetic": False, "collected_at": page.get("collected_at") or scan.get("created_at"),
+                  "status": "captured-public-html", "source_scan_id": scan["id"], "evidence_mode": "captured-public-html", "raw_html_only": True}
+        if len(json.dumps(sources + [source], ensure_ascii=False).encode("utf-8")) <= 6500:
+            sources.append(source)
+        if len(sources) >= 5:
+            break
     return sources
 
 
