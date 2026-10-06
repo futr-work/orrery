@@ -23,7 +23,7 @@ The dashboard has three views: **Website check** for a scan and its findings,
 scans and research. It opens on Website check with one primary action.
 
 Enter `quoteotter.com` or a full URL and click **Scan website**. Orrery collects
-public HTML, records page metadata and short excerpts, checks technical/content/
+public HTML, records page metadata, paragraph excerpts, table structure and source links, checks technical/content/
 schema facts, and saves a report with source evidence and a recheck for each finding.
 It does not call an AI model or paid SEO API for this scan.
 
@@ -55,12 +55,14 @@ for a connection; a fictional demo requires an explicit choice. **Try an example
 runs a fictional demo. Demo answer research uses fictional evidence even when your
 own brand is selected.
 
-AI answers now loads **recommended investigations** from the selected brand's
-latest saved website scan. The first ready question is prefilled; each suggestion
-shows its reason and exact source page. More questions and scan-based fixes are
-expandable. Editing a question is optional, and manual edits are preserved.
-Recommendations do not start research or call a model. A brand without a saved
-scan gets **Scan this brand** rather than a generic question template.
+Website check and AI answers now show **recommended changes** with an observed
+problem, proposed change, affected URLs and verification. Recommendations use
+captured canonical/title/body evidence rather than turning blog headings into fixes.
+The scanner also recognizes existing answer blocks, tables and source links.
+Additional fixes and untested buyer visibility questions are expandable. Questions
+use inferred service/category intent, and manual edits are preserved.
+Recommendations call no model. A brand without a saved scan gets **Scan this
+brand**; older metadata-only scans need a refresh for body-content analysis.
 
 When Live is disabled, the nearby explanation and **Connect OpenAI** button open
 the local key dialog. Recommendations work without a key. A configured key enables

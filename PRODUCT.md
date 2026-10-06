@@ -39,7 +39,8 @@ Semrush for practical tooling and Armadin for the swarm mechanism.
 ## Product Principles
 
 - Begin with a website and a clear next action.
-- Recommend investigations from captured source evidence before asking for a custom question.
+- Recommend specific page changes from observed problems, with evidence and verification.
+- Keep untested buyer questions separate from improvement recommendations.
 - Explain what was actually observed before recommending action.
 - Make a fictional demo an explicit choice.
 - Keep optional research and advanced evidence discoverable without clutter.

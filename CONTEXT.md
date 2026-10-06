@@ -124,3 +124,15 @@ access. Real brands never get scenario-based fictional fallback prompts. Explici
 demo examples remain labeled. Manual edits and stale-response guards are preserved.
 Recommendations do not measure visibility or start paid research automatically.
 See docs/recommendations-build.md, recommendations.py and its browser/API tests.
+
+## Recommendations from page evidence (2026-10-05)
+
+Recommendation cards now lead with an observed problem, a proposed change and a
+verification plan. New scans retain bounded body structure, counts and scope
+limits; existing short-answer, table and source-link evidence is recognized.
+Canonical targets, duplicate raw titles and sparse raw body content drive
+specific repair/review proposals. Buyer questions use explicitly inferred
+category intent and remain untested research hypotheses. Original scan records
+are preserved; read-only responses and exports add current derived advice.
+The latest QuoteOtter scan checked all 40 discovered URLs, with six detailed
+guides retaining their existing content strengths. See docs/recommendations-build.md.
