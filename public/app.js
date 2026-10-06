@@ -665,7 +665,7 @@ function renderActionCard(action, options = {}) {
             ? el("p", { class: "item-meta", text: `Other affected URLs: ${action.affected_urls.slice(1, 5).join(", ")}` })
             : null,
           Array.isArray(action.suggested_titles) && action.suggested_titles.length
-            ? el("p", { class: "item-meta", text: `Suggested titles: ${action.suggested_titles.slice(0, 4).join("; ")}` })
+            ? el("p", { class: "item-meta", text: `Unverified title drafts: ${action.suggested_titles.slice(0, 4).map((item) => typeof item === "string" ? item : text(item.title, "")).filter(Boolean).join("; ")}` })
             : null,
         ])
         : null,

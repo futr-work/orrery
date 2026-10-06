@@ -202,7 +202,10 @@ test("recommendations remain usable on mobile without overflow", async () => {
   await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
   await page.locator("#nav-answers").click();
   await page.waitForSelector("#view-answers:not([hidden])");
-  await page.waitForFunction(() => document.body.textContent?.includes("Compare Local Service Quotes by ZIP"));
+  const quoteProjectId = await page.locator("#project-select option", { hasText: "QuoteOtter" }).first().getAttribute("value");
+  await page.locator("#project-select").selectOption(quoteProjectId);
+  await page.locator("#recommendations-panel article.primary").waitFor({ state: "visible" });
+  assert.match(await page.locator("#recommendations-panel article.primary").textContent(), /Change.*Verify.*Evidence page/s);
   await assertNoHorizontalOverflow(page, "mobile recommendations view");
   const questionBox = await page.locator("#mission-intent").boundingBox();
   assert.ok(questionBox, "mobile question input is rendered");
