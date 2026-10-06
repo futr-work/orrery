@@ -284,6 +284,22 @@ class SiteScanComparisonTests(unittest.TestCase):
 
 
 class FullCrawlCoverageBoundaryTests(unittest.TestCase):
+    def test_tracking_only_link_discovers_its_canonical_destination(self):
+        root = "https://example.com/"
+        tracked, canonical = root + "offer?utm_source=article&utm_campaign=buyer", root + "offer"
+        fetcher = FakeFetcher({
+            root + "robots.txt": html_doc(root + "robots.txt", "", 404, "text/plain"),
+            root + "sitemap.xml": html_doc(root + "sitemap.xml", "", 404, "application/xml"),
+            root: html_doc(root, f'<title>Home</title><h1>Home</h1><a href="{tracked}">Offer</a>'),
+            canonical: html_doc(canonical, "<title>Offer</title><h1>Offer</h1>"),
+        })
+        result = sitescan.SiteScanner(fetcher).scan(root, {"crawl_mode": "full"})
+        self.assertIn(canonical, fetcher.requests)
+        self.assertNotIn(tracked, fetcher.requests)
+        self.assertEqual(result["coverage"]["checked"], 2)
+        self.assertTrue(result["coverage"]["complete"])
+        self.assertIn(tracked, result["coverage"]["skipped_urls"])
+
     def test_exact_request_budget_can_complete_an_exhausted_frontier(self):
         root = "https://example.com/"
         fetcher = FakeFetcher({

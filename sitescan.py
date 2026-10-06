@@ -426,6 +426,11 @@ def extract_link_data(
     for href in hrefs:
         normalized = normalize_candidate_url(href, base_url, allowed_hosts, allowed_ports)
         if normalized:
+            original_url = normalize_excluded_url(href, base_url, allowed_hosts, allowed_ports)
+            if original_url and original_url != normalized and urllib.parse.urlparse(original_url).query:
+                if original_url not in seen_excluded:
+                    excluded.append(original_url)
+                    seen_excluded.add(original_url)
             if normalized not in seen:
                 if len(links) >= MAX_LINKS_PER_PAGE:
                     truncated = True
@@ -454,8 +459,12 @@ def normalize_candidate_url(href: str, base_url: str, allowed_hosts: set[str], a
     if not href or href.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
         return ""
     absolute = urllib.parse.urljoin(base_url, href)
-    if urllib.parse.urlparse(absolute).query:
-        return ""
+    query = urllib.parse.urlparse(absolute).query
+    if query:
+        tracking_keys = {"gclid", "dclid", "fbclid", "msclkid", "mc_cid", "mc_eid", "_ga", "_gl"}
+        parameters = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        if not parameters or any(not (key.lower().startswith("utm_") or key.lower() in tracking_keys) for key, _ in parameters):
+            return ""
     try:
         normalized = normalize_scan_url(absolute)
     except ValueError:
