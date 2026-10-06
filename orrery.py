@@ -946,7 +946,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         match = re.fullmatch(r"/api/site-scans/([^/]+)/export", path)
         if match:
-            scan = self.server.store.get_site_scan(match.group(1))
+            scan = scan_with_recommendations(self.server.store.get_site_scan(match.group(1)))
             fmt = (urllib.parse.parse_qs(parsed.query).get("format") or ["json"])[0]
             if fmt == "markdown":
                 self.download_bytes(render_site_scan_markdown(scan).encode("utf-8"), "text/markdown; charset=utf-8", scan["id"] + ".md")
@@ -957,7 +957,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         match = re.fullmatch(r"/api/site-scans/([^/]+)", path)
         if match:
-            self.json_response(self.server.store.get_site_scan(match.group(1)))
+            self.json_response(scan_with_recommendations(self.server.store.get_site_scan(match.group(1))))
             return
         match = re.fullmatch(r"/api/projects/([^/]+)/missions", path)
         if match:
@@ -1102,6 +1102,13 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def scan_with_recommendations(scan: dict[str, Any]) -> dict[str, Any]:
+    """Derive current advice on a copy; never rewrite collected scan evidence."""
+    from recommendations import build_scan_recommendations
+
+    return {**scan, "recommendations": build_scan_recommendations(scan, scan.get("project_hint") or {})}
+
+
 def render_site_scan_markdown(scan: dict[str, Any]) -> str:
     lines = ["# Orrery Website Scan", "", "- Website: " + scan["url"], "- Status: " + scan["status"], "- Collected: " + scan["created_at"], "- Evidence: public raw HTML; search rankings and AI citations were not measured.", "- Coverage: " + str(scan["progress"]["pages_scanned"]) + " pages; " + str(scan["progress"]["requests"]) + " HTTP requests.", "", "## Findings"]
     coverage = scan.get("coverage")
@@ -1123,8 +1130,14 @@ def render_site_scan_markdown(scan: dict[str, Any]) -> str:
         lines.extend(["", "### " + finding["title"], "- Severity: " + finding["severity"], "- Observation: " + finding["summary"], "- Proposed action: " + finding["proposed_action"], "- Recheck: " + finding["verification_plan"]])
         for evidence in finding.get("evidence", []):
             lines.append("- Evidence: " + evidence["url"] + "; " + evidence["field"] + " = " + str(evidence.get("observed", "")))
-    lines.extend(["", "## Suggested buyer questions"])
-    for item in scan.get("buyer_questions", []):
+    advice = scan.get("recommendations") or scan_with_recommendations(scan)["recommendations"]
+    lines.extend(["", "## Recommended changes", "", "Proposals from captured public HTML; effect on indexing and AI citations is unmeasured."])
+    for action in advice.get("actions", []):
+        lines.extend(["", "### " + action["title"], "- Observation: " + action.get("reason", ""), "- Change: " + action.get("proposed_action", ""), "- Verify: " + action.get("verification_plan", "")])
+        for item in action.get("evidence", []):
+            lines.append("- Evidence: " + item.get("url", "") + "; " + item.get("field", "") + " = " + str(item.get("observed", "")))
+    lines.extend(["", "## Untested buyer visibility questions"])
+    for item in advice.get("investigations", []):
         lines.append("- " + item["question"])
     lines.extend(["", "## Saved page observations"])
     for page in scan.get("pages", []):
