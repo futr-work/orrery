@@ -4,6 +4,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="orrery-ui-version" content="__ORRERY_UI_VERSION__" />
     <title>Orrery Research Console</title>
     <link rel="stylesheet" href="/style.css" />
   </head>
@@ -25,6 +26,10 @@
       </div>
     </header>
 
+    <div id="dashboard-update-notice" class="dashboard-update-notice" role="status" hidden>
+      <span>A dashboard update is ready. Reload to use the latest features; your question and limits will be kept.</span>
+      <button id="reload-dashboard" class="button button-secondary" type="button">Reload dashboard</button>
+    </div>
     <nav id="workspace-nav" class="workspace-nav" aria-label="Workspace">
       <button id="nav-website" type="button" aria-current="page">Website check</button>
       <button id="nav-answers" type="button">AI answers</button>

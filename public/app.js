@@ -1,6 +1,9 @@
 const TERMINAL_STATUSES = new Set(["completed", "partial", "cancelled", "budget_exceeded", "failed"]);
 const ACTIVE_STATUSES = new Set(["queued", "running"]);
 const NVIDIA_DEFAULT_PROMPT = "Review this website and recommend the most useful SEO/AEO changes. Explain the source evidence and how to verify each change. Recognize what already works.";
+const UI_VERSION_META = document.querySelector('meta[name="orrery-ui-version"]')?.getAttribute?.("content") || "";
+const LOADED_UI_VERSION = UI_VERSION_META.includes("__") ? "" : UI_VERSION_META;
+let dashboardVersionCheck = null;
 
 const state = {
   csrfToken: "",
@@ -356,6 +359,7 @@ function showWorkspace(view, options = {}) {
   els.skipLink.textContent = views[selected].skip;
   updateHeaderControls();
   const heading = views[selected].heading;
+  if (selected === "answers" && state.csrfToken) checkDashboardVersion();
   heading.setAttribute("tabindex", "-1");
   if (options.focus !== false) {
     heading.focus({ preventScroll: true });
@@ -376,6 +380,9 @@ function toast(message, tone = "neutral") {
 
 async function api(path, options = {}) {
   const method = options.method || "GET";
+  if (method !== "GET" && !(await checkDashboardVersion())) {
+    throw new Error("A dashboard update is ready. Reload to continue; your question and limits will be kept.");
+  }
   const headers = { Accept: "application/json", ...(options.headers || {}) };
   if (method !== "GET") {
     headers["Content-Type"] = "application/json";
@@ -394,9 +401,68 @@ async function api(path, options = {}) {
     payload = await response.json();
   }
   if (!response.ok) {
+    if (method !== "GET" && response.status === 403 && payload.error === "csrf validation failed" && !options.csrfRetried) {
+      const fresh = await api("/api/bootstrap");
+      state.csrfToken = fresh.csrf_token || "";
+      state.capabilities = fresh.capabilities || state.capabilities;
+      renderCapabilities();
+      return api(path, { ...options, csrfRetried: true });
+    }
     throw new Error(payload.error || `Request failed with HTTP ${response.status}`);
   }
   return payload;
+}
+
+async function checkDashboardVersion() {
+  if (!LOADED_UI_VERSION) return true;
+  if (dashboardVersionCheck) return dashboardVersionCheck;
+  dashboardVersionCheck = (async () => {
+    const response = await fetch("/api/ui-version", { headers: { Accept: "application/json" }, cache: "no-store" });
+    if (!response.ok) return true;
+    const current = await response.json();
+    const updated = Boolean(current.version && current.version !== LOADED_UI_VERSION);
+    const notice = document.querySelector("#dashboard-update-notice");
+    if (notice) notice.hidden = !updated;
+    return !updated;
+  })().catch(() => true).finally(() => { dashboardVersionCheck = null; });
+  return dashboardVersionCheck;
+}
+
+function reloadDashboard() {
+  const draft = {
+    question: els.missionIntent.value, project: state.activeProjectId,
+    mode: els.missionForm.elements.mode.value, view: state.currentView,
+    calls: document.querySelector("#max-calls").value,
+    seconds: document.querySelector("#max-seconds").value,
+    cost: document.querySelector("#max-cost").value,
+    missionId: state.activeMission?.id || null,
+  };
+  try { window.sessionStorage.setItem("orrery.reloadDraft", JSON.stringify(draft)); }
+  catch { toast("The browser could not preserve your draft. Copy your question before reloading.", "bad"); return; }
+  window.location.reload();
+}
+
+async function restoreReloadDraft() {
+  let saved;
+  try {
+    saved = JSON.parse(window.sessionStorage.getItem("orrery.reloadDraft") || "null");
+    window.sessionStorage.removeItem("orrery.reloadDraft");
+  } catch { return; }
+  if (!saved || typeof saved.question !== "string") return;
+  if (state.projects.some((project) => project.id === saved.project)) setActiveProject(saved.project);
+  if (saved.missionId) {
+    try { await loadMission(saved.missionId); } catch { /* The draft is still recoverable. */ }
+  }
+  // Mark a restored question as manual before asynchronous recommendations arrive.
+  state.generatedQuestion = null;
+  els.missionIntent.value = saved.question;
+  for (const [selector, value] of [["#max-calls", saved.calls], ["#max-seconds", saved.seconds], ["#max-cost", saved.cost]]) {
+    if (value !== undefined) document.querySelector(selector).value = value;
+  }
+  if (["sandbox", "nvidia", "live"].includes(saved.mode)) els.missionForm.elements.mode.value = saved.mode;
+  updateModeLabel();
+  updateLaunchState();
+  showWorkspace(saved.view || "answers", { focus: false });
 }
 
 function activeProject() {
@@ -2309,6 +2375,9 @@ async function handleNvidiaConfig(event) {
 }
 
 function bindEvents() {
+  document.querySelector("#reload-dashboard")?.addEventListener("click", reloadDashboard);
+  window.addEventListener?.("focus", () => { checkDashboardVersion(); });
+  document.addEventListener?.("visibilitychange", () => { if (!document.hidden) checkDashboardVersion(); });
   els.navWebsite.addEventListener("click", () => showWorkspace("website"));
   els.navAnswers.addEventListener("click", () => showWorkspace("answers"));
   els.navReports.addEventListener("click", () => {
@@ -2413,6 +2482,7 @@ async function init() {
   showWorkspace("website", { focus: false });
   try {
     await loadBootstrap();
+    await restoreReloadDraft();
     loadScanHistory("", { hydrateLatest: true }).catch((error) => toast(error.message, "bad"));
   } catch (error) {
     els.healthPill.textContent = "API unavailable";

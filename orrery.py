@@ -4,6 +4,7 @@ import argparse
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import json
+import hashlib
 import math
 import mimetypes
 import os
@@ -33,6 +34,14 @@ MAX_SCAN_RECORD_BYTES = 50 * 1024 * 1024
 ALLOWED_SCENARIOS = {"software", "product", "local"}
 ALLOWED_MODES = {"sandbox", "live", "nvidia"}
 ACTIVE_STATUSES = {"queued", "running"}
+
+
+def ui_version() -> str:
+    public = Path(__file__).resolve().parent / "public"
+    digest = hashlib.sha256()
+    for name in ("index.html", "app.js", "style.css"):
+        digest.update((public / name).read_bytes())
+    return digest.hexdigest()[:16]
 
 
 def clamp_number(value: Any, default: float, minimum: float, maximum: float) -> float:
@@ -957,6 +966,9 @@ class Handler(BaseHTTPRequestHandler):
         return payload
 
     def route_get(self, path: str, parsed: urllib.parse.ParseResult) -> None:
+        if path == "/api/ui-version":
+            self.json_response({"version": ui_version()})
+            return
         if path == "/api/health":
             self.json_response({"ok": True})
             return
@@ -964,6 +976,7 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(
                 {
                     "csrf_token": self.server.csrf_token,
+                    "ui_version": ui_version(),
                     "projects": self.server.store.list_projects(),
                     "capabilities": {
                         "openai_configured": self.server.config.openai_configured(),
@@ -1120,6 +1133,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json_error(404, "not found")
             return
         body = resolved.read_bytes()
+        if relative == "index.html":
+            body = body.replace(b"__ORRERY_UI_VERSION__", ui_version().encode("ascii"))
         content_type = mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
