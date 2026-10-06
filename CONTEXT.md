@@ -109,6 +109,6 @@ deduplicated link frontier are followed, including sitemap-declared query pages.
 Robots/public-network boundaries remain. Coverage reports discovered, checked,
 pending, failed, blocked and excluded URLs and cannot silently claim completeness
 after truncation or operational stops. Legacy samples remain distinct. The real
-QuoteOtter crawl completed 39 discovered URLs with 39 checked, none pending or
+QuoteOtter crawl completed 40 discovered URLs with 40 checked, none pending or
 failed, and six excluded tracking variants. See docs/full-site-crawl.md for the
-contract and current evidence; the 39-page result is persisted in the local app.
+contract and current evidence; the 40-page result is persisted in the local app.

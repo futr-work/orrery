@@ -72,12 +72,17 @@ robots rules. Optional limits reject non-finite, fractional or invalid inputs.
 An admitted-request stop keeps the current unchecked URL pending; HTTP errors are
 saved as evidence and keep coverage incomplete while other URLs continue.
 
-Root verification passed 98 Python tests, 31 client behavior checks, four full-crawl
+Root verification passed 99 Python tests, 31 client behavior checks, four full-crawl
 browser journeys and five existing dashboard journeys. The generated browser site
 has over 120 pages; its transport is explicitly a fixture. The real QuoteOtter
-full crawl stored `scan_ef71eb8fd05143c6`: 39 discovered, 39 checked, zero remaining,
-zero failures, six excluded tracking variants, 41 HTTP requests, 11.768 seconds,
+full crawl stored `scan_32ed1074d8a9422d`: 40 discovered, 40 checked, zero remaining,
+zero failures, six excluded tracking variants, 42 HTTP requests, 9.127 seconds,
 complete coverage for the discovered crawlable frontier.
+
+Live validation found one additional destination linked only with UTM parameters.
+Ordinary links now strip known tracking-only parameters and discover the canonical
+destination while preserving excluded variant provenance. Content-bearing query
+traps stay excluded from ordinary links; authoritative sitemap queries stay intact.
 
 The standard document sizes/compression behavior were checked against the
 [Sitemaps protocol](https://www.sitemaps.org/protocol.html). Runtime reports,
