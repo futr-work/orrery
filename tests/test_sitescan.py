@@ -283,6 +283,65 @@ class SiteScanComparisonTests(unittest.TestCase):
         )
 
 
+class FullCrawlCoverageBoundaryTests(unittest.TestCase):
+    def test_exact_request_budget_can_complete_an_exhausted_frontier(self):
+        root = "https://example.com/"
+        fetcher = FakeFetcher({
+            root + "robots.txt": html_doc(root + "robots.txt", "", 404, "text/plain"),
+            root + "sitemap.xml": html_doc(root + "sitemap.xml", "", 404, "application/xml"),
+            root: html_doc(root, "<title>Home</title><h1>Home</h1>"),
+        })
+        result = sitescan.SiteScanner(fetcher).scan(root, {"crawl_mode": "full", "max_requests": 3})
+        self.assertEqual(result["progress"]["requests"], 3)
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(result["coverage"]["complete"])
+        self.assertEqual(result["coverage"]["remaining"], 0)
+
+    def test_request_admission_stop_keeps_the_unchecked_url_pending(self):
+        root = "https://example.com/"
+        fetcher = FakeFetcher({
+            root + "robots.txt": html_doc(root + "robots.txt", "", 404, "text/plain"),
+            root + "sitemap.xml": html_doc(root + "sitemap.xml", "", 404, "application/xml"),
+            root: html_doc(root, "<title>Home</title><h1>Home</h1>"),
+        })
+        result = sitescan.SiteScanner(fetcher).scan(root, {"crawl_mode": "full", "max_requests": 2})
+        self.assertEqual(result["stopping_reason"], "request_limit")
+        self.assertEqual(result["coverage"]["pending_urls"], [root])
+        self.assertEqual(result["coverage"]["remaining"], 1)
+        self.assertFalse(result["coverage"]["complete"])
+
+    def test_sitemap_query_urls_obey_query_specific_robots_rules(self):
+        root = "https://example.com/"
+        catalog = root + "catalog?id=7"
+        fetcher = FakeFetcher({
+            root + "robots.txt": html_doc(root + "robots.txt", "User-agent: *\nDisallow: /*?*\nSitemap: https://example.com/sitemap.xml", content_type="text/plain"),
+            root + "sitemap.xml": html_doc(root + "sitemap.xml", f"<urlset><url><loc>{catalog}</loc></url></urlset>", content_type="application/xml"),
+            root: html_doc(root, "<title>Home</title><h1>Home</h1>"),
+        })
+        result = sitescan.SiteScanner(fetcher).scan(root, {"crawl_mode": "full"})
+        self.assertNotIn(catalog, fetcher.requests)
+        self.assertIn(catalog, result["coverage"]["blocked_urls"])
+        self.assertEqual(result["coverage"]["blocked"], 1)
+
+    def test_http_error_is_recorded_and_does_not_claim_complete_coverage(self):
+        root = "https://example.com/"
+        broken, healthy = root + "broken", root + "healthy"
+        fetcher = FakeFetcher({
+            root + "robots.txt": html_doc(root + "robots.txt", "", 404, "text/plain"),
+            root + "sitemap.xml": html_doc(root + "sitemap.xml", f"<urlset><url><loc>{broken}</loc></url><url><loc>{healthy}</loc></url></urlset>", content_type="application/xml"),
+            root: html_doc(root, "<title>Home</title><h1>Home</h1>"),
+            broken: html_doc(broken, "<title>Not found</title><h1>Not found</h1>", 404),
+            healthy: html_doc(healthy, "<title>Healthy</title><h1>Healthy</h1>"),
+        })
+        result = sitescan.SiteScanner(fetcher).scan(root, {"crawl_mode": "full"})
+        self.assertEqual(result["coverage"]["checked"], 2)
+        self.assertEqual(result["coverage"]["failed"], 1)
+        self.assertEqual(result["coverage"]["remaining"], 0)
+        self.assertFalse(result["coverage"]["complete"])
+        self.assertEqual(result["status"], "partial")
+        self.assertTrue(any(page["url"] == broken and page["status_code"] == 404 for page in result["pages"]))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -593,3 +652,215 @@ class SiteScanFinalRegressionTests(unittest.TestCase):
             sitescan.normalize_candidate_url("http://www.example.com/pricing", "http://example.com/", allowed_hosts, {80}),
             "http://www.example.com/pricing",
         )
+
+
+class SiteScannerFullCrawlTests(unittest.TestCase):
+    def test_normalize_scan_limits_defaults_full_and_accepts_explicit_100_cap(self):
+        full = sitescan.normalize_scan_limits({})
+        self.assertEqual(full["crawl_mode"], "full")
+        self.assertIsNone(full["max_pages"])
+        self.assertEqual(full["max_requests"], 20_000)
+        self.assertEqual(full["max_seconds"], 3_600)
+
+        sample_compat = sitescan.normalize_scan_limits({"max_pages": 100})
+        self.assertEqual(sample_compat["crawl_mode"], "sample")
+        self.assertEqual(sample_compat["max_pages"], 100)
+        self.assertEqual(sample_compat["max_requests"], 24)
+        self.assertEqual(sample_compat["max_seconds"], 60)
+
+        explicit_full_cap = sitescan.normalize_scan_limits({"crawl_mode": "full", "max_pages": 100})
+        self.assertEqual(explicit_full_cap["crawl_mode"], "full")
+        self.assertEqual(explicit_full_cap["max_pages"], 100)
+        self.assertEqual(explicit_full_cap["max_requests"], 20_000)
+
+        with self.assertRaises(ValueError):
+            sitescan.normalize_scan_limits({"max_requests": 999_999})
+        with self.assertRaises(ValueError):
+            sitescan.normalize_scan_limits({"max_seconds": 999_999})
+
+        with self.assertRaises(ValueError):
+            sitescan.normalize_scan_limits({"max_pages": 0})
+        with self.assertRaises(ValueError):
+            sitescan.normalize_scan_limits({"max_pages": True})
+        with self.assertRaises(ValueError):
+            sitescan.normalize_scan_limits({"max_pages": False})
+
+    def test_default_full_crawl_persists_more_than_100_pages_until_frontier_exhausted(self):
+        root = "https://example.com/"
+        documents = {
+            "https://example.com/robots.txt": html_doc(
+                "https://example.com/robots.txt",
+                "Sitemap: https://example.com/sitemap.xml",
+                content_type="text/plain",
+            ),
+            root: html_doc(root, "<title>Home</title><h1>Home</h1>"),
+        }
+        locs = ["<loc>https://example.com/</loc>"]
+        for i in range(120):
+            url = f"https://example.com/page-{i}"
+            locs.append(f"<loc>{url}</loc>")
+            documents[url] = html_doc(url, f"<title>Page {i}</title><h1>Page {i}</h1>")
+        documents["https://example.com/sitemap.xml"] = html_doc(
+            "https://example.com/sitemap.xml",
+            "<urlset>" + "".join(locs) + "</urlset>",
+            content_type="application/xml",
+        )
+        fetcher = FakeFetcher(documents)
+
+        result = sitescan.SiteScanner(fetcher=fetcher).scan(root, {})
+
+        self.assertEqual(result["crawl_mode"], "full")
+        self.assertIsNone(result["limits"]["max_pages"])
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(result["coverage"]["complete"])
+        self.assertGreater(len(result["pages"]), 100)
+        self.assertEqual(result["coverage"]["checked"], len(result["pages"]))
+        self.assertEqual(result["coverage"]["remaining"], 0)
+
+    def test_nested_sitemap_indexes_process_all_children_and_cycles_once(self):
+        root = "https://example.com/"
+        docs = {
+            "https://example.com/robots.txt": html_doc(
+                "https://example.com/robots.txt",
+                "Sitemap: https://example.com/sitemap.xml",
+                content_type="text/plain",
+            ),
+            root: html_doc(root, "<title>Home</title><h1>Home</h1>"),
+            "https://example.com/sitemap.xml": html_doc(
+                "https://example.com/sitemap.xml",
+                """
+                <sitemapindex>
+                  <loc>https://example.com/child-a.xml</loc>
+                  <loc>https://example.com/child-b.xml</loc>
+                  <loc>https://example.com/child-c.xml</loc>
+                  <loc>https://example.com/sitemap.xml</loc>
+                </sitemapindex>
+                """,
+                content_type="application/xml",
+            ),
+            "https://example.com/child-a.xml": html_doc(
+                "https://example.com/child-a.xml",
+                "<urlset><loc>https://example.com/a</loc></urlset>",
+                content_type="application/xml",
+            ),
+            "https://example.com/child-b.xml": html_doc(
+                "https://example.com/child-b.xml",
+                "<sitemapindex><loc>https://example.com/nested-b.xml</loc></sitemapindex>",
+                content_type="application/xml",
+            ),
+            "https://example.com/nested-b.xml": html_doc(
+                "https://example.com/nested-b.xml",
+                "<urlset><loc>https://example.com/b</loc></urlset>",
+                content_type="application/xml",
+            ),
+            "https://example.com/child-c.xml": html_doc(
+                "https://example.com/child-c.xml",
+                "<urlset><loc>https://example.com/c</loc></urlset>",
+                content_type="application/xml",
+            ),
+            "https://example.com/a": html_doc("https://example.com/a", "<title>A</title><h1>A</h1>"),
+            "https://example.com/b": html_doc("https://example.com/b", "<title>B</title><h1>B</h1>"),
+            "https://example.com/c": html_doc("https://example.com/c", "<title>C</title><h1>C</h1>"),
+        }
+
+        result = sitescan.SiteScanner(fetcher=FakeFetcher(docs)).scan(root, {})
+        urls = {page["url"] for page in result["pages"]}
+
+        self.assertTrue({root, "https://example.com/a", "https://example.com/b", "https://example.com/c"}.issubset(urls))
+        self.assertEqual(result["coverage"]["sitemaps_checked"], 5)
+        self.assertEqual(result["status"], "completed")
+
+    def test_wide_links_over_80_are_discovered_but_persisted_as_bounded_sample(self):
+        root = "https://example.com/"
+        links = "".join(f'<a href="/wide-{i}">Wide {i}</a>' for i in range(150))
+        docs = {
+            "https://example.com/robots.txt": html_doc("https://example.com/robots.txt", "", status_code=404, content_type="text/plain"),
+            root: html_doc(root, f"<title>Home</title><h1>Home</h1>{links}"),
+        }
+        for i in range(150):
+            docs[f"https://example.com/wide-{i}"] = html_doc(f"https://example.com/wide-{i}", f"<title>Wide {i}</title><h1>Wide {i}</h1>")
+
+        result = sitescan.SiteScanner(fetcher=FakeFetcher(docs)).scan(root, {})
+        urls = {page["url"] for page in result["pages"]}
+        home = next(page for page in result["pages"] if page["url"] == root)
+
+        self.assertIn("https://example.com/wide-149", urls)
+        self.assertEqual(len(result["pages"]), 151)
+        self.assertEqual(home["internal_link_count"], 150)
+        self.assertEqual(len(home["internal_links"]), 100)
+        self.assertTrue(home["internal_links_truncated"])
+
+    def test_failed_page_fetch_continues_and_records_partial_coverage(self):
+        root = "https://example.com/"
+        fetcher = FakeFetcher(
+            {
+                "https://example.com/robots.txt": html_doc("https://example.com/robots.txt", "", status_code=404, content_type="text/plain"),
+                root: html_doc(root, '<title>Home</title><h1>Home</h1><a href="/ok">OK</a><a href="/fail">Fail</a>'),
+                "https://example.com/ok": html_doc("https://example.com/ok", "<title>OK</title><h1>OK</h1>"),
+                "https://example.com/fail": RuntimeError("boom"),
+            }
+        )
+
+        result = sitescan.SiteScanner(fetcher=fetcher).scan(root, {})
+        urls = {page["url"] for page in result["pages"]}
+
+        self.assertIn("https://example.com/ok", urls)
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(result["coverage"]["complete"])
+        self.assertEqual(result["coverage"]["failed"], 1)
+        self.assertIn("https://example.com/fail", result["coverage"]["failed_urls"])
+
+    def test_optional_page_cap_100_is_respected_without_hard_20_ceiling(self):
+        root = "https://example.com/"
+        docs = {
+            "https://example.com/robots.txt": html_doc("https://example.com/robots.txt", "Sitemap: https://example.com/sitemap.xml", content_type="text/plain"),
+            root: html_doc(root, "<title>Home</title><h1>Home</h1>"),
+        }
+        locs = ["<loc>https://example.com/</loc>"]
+        for i in range(130):
+            url = f"https://example.com/capped-{i}"
+            locs.append(f"<loc>{url}</loc>")
+            docs[url] = html_doc(url, f"<title>Capped {i}</title><h1>Capped {i}</h1>")
+        docs["https://example.com/sitemap.xml"] = html_doc(
+            "https://example.com/sitemap.xml",
+            "<urlset>" + "".join(locs) + "</urlset>",
+            content_type="application/xml",
+        )
+
+        result = sitescan.SiteScanner(fetcher=FakeFetcher(docs)).scan(root, {"crawl_mode": "full", "max_pages": 100})
+
+        self.assertEqual(result["crawl_mode"], "full")
+        self.assertEqual(result["limits"]["max_pages"], 100)
+        self.assertEqual(len(result["pages"]), 100)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["stopping_reason"], "page_limit")
+        self.assertGreater(result["coverage"]["remaining"], 0)
+
+    def test_sitemap_query_urls_keep_identity_while_anchor_queries_are_excluded(self):
+        root = "https://example.com/"
+        docs = {
+            "https://example.com/robots.txt": html_doc("https://example.com/robots.txt", "Sitemap: https://example.com/sitemap.xml", content_type="text/plain"),
+            "https://example.com/sitemap.xml": html_doc(
+                "https://example.com/sitemap.xml",
+                """
+                <urlset>
+                  <loc>https://example.com/catalog?item=12</loc>
+                  <loc>https://example.com/catalog?item=13</loc>
+                </urlset>
+                """,
+                content_type="application/xml",
+            ),
+            root: html_doc(root, '<title>Home</title><h1>Home</h1><a href="/search?q=trap">Search</a>'),
+            "https://example.com/catalog?item=12": html_doc("https://example.com/catalog?item=12", "<title>Item 12</title><h1>Item 12</h1>"),
+            "https://example.com/catalog?item=13": html_doc("https://example.com/catalog?item=13", "<title>Item 13</title><h1>Item 13</h1>"),
+            "https://example.com/search?q=trap": html_doc("https://example.com/search?q=trap", "<title>Trap</title><h1>Trap</h1>"),
+        }
+
+        result = sitescan.SiteScanner(fetcher=FakeFetcher(docs)).scan(root, {})
+        urls = {page["url"] for page in result["pages"]}
+
+        self.assertIn("https://example.com/catalog?item=12", urls)
+        self.assertIn("https://example.com/catalog?item=13", urls)
+        self.assertNotIn("https://example.com/search?trap", urls)
+        self.assertNotIn("https://example.com/search?q=trap", [page["url"] for page in result["pages"]])
+        self.assertIn("https://example.com/search?q=trap", result["coverage"]["skipped_urls"])

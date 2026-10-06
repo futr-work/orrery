@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import html
+from collections import deque
 import ipaddress
 import json
+import math
 import re
 import time
 import urllib.parse
@@ -14,17 +16,23 @@ from typing import Any, Callable
 from providers import fetch_public_document, normalize_space, strip_html
 
 
-DEFAULT_MAX_PAGES = 10
-DEFAULT_MAX_REQUESTS = 24
-DEFAULT_MAX_SECONDS = 60
-HARD_MAX_PAGES = 20
-HARD_MAX_REQUESTS = 60
-HARD_MAX_SECONDS = 180
-MAX_QUEUE_URLS = 120
-MAX_LINKS_PER_PAGE = 80
-MAX_SITEMAPS = 2
-MAX_XML_CHARS = 220_000
-MAX_HTML_CHARS = 260_000
+SAMPLE_DEFAULT_MAX_PAGES = 10
+SAMPLE_DEFAULT_MAX_REQUESTS = 24
+SAMPLE_DEFAULT_MAX_SECONDS = 60
+FULL_DEFAULT_MAX_REQUESTS = 20_000
+FULL_DEFAULT_MAX_SECONDS = 3_600
+HARD_MAX_REQUESTS = 200_000
+HARD_MAX_SECONDS = 86_400
+MAX_FRONTIER_URLS = 250_000
+MAX_LINKS_PER_PAGE = 5_000
+MAX_XML_CHARS = 50 * 1024 * 1024
+MAX_HTML_CHARS = 2 * 1024 * 1024
+HTML_FETCH_MAX_BYTES = 2 * 1024 * 1024
+SITEMAP_FETCH_MAX_BYTES = 50 * 1024 * 1024
+ROBOTS_FETCH_MAX_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_PAGES = SAMPLE_DEFAULT_MAX_PAGES
+DEFAULT_MAX_REQUESTS = SAMPLE_DEFAULT_MAX_REQUESTS
+DEFAULT_MAX_SECONDS = SAMPLE_DEFAULT_MAX_SECONDS
 USER_AGENT = "OrreryMVP"
 RAW_HTML_SCOPE_WARNING = "Raw public HTML only; JavaScript was not rendered or executed."
 SKIP_PATH_RE = re.compile(
@@ -91,7 +99,59 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{hashlib.sha256(f'{prefix}:{time.time_ns()}'.encode()).hexdigest()[:16]}"
 
 
-def normalize_scan_url(value: str) -> str:
+def positive_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError(f"{field} must be a positive integer")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{field} must be a positive integer") from None
+    if not math.isfinite(number) or number <= 0 or not number.is_integer():
+        raise ValueError(f"{field} must be a positive integer")
+    return int(number)
+
+
+def optional_positive_int(value: Any, field: str) -> int | None:
+    if value is None or value == "":
+        return None
+    return positive_int(value, field)
+
+
+def bounded_positive_int(value: Any, default: int, hard_max: int, field: str) -> int:
+    if value is None or value == "":
+        return default
+    number = positive_int(value, field)
+    if number > hard_max:
+        raise ValueError(f"{field} must be between 1 and {hard_max}")
+    return number
+
+
+def normalize_scan_limits(payload: dict[str, Any] | None) -> dict[str, Any]:
+    payload = {} if payload is None else payload
+    if not isinstance(payload, dict):
+        raise ValueError("scan limits must be an object")
+    mode_value = payload.get("crawl_mode")
+    if mode_value is not None and not isinstance(mode_value, str):
+        raise ValueError("crawl_mode must be full or sample")
+    raw_mode = (mode_value or "").strip().lower()
+    pages_value = payload.get("max_pages")
+    has_explicit_pages = pages_value is not None and pages_value != ""
+    if raw_mode and raw_mode not in {"full", "sample"}:
+        raise ValueError("crawl_mode must be full or sample")
+    if not raw_mode:
+        raw_mode = "sample" if has_explicit_pages else "full"
+    if raw_mode == "sample":
+        max_pages = optional_positive_int(payload.get("max_pages"), "max_pages") or SAMPLE_DEFAULT_MAX_PAGES
+        max_requests = bounded_positive_int(payload.get("max_requests"), SAMPLE_DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS, "max_requests")
+        max_seconds = bounded_positive_int(payload.get("max_seconds"), SAMPLE_DEFAULT_MAX_SECONDS, HARD_MAX_SECONDS, "max_seconds")
+    else:
+        max_pages = optional_positive_int(payload.get("max_pages"), "max_pages")
+        max_requests = bounded_positive_int(payload.get("max_requests"), FULL_DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS, "max_requests")
+        max_seconds = bounded_positive_int(payload.get("max_seconds"), FULL_DEFAULT_MAX_SECONDS, HARD_MAX_SECONDS, "max_seconds")
+    return {"crawl_mode": raw_mode, "max_pages": max_pages, "max_requests": max_requests, "max_seconds": max_seconds}
+
+
+def normalize_crawl_url(value: str, keep_query: bool = False) -> str:
     raw = (value or "").strip()
     if not raw:
         raise ValueError("url is required")
@@ -126,7 +186,12 @@ def normalize_scan_url(value: str) -> str:
     if parsed.port:
         netloc = f"{netloc}:{parsed.port}"
     path = parsed.path or "/"
-    return urllib.parse.urlunparse((parsed.scheme, netloc, path, "", "", ""))
+    query = parsed.query if keep_query else ""
+    return urllib.parse.urlunparse((parsed.scheme, netloc, path, "", query, ""))
+
+
+def normalize_scan_url(value: str) -> str:
+    return normalize_crawl_url(value, keep_query=False)
 
 
 def is_local_hostname(host: str) -> bool:
@@ -166,12 +231,12 @@ def port_allowed(parsed: urllib.parse.ParseResult, allowed_ports: set[int]) -> b
 
 def url_key(url: str) -> str:
     try:
-        normalized = normalize_scan_url(url)
+        normalized = normalize_crawl_url(url, keep_query=True)
     except ValueError:
         return ""
     parsed = urllib.parse.urlparse(normalized)
     path = parsed.path.rstrip("/") or "/"
-    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, "", "", ""))
+    return urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, "", parsed.query, ""))
 
 
 def short_words(value: str, limit: int = 35) -> str:
@@ -342,6 +407,39 @@ def collect_schema_types(value: Any, out: list[str]) -> None:
             collect_schema_types(item, out)
 
 
+def extract_link_data(
+    raw_html: str,
+    base_url: str,
+    allowed_hosts: set[str],
+    allowed_ports: set[int],
+    anchors: list[str] | None = None,
+) -> tuple[list[str], list[str], bool]:
+    links: list[str] = []
+    excluded: list[str] = []
+    seen: set[str] = set()
+    seen_excluded: set[str] = set()
+    truncated = False
+    hrefs = anchors if anchors is not None else [
+        html.unescape(match.group(1)).strip()
+        for match in re.finditer(r"""(?is)<a\b[^>]*\bhref=["']([^"']+)["']""", raw_html[:MAX_HTML_CHARS])
+    ]
+    for href in hrefs:
+        normalized = normalize_candidate_url(href, base_url, allowed_hosts, allowed_ports)
+        if normalized:
+            if normalized not in seen:
+                if len(links) >= MAX_LINKS_PER_PAGE:
+                    truncated = True
+                    continue
+                links.append(normalized)
+                seen.add(normalized)
+            continue
+        excluded_url = normalize_excluded_url(href, base_url, allowed_hosts, allowed_ports)
+        if excluded_url and excluded_url not in seen_excluded:
+            excluded.append(excluded_url)
+            seen_excluded.add(excluded_url)
+    return links, excluded, truncated
+
+
 def extract_links(
     raw_html: str,
     base_url: str,
@@ -349,20 +447,7 @@ def extract_links(
     allowed_ports: set[int],
     anchors: list[str] | None = None,
 ) -> list[str]:
-    links: list[str] = []
-    seen: set[str] = set()
-    hrefs = anchors if anchors is not None else [
-        html.unescape(match.group(1)).strip()
-        for match in re.finditer(r"""(?is)<a\b[^>]*\bhref=["']([^"']+)["']""", raw_html[:MAX_HTML_CHARS])
-    ]
-    for href in hrefs:
-        normalized = normalize_candidate_url(href, base_url, allowed_hosts, allowed_ports)
-        if normalized and normalized not in seen:
-            links.append(normalized)
-            seen.add(normalized)
-        if len(links) >= MAX_LINKS_PER_PAGE:
-            break
-    return links
+    return extract_link_data(raw_html, base_url, allowed_hosts, allowed_ports, anchors)[0]
 
 
 def normalize_candidate_url(href: str, base_url: str, allowed_hosts: set[str], allowed_ports: set[int] | None = None) -> str:
@@ -373,6 +458,43 @@ def normalize_candidate_url(href: str, base_url: str, allowed_hosts: set[str], a
         return ""
     try:
         normalized = normalize_scan_url(absolute)
+    except ValueError:
+        return ""
+    parsed = urllib.parse.urlparse(normalized)
+    if parsed.hostname not in allowed_hosts:
+        return ""
+    if allowed_ports is not None and not port_allowed(parsed, allowed_ports):
+        return ""
+    if SKIP_PATH_RE.search(parsed.path):
+        return ""
+    suffix = parsed.path.rsplit("/", 1)[-1].lower()
+    if "." in suffix and f".{suffix.rsplit('.', 1)[-1]}" in ASSET_EXTENSIONS:
+        return ""
+    return normalized
+
+
+def normalize_excluded_url(href: str, base_url: str, allowed_hosts: set[str], allowed_ports: set[int] | None = None) -> str:
+    if not href or href.startswith(("#", "mailto:", "tel:", "javascript:", "data:")):
+        return ""
+    absolute = urllib.parse.urljoin(base_url, href)
+    try:
+        normalized = normalize_crawl_url(absolute, keep_query=True)
+    except ValueError:
+        return ""
+    parsed = urllib.parse.urlparse(normalized)
+    if parsed.hostname not in allowed_hosts:
+        return ""
+    if allowed_ports is not None and not port_allowed(parsed, allowed_ports):
+        return ""
+    return normalized
+
+
+def normalize_sitemap_candidate_url(href: str, base_url: str, allowed_hosts: set[str], allowed_ports: set[int] | None = None) -> str:
+    if not href:
+        return ""
+    absolute = urllib.parse.urljoin(base_url, href)
+    try:
+        normalized = normalize_crawl_url(absolute, keep_query=True)
     except ValueError:
         return ""
     parsed = urllib.parse.urlparse(normalized)
@@ -406,10 +528,8 @@ def normalize_resource_url(href: str, base_url: str, allowed_hosts: set[str], al
     if not href:
         return ""
     absolute = urllib.parse.urljoin(base_url, href)
-    if urllib.parse.urlparse(absolute).query:
-        return ""
     try:
-        normalized = normalize_scan_url(absolute)
+        normalized = normalize_crawl_url(absolute, keep_query=True)
     except ValueError:
         return ""
     parsed = urllib.parse.urlparse(normalized)
@@ -451,7 +571,7 @@ def parse_robots(text: str, robots_url: str) -> RobotsRules:
         groups.append(RobotsGroup(current_agents, current_rules))
 
     selected = select_robots_rules(groups, USER_AGENT)
-    return RobotsRules(True, selected, selected, sitemaps[:MAX_SITEMAPS], "available")
+    return RobotsRules(True, selected, selected, sitemaps, "available")
 
 
 def select_robots_rules(groups: list[RobotsGroup], user_agent: str) -> list[tuple[str, str]]:
@@ -500,7 +620,13 @@ def robots_rule_matches(path: str, rule: str) -> bool:
 
 class SiteScanner:
     def __init__(self, fetcher: Callable[..., dict[str, Any]] | None = None) -> None:
+        self.default_fetcher = fetcher is None
         self.fetcher = fetcher or fetch_public_document
+
+    def fetch_document(self, url: str, *, timeout_seconds: float, max_redirects: int, on_request: Callable[[str], Any], max_bytes: int | None = None) -> dict[str, Any]:
+        if self.default_fetcher and max_bytes is not None:
+            return self.fetcher(url, timeout_seconds=timeout_seconds, max_redirects=max_redirects, on_request=on_request, max_bytes=max_bytes)
+        return self.fetcher(url, timeout_seconds=timeout_seconds, max_redirects=max_redirects, on_request=on_request)
 
     def scan(
         self,
@@ -509,50 +635,120 @@ class SiteScanner:
         update: Callable[[dict[str, Any]], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
-        limits = limits or {}
+        normalized_limits = normalize_scan_limits(limits)
+        crawl_mode = normalized_limits["crawl_mode"]
+        max_pages = normalized_limits["max_pages"]
+        max_requests = normalized_limits["max_requests"]
+        max_seconds = normalized_limits["max_seconds"]
         start_url = normalize_scan_url(url)
         parsed_start = urllib.parse.urlparse(start_url)
         allowed_hosts = same_site_hosts(parsed_start.hostname or "")
         allowed_ports = allowed_ports_for_seed(parsed_start)
-        max_pages = clamp_limit(limits.get("max_pages"), DEFAULT_MAX_PAGES, HARD_MAX_PAGES)
-        max_requests = clamp_limit(limits.get("max_requests"), DEFAULT_MAX_REQUESTS, HARD_MAX_REQUESTS)
-        max_seconds = clamp_limit(limits.get("max_seconds"), DEFAULT_MAX_SECONDS, HARD_MAX_SECONDS)
         started = time.monotonic()
         requests = 0
         warnings: list[str] = [RAW_HTML_SCOPE_WARNING]
         resources: list[dict[str, Any]] = []
         pages: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        queue: list[str] = [start_url]
+        discovered_keys: set[str] = set()
+        seen_pages: set[str] = set()
+        frontier: deque[str] = deque()
+        failed_urls: list[str] = []
+        blocked_urls: list[str] = []
+        skipped_urls: list[str] = []
+        sitemap_seen: set[str] = set()
+        discovery_limited = False
+        sitemap_parse_failed = False
         stopping_reason: str | None = None
         status = "running"
+        last_publish_pages = 0
+        last_publish_elapsed = 0.0
 
-        result = self.empty_result(start_url, max_pages, max_requests, max_seconds)
+        result = self.empty_result(start_url, crawl_mode, max_pages, max_requests, max_seconds)
 
         def elapsed() -> float:
             return max(0.0, time.monotonic() - started)
+
+        def unique_append(items: list[str], value: str) -> None:
+            if value and value not in items:
+                items.append(value)
+
+        def add_frontier(candidate: str) -> bool:
+            nonlocal discovery_limited
+            key = url_key(candidate)
+            if not key or key in discovered_keys:
+                return False
+            if len(discovered_keys) >= MAX_FRONTIER_URLS:
+                discovery_limited = True
+                if "URL discovery limit reached before the crawlable frontier was exhausted." not in warnings:
+                    warnings.append("URL discovery limit reached before the crawlable frontier was exhausted.")
+                unique_append(skipped_urls, candidate)
+                return False
+            discovered_keys.add(key)
+            frontier.append(candidate)
+            return True
+
+        add_frontier(start_url)
+
+        def pending_urls() -> list[str]:
+            return [item for item in frontier if url_key(item) not in seen_pages]
+
+        def coverage() -> dict[str, Any]:
+            pending = pending_urls()
+            complete = (
+                status == "completed"
+                and not pending
+                and not failed_urls
+                and not discovery_limited
+                and not sitemap_parse_failed
+            )
+            return {
+                "complete": complete,
+                "discovered": len(discovered_keys),
+                "checked": sum(1 for page in pages if 200 <= int(page.get("status_code") or 0) < 400),
+                "remaining": len(pending),
+                "failed": len(failed_urls),
+                "blocked": len(blocked_urls),
+                "skipped": len(skipped_urls),
+                "sitemaps_checked": len([item for item in resources if item.get("type") == "sitemap"]),
+                "pending_urls": pending,
+                "failed_urls": list(failed_urls),
+                "blocked_urls": list(blocked_urls),
+                "skipped_urls": list(skipped_urls),
+                "discovery_limited": discovery_limited,
+            }
 
         def progress() -> dict[str, Any]:
             return {
                 "pages_scanned": len(pages),
                 "requests": requests,
                 "elapsed_seconds": round(elapsed(), 3),
+                "remaining_urls": coverage()["remaining"],
             }
 
-        def publish() -> None:
-            nonlocal result
+        def publish(force: bool = False) -> None:
+            nonlocal result, last_publish_pages, last_publish_elapsed
+            current_elapsed = elapsed()
+            if not force and update is not None:
+                if len(pages) == 0:
+                    return
+                if len(pages) != 1 and len(pages) - last_publish_pages < 25 and current_elapsed - last_publish_elapsed < 2.0:
+                    return
             public_pages = public_page_records(pages)
             result.update(
                 {
+                    "status": status,
                     "updated_at": utc_now(),
                     "progress": progress(),
                     "pages": public_pages,
                     "resources": list(resources),
                     "warnings": list(warnings),
+                    "coverage": coverage(),
                     "project_hint": infer_project_hint(start_url, pages),
                     "roles": roles_for_scan(status, pages),
                 }
             )
+            last_publish_pages = len(pages)
+            last_publish_elapsed = current_elapsed
             if update is not None:
                 update(dict(result))
 
@@ -566,11 +762,12 @@ class SiteScanner:
             nonlocal requests
             if cancelled and cancelled():
                 raise ScanStopped("cancelled", "cancelled")
-            normalized = normalize_scan_url(request_url)
+            normalized = normalize_crawl_url(request_url, keep_query=True)
             parsed = urllib.parse.urlparse(normalized)
             if parsed.hostname not in allowed_hosts or not port_allowed(parsed, allowed_ports):
                 raise ScanStopped("redirect_out_of_scope")
-            if robots_rules is not None and path_disallowed(parsed.path or "/", robots_rules.rules):
+            request_path = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
+            if robots_rules is not None and path_disallowed(request_path, robots_rules.rules):
                 raise ScanStopped("robots_disallow")
             if requests >= max_requests:
                 raise ScanStopped("request_limit")
@@ -582,90 +779,130 @@ class SiteScanner:
             resources.append({"type": "robots", "url": robots_url_for(start_url), "status": robots.status})
             if robots.warning:
                 warnings.append(robots.warning)
+            publish(force=True)
             if not robots.allowed:
                 raise ScanStopped("robots_unavailable")
             if path_disallowed(parsed_start.path or "/", robots.rules):
                 warnings.append("Robots rules disallow the submitted path.")
+                unique_append(blocked_urls, start_url)
                 raise ScanStopped("robots_disallow")
-            for sitemap_url in robots.sitemaps[:MAX_SITEMAPS]:
-                self.collect_sitemap_urls(
+            initial_sitemaps = robots.sitemaps or [urllib.parse.urljoin(start_url, "/sitemap.xml")]
+            for sitemap_url in initial_sitemaps:
+                sitemap_parse_failed = self.collect_sitemap_urls(
                     sitemap_url,
                     lambda request_url: admit_request(request_url, robots),
                     allowed_hosts,
                     allowed_ports,
-                    queue,
+                    add_frontier,
                     resources,
                     warnings,
+                    sitemap_seen,
+                    optional=not bool(robots.sitemaps),
                     timeout_seconds=remaining_timeout(),
-                )
-            if not robots.sitemaps:
-                self.collect_sitemap_urls(
-                    urllib.parse.urljoin(start_url, "/sitemap.xml"),
-                    lambda request_url: admit_request(request_url, robots),
-                    allowed_hosts,
-                    allowed_ports,
-                    queue,
-                    resources,
-                    warnings,
-                    optional=True,
-                    timeout_seconds=remaining_timeout(),
-                )
+                ) or sitemap_parse_failed
+                publish(force=True)
+            discovery_limited = discovery_limited or any("discovery" in warning.lower() or "truncated" in warning.lower() for warning in warnings)
 
-            while queue and len(pages) < max_pages:
+            while frontier:
                 if cancelled and cancelled():
                     raise ScanStopped("cancelled", "cancelled")
                 if elapsed() > max_seconds:
                     raise ScanStopped("time_limit")
-                current = queue.pop(0)
+                if max_pages is not None and len(pages) >= max_pages:
+                    stopping_reason = "page_limit"
+                    warnings.append("Page limit reached before the crawlable frontier was exhausted.")
+                    status = "partial"
+                    break
+                current = frontier.popleft()
                 key = url_key(current)
-                if not key or key in seen:
+                if not key or key in seen_pages:
                     continue
-                seen.add(key)
+                seen_pages.add(key)
                 parsed = urllib.parse.urlparse(current)
-                if (
-                    parsed.hostname not in allowed_hosts
-                    or not port_allowed(parsed, allowed_ports)
-                    or parsed.query
-                    or SKIP_PATH_RE.search(parsed.path)
-                ):
+                if parsed.hostname not in allowed_hosts or not port_allowed(parsed, allowed_ports):
+                    unique_append(skipped_urls, current)
                     continue
-                if path_disallowed(parsed.path or "/", robots.rules):
+                if SKIP_PATH_RE.search(parsed.path):
+                    unique_append(skipped_urls, current)
+                    continue
+                request_path = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
+                if path_disallowed(request_path, robots.rules):
+                    unique_append(blocked_urls, current)
                     warnings.append(f"Robots disallowed {parsed.path or '/'}.")
                     continue
-                document = self.fetcher(
-                    current,
-                    timeout_seconds=remaining_timeout(),
-                    max_redirects=3,
-                    on_request=lambda request_url: admit_request(request_url, robots),
-                )
-                final_url = normalize_scan_url(document.get("url", current))
+                try:
+                    document = self.fetch_document(
+                        current,
+                        timeout_seconds=remaining_timeout(),
+                        max_redirects=3,
+                        on_request=lambda request_url: admit_request(request_url, robots),
+                        max_bytes=HTML_FETCH_MAX_BYTES,
+                    )
+                except ScanStopped as exc:
+                    if exc.reason in {"robots_disallow"}:
+                        unique_append(blocked_urls, current)
+                        continue
+                    if exc.reason in {"redirect_out_of_scope"}:
+                        unique_append(skipped_urls, current)
+                        warnings.append(f"Redirect left allowed host scope: {current}")
+                        continue
+                    seen_pages.discard(key)
+                    frontier.appendleft(current)
+                    raise
+                except Exception:
+                    unique_append(failed_urls, current)
+                    warnings.append(f"Fetch failed for {current}; continuing with remaining URLs.")
+                    publish()
+                    continue
+                try:
+                    final_url = normalize_crawl_url(document.get("url", current), keep_query=True)
+                except ValueError:
+                    unique_append(skipped_urls, current)
+                    warnings.append(f"Document URL could not be normalized after fetch: {current}")
+                    continue
                 final_parsed = urllib.parse.urlparse(final_url)
                 if final_parsed.hostname not in allowed_hosts or not port_allowed(final_parsed, allowed_ports):
+                    unique_append(skipped_urls, current)
                     warnings.append(f"Redirect left allowed host scope: {current}")
+                    continue
+                final_path = (final_parsed.path or "/") + ("?" + final_parsed.query if final_parsed.query else "")
+                if path_disallowed(final_path, robots.rules):
+                    unique_append(blocked_urls, final_url)
                     continue
                 content_type = str(document.get("content_type") or "")
                 if "html" not in content_type.lower() and content_type:
                     resources.append({"type": "document", "url": final_url, "status": "non_html", "content_type": content_type})
+                    unique_append(skipped_urls, final_url)
                     continue
                 page = page_from_document(document, final_url, len(pages) + 1, allowed_hosts, allowed_ports)
                 pages.append(page)
+                if int(document.get("status_code") or 0) >= 400:
+                    unique_append(failed_urls, current)
+                    warnings.append(f"HTTP {document['status_code']} for {current}; response saved and crawl continuing.")
+                    publish()
+                    continue
+                for excluded in page.get("_excluded_links", []):
+                    unique_append(skipped_urls, excluded)
+                if page.get("internal_links_truncated"):
+                    discovery_limited = True
+                    if "Per-page link discovery limit reached; remaining links were excluded from discovery." not in warnings:
+                        warnings.append("Per-page link discovery limit reached; remaining links were excluded from discovery.")
                 for link in page["internal_links"]:
-                    if len(queue) >= MAX_QUEUE_URLS:
-                        break
-                    if url_key(link) not in seen:
-                        queue.append(link)
+                    add_frontier(link)
                 publish()
-            if queue and len(pages) >= max_pages:
-                warnings.append("Page limit reached before the crawl queue was exhausted.")
-                stopping_reason = "page_limit"
-                status = "partial"
-            elif requests >= max_requests:
-                warnings.append("Request limit reached.")
-                stopping_reason = "request_limit"
-                status = "partial"
-            else:
-                status = "completed"
-                stopping_reason = "completed"
+            if status == "running":
+                if failed_urls:
+                    stopping_reason = "failed_pages"
+                    status = "partial"
+                elif discovery_limited or sitemap_parse_failed:
+                    stopping_reason = "discovery_limited"
+                    status = "partial"
+                elif frontier:
+                    stopping_reason = "frontier_remaining"
+                    status = "partial"
+                else:
+                    status = "completed"
+                    stopping_reason = "completed"
         except ScanStopped as exc:
             status = exc.status
             stopping_reason = exc.reason
@@ -692,14 +929,15 @@ class SiteScanner:
                 "resources": resources,
                 "roles": roles_for_scan(status, pages),
                 "warnings": warnings,
+                "coverage": coverage(),
                 "stopping_reason": stopping_reason,
                 "project_hint": infer_project_hint(start_url, pages),
             }
         )
-        publish()
+        publish(force=True)
         return result
 
-    def empty_result(self, url: str, max_pages: int, max_requests: int, max_seconds: int) -> dict[str, Any]:
+    def empty_result(self, url: str, crawl_mode: str, max_pages: int | None, max_requests: int, max_seconds: int) -> dict[str, Any]:
         now = utc_now()
         return {
             "id": new_id("scan"),
@@ -709,9 +947,25 @@ class SiteScanner:
             "updated_at": now,
             "completed_at": None,
             "collection_mode": "public-html",
+            "crawl_mode": crawl_mode,
             "project_hint": infer_project_hint(url, []),
             "limits": {"max_pages": max_pages, "max_requests": max_requests, "max_seconds": max_seconds},
-            "progress": {"pages_scanned": 0, "requests": 0, "elapsed_seconds": 0.0},
+            "progress": {"pages_scanned": 0, "requests": 0, "elapsed_seconds": 0.0, "remaining_urls": 0},
+            "coverage": {
+                "complete": False,
+                "discovered": 0,
+                "checked": 0,
+                "remaining": 0,
+                "failed": 0,
+                "blocked": 0,
+                "skipped": 0,
+                "sitemaps_checked": 0,
+                "pending_urls": [],
+                "failed_urls": [],
+                "blocked_urls": [],
+                "skipped_urls": [],
+                "discovery_limited": False,
+            },
             "pages": [],
             "findings": [],
             "buyer_questions": [],
@@ -723,10 +977,10 @@ class SiteScanner:
             "changes": None,
         }
 
-    def fetch_robots(self, start_url: str, on_request: Callable[[str], None], timeout_seconds: float = 6.0) -> RobotsRules:
+    def fetch_robots(self, start_url: str, on_request: Callable[[str], Any], timeout_seconds: float = 6.0) -> RobotsRules:
         robots_url = robots_url_for(start_url)
         try:
-            document = self.fetcher(robots_url, timeout_seconds=timeout_seconds, max_redirects=2, on_request=on_request)
+            document = self.fetch_document(robots_url, timeout_seconds=timeout_seconds, max_redirects=2, on_request=on_request, max_bytes=ROBOTS_FETCH_MAX_BYTES)
         except ScanStopped:
             raise
         except Exception:
@@ -743,56 +997,74 @@ class SiteScanner:
     def collect_sitemap_urls(
         self,
         sitemap_url: str,
-        on_request: Callable[[str], None],
+        on_request: Callable[[str], Any],
         allowed_hosts: set[str],
         allowed_ports: set[int],
-        queue: list[str],
+        add_url: Callable[[str], bool],
         resources: list[dict[str, Any]],
         warnings: list[str],
+        sitemap_seen: set[str],
         optional: bool = False,
-        depth: int = 0,
         timeout_seconds: float = 6.0,
-    ) -> None:
-        if len([item for item in resources if item.get("type") == "sitemap"]) >= MAX_SITEMAPS:
-            return
-        try:
-            sitemap_url = normalize_scan_url(sitemap_url)
-            document = self.fetcher(sitemap_url, timeout_seconds=timeout_seconds, max_redirects=2, on_request=on_request)
-        except ScanStopped:
-            raise
-        except Exception as exc:
-            if not optional:
-                warnings.append(f"Sitemap fetch failed: {exc.__class__.__name__}.")
-            return
-        status_code = int(document.get("status_code") or 0)
-        resources.append({"type": "sitemap", "url": document.get("url", sitemap_url), "status": f"http_{status_code}"})
-        if status_code >= 400:
-            return
-        xml = str(document.get("html") or document.get("text") or "")[:MAX_XML_CHARS]
-        if "<sitemapindex" in xml.lower() and depth < 1:
-            for loc in re.findall(r"(?is)<loc[^>]*>(.*?)</loc>", xml)[:8]:
-                if len([item for item in resources if item.get("type") == "sitemap"]) >= MAX_SITEMAPS:
-                    break
-                child = normalize_resource_url(strip_html(loc), sitemap_url, allowed_hosts, allowed_ports)
-                if child:
-                    self.collect_sitemap_urls(
-                        child,
-                        on_request,
-                        allowed_hosts,
-                        allowed_ports,
-                        queue,
-                        resources,
-                        warnings,
-                        optional=True,
-                        depth=depth + 1,
-                        timeout_seconds=timeout_seconds,
-                    )
-                    break
-            return
-        for loc in re.findall(r"(?is)<loc[^>]*>(.*?)</loc>", xml)[:80]:
-            normalized = normalize_candidate_url(strip_html(loc), sitemap_url, allowed_hosts, allowed_ports)
-            if normalized and normalized not in queue:
-                queue.append(normalized)
+    ) -> bool:
+        parse_failed = False
+        sitemap_queue: deque[str] = deque()
+        first = normalize_resource_url(sitemap_url, sitemap_url, allowed_hosts, allowed_ports)
+        if first:
+            sitemap_queue.append(first)
+        elif not optional:
+            warnings.append(f"Sitemap URL outside crawl scope: {sitemap_url}")
+            return True
+        while sitemap_queue:
+            current = sitemap_queue.popleft()
+            key = url_key(current)
+            if not key or key in sitemap_seen:
+                continue
+            sitemap_seen.add(key)
+            try:
+                document = self.fetch_document(current, timeout_seconds=timeout_seconds, max_redirects=2, on_request=on_request, max_bytes=SITEMAP_FETCH_MAX_BYTES)
+            except ScanStopped:
+                raise
+            except Exception as exc:
+                if not optional:
+                    warnings.append(f"Sitemap fetch failed: {exc.__class__.__name__}.")
+                    parse_failed = True
+                continue
+            status_code = int(document.get("status_code") or 0)
+            final_url = str(document.get("url") or current)
+            resources.append({"type": "sitemap", "url": final_url, "status": f"http_{status_code}"})
+            if status_code >= 400:
+                if not optional:
+                    warnings.append(f"Sitemap returned HTTP {status_code}: {current}")
+                    parse_failed = True
+                continue
+            xml = str(document.get("html") or document.get("text") or "")
+            if document.get("truncated") or len(xml) > MAX_XML_CHARS:
+                warnings.append(f"Sitemap was truncated before complete parsing: {current}")
+                xml = xml[:MAX_XML_CHARS]
+                parse_failed = True
+            lower_xml = xml.lower()
+            locs = re.findall(r"(?is)<loc[^>]*>(.*?)</loc>", xml)
+            if "<sitemapindex" in lower_xml:
+                for loc in locs:
+                    child = normalize_resource_url(strip_html(loc), current, allowed_hosts, allowed_ports)
+                    if child and url_key(child) not in sitemap_seen:
+                        sitemap_queue.append(child)
+                continue
+            if "<urlset" not in lower_xml and locs:
+                warnings.append(f"Sitemap XML shape was unclear; treating loc entries as URLs: {current}")
+                parse_failed = True
+            elif "<urlset" not in lower_xml and not locs:
+                if xml.strip() and not optional:
+                    warnings.append(f"Sitemap XML could not be parsed: {current}")
+                    parse_failed = True
+                continue
+            for loc in locs:
+                raw_loc = strip_html(loc)
+                normalized = normalize_sitemap_candidate_url(raw_loc, current, allowed_hosts, allowed_ports)
+                if normalized:
+                    add_url(normalized)
+        return parse_failed
 
 
 def robots_url_for(start_url: str) -> str:
@@ -819,7 +1091,7 @@ def page_from_document(
             break
     canonical = canonical_observation(canonical_raw, final_url) if canonical_raw else ""
     types, jsonld_errors = schema_types_from_scripts(parsed.scripts)
-    links = extract_links(raw_html, final_url, allowed_hosts, allowed_ports or {80, 443}, parsed.anchors)
+    links, excluded_links, links_truncated = extract_link_data(raw_html, final_url, allowed_hosts, allowed_ports or {80, 443}, parsed.anchors)
     return {
         "id": f"page_{index:03d}",
         "url": final_url,
@@ -836,7 +1108,10 @@ def page_from_document(
         "word_count": len(re.findall(r"\b\w+\b", text)),
         "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
         "text_excerpt": short_words(text, 45),
-        "internal_links": links[:MAX_LINKS_PER_PAGE],
+        "internal_links": links,
+        "internal_link_count": len(links),
+        "internal_links_truncated": links_truncated,
+        "_excluded_links": excluded_links,
         "content_type": str(document.get("content_type") or ""),
         "raw_html_only": True,
         "_raw_html": raw_html,
@@ -844,7 +1119,15 @@ def page_from_document(
 
 
 def public_page_records(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{key: value for key, value in page.items() if key != "_raw_html"} for page in pages]
+    public_pages: list[dict[str, Any]] = []
+    for page in pages:
+        record = {key: value for key, value in page.items() if key not in {"_raw_html", "_excluded_links"}}
+        links = list(record.get("internal_links") or [])
+        record["internal_link_count"] = int(record.get("internal_link_count") or len(links))
+        record["internal_links_truncated"] = bool(record.get("internal_links_truncated") or len(links) > 100)
+        record["internal_links"] = links[:100]
+        public_pages.append(record)
+    return public_pages
 
 
 def clean_token(value: str) -> str:

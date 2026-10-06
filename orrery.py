@@ -23,11 +23,12 @@ from typing import Any
 
 from providers import MODEL_NAME, OpenAIResponsesProvider, url_matches_domain
 from swarm import MissionRunner, iso_now, new_id
-from sitescan import SiteScanner, compare_scans, normalize_scan_url
+from sitescan import SiteScanner, compare_scans, normalize_scan_url, normalize_scan_limits
 
 
 MAX_JSON_BODY_BYTES = 65_536
 MAX_TEXT_FIELD_BYTES = 12_000
+MAX_SCAN_RECORD_BYTES = 50 * 1024 * 1024
 ALLOWED_SCENARIOS = {"software", "product", "local"}
 ALLOWED_MODES = {"sandbox", "live"}
 ACTIVE_STATUSES = {"queued", "running"}
@@ -163,26 +164,20 @@ class MissionStore:
         if not isinstance(payload, dict):
             raise ValueError("scan payload must be a JSON object")
         url = normalize_scan_url(clean_text(payload.get("url"), 2048))
-        limits = {}
-        for key, default, maximum in (("max_pages", 10, 20), ("max_requests", 24, 60), ("max_seconds", 60, 180)):
-            raw = payload.get(key, default)
-            if isinstance(raw, bool):
-                raise ValueError(f"{key} must be a positive number")
-            try:
-                number = float(raw)
-            except (TypeError, ValueError):
-                raise ValueError(f"{key} must be a positive number") from None
-            if not math.isfinite(number) or number < 1 or number > maximum:
-                raise ValueError(f"{key} must be between 1 and {maximum}")
-            if key != "max_seconds" and not number.is_integer():
-                raise ValueError(f"{key} must be a whole number")
-            limits[key] = number if key == "max_seconds" else int(number)
+        limits = normalize_scan_limits(payload)
         request_id = clean_text(payload.get("client_request_id"), 180) or new_id("scanreq")
         now = iso_now()
         scan = {
             "id": new_id("scan"), "url": url, "status": "queued",
             "created_at": now, "updated_at": now, "completed_at": None,
             "collection_mode": "public-html", "limits": limits,
+            "crawl_mode": limits["crawl_mode"],
+            "coverage": {
+                "complete": False, "discovered": 0, "checked": 0,
+                "remaining": 0, "failed": 0, "blocked": 0, "skipped": 0,
+                "sitemaps_checked": 0, "pending_urls": [], "failed_urls": [],
+                "blocked_urls": [], "skipped_urls": [], "discovery_limited": False,
+            },
             "progress": {"pages_scanned": 0, "requests": 0, "elapsed_seconds": 0},
             "pages": [], "findings": [], "buyer_questions": [], "resources": [],
             "roles": [], "warnings": [], "project_hint": None,
@@ -212,7 +207,7 @@ class MissionStore:
         return [json_dict(row["data_json"]) for row in rows]
 
     def update_site_scan(self, scan_id: str, values: dict[str, Any]) -> dict[str, Any]:
-        allowed = {"status", "completed_at", "progress", "pages", "findings", "buyer_questions", "resources", "roles", "warnings", "project_hint", "stopping_reason", "error", "changes"}
+        allowed = {"status", "completed_at", "progress", "pages", "findings", "buyer_questions", "resources", "roles", "warnings", "project_hint", "stopping_reason", "error", "changes", "coverage", "crawl_mode"}
         with self._lock, closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT data_json FROM site_scans WHERE id = ?", (scan_id,)).fetchone()
@@ -236,7 +231,7 @@ class MissionStore:
             if scan["status"] in {"completed", "partial", "cancelled", "failed"}:
                 scan["completed_at"] = scan.get("completed_at") or iso_now()
             encoded = json.dumps(scan, allow_nan=False)
-            if len(encoded.encode("utf-8")) > 2_000_000:
+            if len(encoded.encode("utf-8")) > MAX_SCAN_RECORD_BYTES:
                 raise ValueError("scan record exceeds size limit")
             conn.execute("UPDATE site_scans SET data_json = ?, status = ?, updated_at = ? WHERE id = ?", (encoded, scan["status"], scan["updated_at"], scan_id))
         return scan
@@ -776,7 +771,13 @@ class SiteScanManager:
                 result["changes"] = compare_scans(baseline, result)
             self.store.update_site_scan(scan_id, result)
         except Exception as exc:
-            self.store.update_site_scan(scan_id, {"status": "failed", "stopping_reason": "scan_failed", "error": "Site scan failed: " + exc.__class__.__name__})
+            retained = self.store.get_site_scan(scan_id)
+            storage_limit = isinstance(exc, ValueError) and str(exc) == "scan record exceeds size limit"
+            self.store.update_site_scan(scan_id, {
+                "status": "partial" if retained.get("pages") else "failed",
+                "stopping_reason": "storage_limit" if storage_limit else "scan_failed",
+                "error": "Report reached the local storage limit; recorded coverage is incomplete." if storage_limit else "Site scan failed: " + exc.__class__.__name__,
+            })
 
     def close(self) -> None:
         with self._lock:
@@ -1073,6 +1074,21 @@ class Handler(BaseHTTPRequestHandler):
 
 def render_site_scan_markdown(scan: dict[str, Any]) -> str:
     lines = ["# Orrery Website Scan", "", "- Website: " + scan["url"], "- Status: " + scan["status"], "- Collected: " + scan["created_at"], "- Evidence: public raw HTML; search rankings and AI citations were not measured.", "- Coverage: " + str(scan["progress"]["pages_scanned"]) + " pages; " + str(scan["progress"]["requests"]) + " HTTP requests.", "", "## Findings"]
+    coverage = scan.get("coverage")
+    if coverage:
+        lines[lines.index("## Findings"):lines.index("## Findings")] = [
+            "## Crawl coverage", "",
+            "- Mode: " + str(scan.get("crawl_mode", "sample")),
+            "- Complete for discovered crawlable URLs: " + ("yes" if coverage.get("complete") else "no"),
+            "- Discovered: " + str(coverage.get("discovered", 0)),
+            "- Checked: " + str(coverage.get("checked", 0)),
+            "- Remaining: " + str(coverage.get("remaining", 0)),
+            "- Failed: " + str(coverage.get("failed", 0)),
+            "- Robots blocked: " + str(coverage.get("blocked", 0)),
+            "- Excluded: " + str(coverage.get("skipped", 0)),
+            "- Sitemap documents checked: " + str(coverage.get("sitemaps_checked", 0)),
+            "- Stopping reason: " + str(scan.get("stopping_reason") or "running"), "",
+        ]
     for finding in scan.get("findings", []):
         lines.extend(["", "### " + finding["title"], "- Severity: " + finding["severity"], "- Observation: " + finding["summary"], "- Proposed action: " + finding["proposed_action"], "- Recheck: " + finding["verification_plan"]])
         for evidence in finding.get("evidence", []):
@@ -1089,6 +1105,11 @@ def render_site_scan_markdown(scan: dict[str, Any]) -> str:
             lines.append("- " + item["url"] + "; " + item["field"] + ": " + str(item.get("before")) + " -> " + str(item.get("after")))
     lines.extend(["", "## Coverage notes"])
     lines.extend("- " + str(warning) for warning in scan.get("warnings", []))
+    if coverage:
+        for label, key in (("Pending pages", "pending_urls"), ("Failed pages", "failed_urls"), ("Robots-blocked pages", "blocked_urls"), ("Excluded URLs", "skipped_urls")):
+            if coverage.get(key):
+                lines.extend(["", "## " + label])
+                lines.extend("- " + str(item) for item in coverage[key])
     return "\n".join(lines) + "\n"
 
 

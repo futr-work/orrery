@@ -387,5 +387,144 @@ class SiteScanApiTests(unittest.TestCase):
         self.assertEqual(next_runner.dispatches, [])
 
 
+class FullCrawlContractApiTests(unittest.TestCase):
+    def setUp(self):
+        self.runner = FakeSiteScanRunner(hold=True)
+        self.server = InProcessOrreryServer(self, self.runner)
+        self.server.start()
+
+    def tearDown(self):
+        self.server.cleanup()
+
+    def assertJsonError(self, response):
+        self.assertGreaterEqual(response.status, 400)
+        self.assertIsInstance(response.json, dict)
+        self.assertIn("error", response.json)
+
+    def test_full_crawl_defaults_are_uncapped_with_finite_request_and_time_controls(self):
+        scan = self.server.post(
+            "/api/site-scans",
+            {"url": "https://example.com/read/", "client_request_id": "full-default"},
+        ).json
+
+        self.assertEqual(scan["limits"].get("crawl_mode"), "full")
+        self.assertIsNone(scan["limits"].get("max_pages"))
+        self.assertEqual(scan["limits"].get("max_requests"), 20_000)
+        self.assertEqual(scan["limits"].get("max_seconds"), 3_600)
+
+    def test_full_crawl_accepts_explicit_100_page_cap(self):
+        response = self.server.post(
+            "/api/site-scans",
+            {
+                "url": "https://example.com/read/",
+                "client_request_id": "full-cap-100",
+                "crawl_mode": "full",
+                "max_pages": 100,
+                "max_requests": 20_000,
+                "max_seconds": 3_600,
+            },
+        )
+
+        self.assertEqual(response.status, 200, response.body.decode("utf-8"))
+        self.assertEqual(response.json["limits"].get("crawl_mode"), "full")
+        self.assertEqual(response.json["limits"].get("max_pages"), 100)
+
+    def test_full_crawl_rejects_bad_boolean_nan_mode_and_caps(self):
+        cases = [
+            ("bool_pages", {"max_pages": True}),
+            ("fractional_pages", {"max_pages": 12.5, "crawl_mode": "full"}),
+            ("fractional_requests", {"max_requests": 12.5, "crawl_mode": "full"}),
+            ("fractional_seconds", {"max_seconds": 12.5, "crawl_mode": "full"}),
+            ("nan_requests", {"max_requests": float("nan")}),
+            ("inf_requests", {"max_requests": float("inf"), "crawl_mode": "full"}),
+            ("neg_inf_seconds", {"max_seconds": float("-inf"), "crawl_mode": "full"}),
+            ("list_pages", {"max_pages": [100], "crawl_mode": "full"}),
+            ("dict_requests", {"max_requests": {"limit": 100}, "crawl_mode": "full"}),
+            ("mode_bool_false", {"crawl_mode": False}),
+            ("invalid_mode", {"crawl_mode": "everything"}),
+            ("zero_page_cap", {"max_pages": 0, "crawl_mode": "full"}),
+            ("negative_seconds", {"max_seconds": -1, "crawl_mode": "full"}),
+            ("string_requests", {"max_requests": "many", "crawl_mode": "full"}),
+            ("oversize_requests", {"max_requests": 200_001, "crawl_mode": "full"}),
+            ("oversize_seconds", {"max_seconds": 86_401, "crawl_mode": "full"}),
+        ]
+        for name, extra in cases:
+            with self.subTest(name=name):
+                response = self.server.post(
+                    "/api/site-scans",
+                    {"url": f"https://example.com/{name}/", "client_request_id": name, **extra},
+                )
+                self.assertJsonError(response)
+
+    def test_full_crawl_coverage_and_large_records_persist_and_export(self):
+        scan = self.server.post(
+            "/api/site-scans",
+            {"url": "https://example.com/read/", "client_request_id": "full-large-record", "crawl_mode": "full"},
+        ).json
+        large_excerpt = "Full crawl evidence sentence. " * 900
+        pages = [
+            {
+                "id": f"page_{index:03d}",
+                "url": f"https://example.com/read/page-{index:03d}/",
+                "status_code": 200,
+                "title": f"Fixture page {index}",
+                "meta_description": "Generated full crawl page",
+                "canonical": f"https://example.com/read/page-{index:03d}/",
+                "meta_robots": "index,follow",
+                "h1": [f"Fixture page {index}"],
+                "h2": [],
+                "schema_types": [],
+                "jsonld_errors": [],
+                "word_count": 120,
+                "content_hash": f"hash-{index:03d}",
+                "text_excerpt": large_excerpt,
+                "internal_links": [],
+                "content_type": "text/html",
+                "raw_html_only": True,
+            }
+            for index in range(1, 126)
+        ]
+        record = {
+            "status": "completed",
+            "completed_at": "2026-10-05T00:00:00Z",
+            "crawl_mode": "full",
+            "coverage": {
+                "complete": True,
+                "discovered": 125,
+                "checked": 125,
+                "remaining": 0,
+                "failed": 0,
+                "blocked": 0,
+                "skipped": 0,
+                "sitemaps_checked": 4,
+                "pending_urls": [],
+                "failed_urls": [],
+                "blocked_urls": [],
+                "skipped_urls": [],
+                "discovery_limited": False,
+            },
+            "progress": {"pages_scanned": 125, "requests": 132, "elapsed_seconds": 3.4},
+            "pages": pages,
+            "findings": [],
+            "buyer_questions": [],
+            "resources": [{"type": "sitemap", "url": "https://example.com/sitemap-index.xml", "status": "http_200"}],
+            "roles": [{"role": "Scanner", "status": "completed", "summary": "Full fixture crawl completed."}],
+            "warnings": [],
+            "stopping_reason": "completed",
+            "error": None,
+        }
+
+        encoded_size = len(json.dumps({**scan, **record}).encode("utf-8"))
+        self.assertGreater(encoded_size, 2_000_000)
+        updated = self.server.server.store.update_site_scan(scan["id"], record)
+        exported = self.server.get(f"/api/site-scans/{scan['id']}/export?format=json").json
+
+        self.assertEqual(updated["coverage"]["complete"], True)
+        self.assertEqual(updated["coverage"]["remaining"], 0)
+        self.assertEqual(exported["coverage"], updated["coverage"])
+        self.assertEqual(len(exported["pages"]), 125)
+
+
+
 if __name__ == "__main__":
     unittest.main()
