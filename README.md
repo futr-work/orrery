@@ -95,6 +95,20 @@ product, and local-business corpus is searched and analyzed by rule-based worker
 Findings, task changes, and baseline/intervention differences are computed from
 that evidence; they are not measurements of a real answer engine.
 
+**NVIDIA analysis** uses NVIDIA's free hosted prototype endpoint and a frozen
+snapshot of the selected brand's latest saved website scan. Connect an existing
+NVIDIA key in the local dialog or provide NVIDIA_API_KEY when launching the
+server. The default is NVIDIA-hosted `openai/gpt-oss-20b`; it uses a NVIDIA key,
+not an OpenAI account. A bounded coordinator may request one follow-up analysis.
+Model proposals cite provided source IDs and remain subject to verification.
+This mode includes no web search and does not measure consumer engine visibility.
+
+NVIDIA keys entered in the UI live only in the server process. Neither keys nor
+provider authorization headers are stored in SQLite, browser storage or exports.
+Free developer access has service/availability limits; local charge estimates
+are zero for this prototype route, while actual billing and quota are unverified.
+Call/time limits remain enforced. Failures never switch into Demo or OpenAI.
+
 **Live OpenAI** uses the Responses API and web search, then a bounded model-driven
 coordinator can request a follow-up answer or owned-source inspection based on
 the collected evidence. Configure an existing API key with Connect OpenAI, or
@@ -103,9 +117,9 @@ in that server process and is not stored in SQLite, browser storage, or exports.
 Restarting clears a UI-entered key. Live results are native API observations,
 not consumer ChatGPT visibility measurements.
 
-No model API key was present during this build. Live request/response behavior
-is exercised with offline fixtures; real provider authentication and answer
-quality still require a configured account.
+OpenAI live request/response behavior is exercised with offline fixtures.
+NVIDIA connectivity is tested separately against captured QuoteOtter evidence;
+see docs/nvidia-testing.md for the current result and availability limits.
 
 ## Forge
 
@@ -139,6 +153,7 @@ node tests/test_dashboard_ui.mjs
 node tests/e2e_dashboard.mjs
 node tests/e2e_full_scan.mjs
 node tests/e2e_recommendations.mjs
+node tests/e2e_nvidia.mjs
 ```
 
 Unit/client tests use temporary data and offline transports. The browser E2E

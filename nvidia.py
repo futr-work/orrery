@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-NVIDIA_MODEL_NAME = "z-ai/glm-5.3-flash"
+NVIDIA_MODEL_NAME = "openai/gpt-oss-20b"
 NVIDIA_CHAT_COMPLETIONS_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 NVIDIA_MAX_INPUT_BYTES = 12_000
 NVIDIA_MAX_OUTPUT_TOKENS = 4096
@@ -45,6 +45,8 @@ class NvidiaChatProvider:
                 "Do not claim consumer engine citations or verified truth.",
                 "Captured paragraphs are samples of raw HTML. Unshown rendered text or sections cannot be called missing.",
                 "Recognize existing comparison structures and source links before suggesting changes. Use only the observed facts.",
+                "Low raw-HTML word counts do not prove thin rendered content. Review rendering or server delivery before recommending new copy.",
+                "Do not prescribe arbitrary minimum word counts, keyword density, or unmeasured ranking improvements.",
                 "Return at most four recommendations.",
             ],
             "project": {"brand": project.get("brand", ""), "domain": project.get("domain", ""), "scenario": project.get("scenario", "")},
@@ -163,6 +165,7 @@ class NvidiaChatProvider:
             "max_tokens": NVIDIA_MAX_OUTPUT_TOKENS,
             "temperature": NVIDIA_TEMPERATURE,
             "reasoning_effort": NVIDIA_REASONING_EFFORT,
+            "stream": False,
         }
         if json_response:
             payload["response_format"] = {"type": "json_object"}
@@ -172,13 +175,15 @@ class NvidiaChatProvider:
         api_key = self._api_key_getter()
         if not api_key:
             raise RuntimeError("NVIDIA API key is not configured")
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "application/json"}
         if self._transport is not None:
             return self._transport(NVIDIA_CHAT_COMPLETIONS_URL, payload, headers, timeout_seconds)
         encoded = json.dumps(payload).encode("utf-8")
         request = urllib.request.Request(NVIDIA_CHAT_COMPLETIONS_URL, data=encoded, method="POST", headers=headers)
+        phase = "waiting for response headers"
         try:
             with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+                phase = "reading the response body"
                 body = response.read(180_000)
         except urllib.error.HTTPError as exc:
             request_id = exc.headers.get("x-request-id") or exc.headers.get("nvidia-request-id") or "unavailable"
@@ -188,7 +193,7 @@ class NvidiaChatProvider:
             reason = exc.reason.__class__.__name__ if hasattr(exc, "reason") else "transport_error"
             raise RuntimeError(f"NVIDIA Chat API request failed: {reason}") from exc
         except TimeoutError as exc:
-            raise RuntimeError("NVIDIA Chat API request timed out before a response was saved") from exc
+            raise RuntimeError("NVIDIA Chat API request timed out while " + phase) from exc
         return json.loads(body.decode("utf-8"))
 
 

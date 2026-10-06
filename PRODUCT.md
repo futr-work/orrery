@@ -15,8 +15,9 @@ passage. The final commercial audience and pricing remain open in CONTEXT.md.
 
 ## Capabilities and Constraints
 
-Public HTML scans need no model key. AI research currently supports OpenAI API
-observations and an explicitly fictional demo. Passage comparisons use fixed
+Public HTML scans need no model key. AI research supports OpenAI API web-search
+observations, NVIDIA analysis of captured website evidence and an explicit
+fictional demo. Passage comparisons use fixed
 evidence. Projects and reports persist locally. Consumer search-engine visibility,
 indexing, revenue impact and future ranking improvements are not established.
 README.md and docs/mvp-build.md own implementation details.

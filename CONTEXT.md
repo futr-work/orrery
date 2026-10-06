@@ -136,3 +136,14 @@ category intent and remain untested research hypotheses. Original scan records
 are preserved; read-only responses and exports add current derived advice.
 The latest QuoteOtter scan checked all 40 discovered URLs, with six detailed
 guides retaining their existing content strengths. See docs/recommendations-build.md.
+
+## NVIDIA prototype analysis (2026-10-05)
+
+The user explicitly requested using NVIDIA's free models. The local app now
+accepts a process-only NVIDIA credential and offers a separate captured-source
+analysis mode. Missions freeze source snapshots from the latest usable matching
+scan, enforce call/time caps, save source-referenced model proposals and permit
+one coordinator-selected follow-up. Forge can compare fixed evidence through
+the same provider. NVIDIA analysis does not imply consumer-engine collection,
+verified source authority or published visibility improvement. The default is
+NVIDIA-hosted gpt-oss-20b, with no OpenAI API key requirement.
