@@ -86,3 +86,16 @@ fields. The source-based review and implementation contract are in
 docs/ux-review-2026-10-05.md and docs/dashboard-ux-build.md. Backend and client
 regressions passed; the screenshot-led Product Design audit remains unverified
 because localhost browser capture was policy-blocked.
+
+## Rendered redesign and E2E follow-up (2026-10-05)
+
+The user rejected the first dashboard simplification. Browser access subsequently
+worked, enabling a full visual replacement and actual workflow validation. The
+light operating workspace, compact navigation, progressive evidence disclosure,
+phone layout and persistent brand selection are implemented. Five real browser
+journeys passed against a temporary Python/SQLite server, including a public site
+scan and explicit fictional research through Forge, decisions, refresh, reopen
+and export. The 80 Python and 24 client checks also passed. See the follow-up in
+docs/ux-review-2026-10-05.md and tests/e2e_dashboard.mjs. The earlier browser blocker
+is historical, not a current validation gap. Live provider authentication and
+formal accessibility/user studies remain unverified.
