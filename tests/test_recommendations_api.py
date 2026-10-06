@@ -2,6 +2,8 @@ import copy
 import json
 import unittest
 
+import sitescan
+
 from tests.test_scan_api import FakeSiteScanRunner, InProcessOrreryServer
 
 
@@ -30,6 +32,22 @@ def page_record(page_id, url, title, h1=None, field_text=None):
         "content_type": "text/html",
         "raw_html_only": True,
     }
+
+
+def rich_page_record(page_id, url, title, h1, html_body, *, canonical=None, meta=""):
+    html = f"""
+    <html>
+      <head>
+        <title>{title}</title>
+        <meta name="description" content="{meta or title}">
+        <link rel="canonical" href="{canonical or url}">
+      </head>
+      <body><main>{html_body}</main></body>
+    </html>
+    """
+    record = sitescan.page_from_document({"html": html, "status_code": 200, "content_type": "text/html"}, url, 0, {QUOTE_DOMAIN}, {443})
+    record["id"] = page_id
+    return record
 
 
 def completed_scan(url, pages, findings=None, buyer_questions=None, suffix="scan"):
@@ -95,26 +113,25 @@ class RecommendationApiTests(unittest.TestCase):
                 suffix="1",
             ),
         )
-        evidence = [
-            {
-                "page_id": "local_quotes",
-                "url": f"https://{QUOTE_DOMAIN}/read/local-service-quotes/",
-                "field": "h1",
-                "observed": "Compare Local Service Quotes by ZIP",
-            }
-        ]
+        local_url = f"https://{QUOTE_DOMAIN}/read/local-service-quotes/"
+        roofing_url = f"https://{QUOTE_DOMAIN}/read/roofing-estimates/"
         newest = self.seed_scan(
             f"https://{QUOTE_DOMAIN}/read/",
             "quote-newest",
             completed_scan(
                 f"https://{QUOTE_DOMAIN}/read/",
                 [
-                    page_record(
+                    rich_page_record(
                         "local_quotes",
-                        f"https://{QUOTE_DOMAIN}/read/local-service-quotes/",
-                        "Compare Local Service Quotes by ZIP | QuoteOtter",
-                        h1=["Compare Local Service Quotes by ZIP"],
-                        field_text="QuoteOtter helps homeowners compare local service quotes by ZIP code before sharing contact details.",
+                        local_url,
+                        "Quote Comparison Guide | QuoteOtter",
+                        "Compare Local Service Quotes by ZIP",
+                        """
+                        <h1>Compare Local Service Quotes by ZIP</h1>
+                        <p>Compare local service quote options before sharing contact details.</p>
+                        """,
+                        canonical=f"https://{QUOTE_DOMAIN}/",
+                        meta="Compare local service quotes by ZIP code before requesting help.",
                     ),
                     page_record(
                         "privacy",
@@ -123,27 +140,20 @@ class RecommendationApiTests(unittest.TestCase):
                         h1=["Privacy Policy"],
                         field_text="Legal and privacy route should not drive buyer investigations.",
                     ),
-                    page_record(
+                    rich_page_record(
                         "roofing",
-                        f"https://{QUOTE_DOMAIN}/read/roofing-estimates/",
-                        "Roofing Estimate Comparison Guide | QuoteOtter",
-                        h1=["Roofing Estimate Comparison Guide"],
-                        field_text="A guide to comparing roofing estimates, timelines and contractor fit.",
+                        roofing_url,
+                        "Quote Comparison Guide | QuoteOtter",
+                        "Roofing Estimate Comparison Guide",
+                        """
+                        <h1>Roofing Estimate Comparison Guide</h1>
+                        <p>Compare roofing estimates by scope, materials, warranty, insurance and timeline before calling contractors.</p>
+                        <ul><li>Scope of work</li><li>Material grade</li><li>Warranty length</li><li>Start date</li></ul>
+                        <table><tr><th>Criterion</th><th>What to verify</th></tr><tr><td>Warranty</td><td>Labor and manufacturer terms</td></tr></table>
+                        <p>Confirm licensing with the <a href="https://licensing.example/roofing">state licensing board</a>.</p>
+                        """,
+                        meta="Compare roofing estimate terms, timelines and contractor fit.",
                     ),
-                ],
-                findings=[
-                    {
-                        "id": "finding_h1_quotes",
-                        "category": "content",
-                        "title": "Local quote comparison topic observed",
-                        "severity": "info",
-                        "status": "verified_observation",
-                        "summary": "The scan captured a local service quote comparison page.",
-                        "evidence": evidence,
-                        "proposed_action": "Use this page topic as a real buyer investigation.",
-                        "verification_plan": "Open the captured URL and compare the H1/title topic.",
-                        "impact_status": "unmeasured",
-                    }
                 ],
                 suffix="2",
             ),
@@ -174,7 +184,13 @@ class RecommendationApiTests(unittest.TestCase):
         self.assertEqual(payload["source_scan_id"], newest["id"])
         self.assertEqual(payload["evidence_mode"], "public-html")
         self.assertGreaterEqual(len(payload["investigations"]), 2)
-        self.assertGreaterEqual(len(payload["actions"]), 1)
+        self.assertGreaterEqual(len(payload["actions"]), 2)
+
+        action_blob = json.dumps(payload["actions"], sort_keys=True)
+        self.assertIn(f"https://{QUOTE_DOMAIN}/read/local-service-quotes/", action_blob)
+        self.assertIn("canonical", action_blob.lower())
+        self.assertIn("duplicate", action_blob.lower())
+        self.assertRegex(action_blob, r"(?i)(table|list|source|citation|evidence)")
 
         first = payload["investigations"][0]
         self.assertRegex(first["question"], r"(?i)(compare|quotes|local|roofing)")
@@ -191,10 +207,28 @@ class RecommendationApiTests(unittest.TestCase):
         self.assertTrue({"id", "title", "reason", "proposed_action", "verification_plan", "affected_urls", "evidence"}.issubset(action))
         self.assertTrue(action["affected_urls"])
         self.assertTrue(action["evidence"])
+        self.assertNotEqual(action["title"].strip().lower(), "compare local service quotes by zip")
 
         after_scan = self.server.server.store.get_site_scan(newest["id"])
         self.assertEqual(after_scan, before_scan)
         self.assertEqual(self.runner.dispatches, before_dispatches)
+
+
+    def test_site_scan_get_derives_recommendations_on_read_only_copy(self):
+        _old, newest = self.seed_quote_scans()
+        before_scan = copy.deepcopy(self.server.server.store.get_site_scan(newest["id"]))
+        self.assertNotIn("recommendations", before_scan)
+
+        response = self.server.get(f"/api/site-scans/{newest['id']}")
+
+        self.assertEqual(response.status, 200, response.body.decode("utf-8"))
+        payload = response.json
+        self.assertEqual(payload["id"], newest["id"])
+        self.assertIn("recommendations", payload)
+        self.assertEqual(payload["recommendations"]["source_scan_id"], newest["id"])
+        self.assertEqual(payload["recommendations"]["domain"], QUOTE_DOMAIN)
+        self.assertGreaterEqual(len(payload["recommendations"]["actions"]), 2)
+        self.assertEqual(self.server.server.store.get_site_scan(newest["id"]), before_scan)
 
     def test_recommendations_return_scan_needed_and_no_evidence_states(self):
         no_scan = self.server.get(f"/api/projects/{self.quote_project['id']}/recommendations")

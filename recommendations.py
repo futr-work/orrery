@@ -66,6 +66,8 @@ def buyer_route_priority(page: dict[str, Any]) -> tuple[int, str]:
     path = url_path(url).lower()
     if EXCLUDED_PATH_RE.search(path):
         return (3, url)
+    if path.startswith(("/blog/", "/read/")):
+        return (2, url)
     tokens = set(path_tokens(url))
     if tokens & {"insurance", "moving", "plumbing", "roofing", "quotes", "quote", "estimates", "estimate", "service", "services"}:
         return (0, url)
@@ -154,7 +156,7 @@ def route_topic(page: dict[str, Any], brand: str, domain: str) -> tuple[str, str
     if excluded_route(url) or not investigation_candidate_page(page):
         return None
     tokens = set(path_tokens(url))
-    if tokens & {"read", "declarations", "declaration"} and "quotes" not in tokens:
+    if tokens & {"declarations", "declaration"} and "quotes" not in tokens:
         return None
     signals = " ".join(path_tokens(url))
     basis = "url_path_inferred"

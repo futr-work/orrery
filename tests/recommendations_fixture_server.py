@@ -10,7 +10,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import orrery  # noqa: E402
-from tests.test_recommendations_api import QUOTE_DOMAIN, completed_scan, page_record  # noqa: E402
+from tests.test_recommendations_api import QUOTE_DOMAIN, completed_scan, page_record, rich_page_record  # noqa: E402
 
 
 def seed_fixture(store: orrery.MissionStore) -> dict[str, str]:
@@ -20,48 +20,40 @@ def seed_fixture(store: orrery.MissionStore) -> dict[str, str]:
     other = store.create_project(
         {"name": "Other Fixture", "brand": "OtherBrand", "domain": "otherbrand.example", "scenario": "local"}
     )
-    evidence = [
-        {
-            "page_id": "local_quotes",
-            "url": f"https://{QUOTE_DOMAIN}/read/local-service-quotes/",
-            "field": "h1",
-            "observed": "Compare Local Service Quotes by ZIP",
-        }
-    ]
+    local_url = f"https://{QUOTE_DOMAIN}/read/local-service-quotes/"
+    roofing_url = f"https://{QUOTE_DOMAIN}/read/roofing-estimates/"
     scan, _ = store.create_site_scan({"url": f"https://{QUOTE_DOMAIN}/read/", "client_request_id": "recommendations-fixture", "crawl_mode": "full"})
     store.update_site_scan(
         scan["id"],
         completed_scan(
             f"https://{QUOTE_DOMAIN}/read/",
             [
-                page_record(
+                rich_page_record(
                     "local_quotes",
-                    f"https://{QUOTE_DOMAIN}/read/local-service-quotes/",
-                    "Compare Local Service Quotes by ZIP | QuoteOtter",
-                    h1=["Compare Local Service Quotes by ZIP"],
-                    field_text="QuoteOtter helps homeowners compare local service quotes by ZIP code before sharing contact details.",
+                    local_url,
+                    "Quote Comparison Guide | QuoteOtter",
+                    "Compare Local Service Quotes by ZIP",
+                    """
+                    <h1>Compare Local Service Quotes by ZIP</h1>
+                    <p>Compare local service quote options before sharing contact details.</p>
+                    """,
+                    canonical=f"https://{QUOTE_DOMAIN}/",
+                    meta="Compare local service quotes by ZIP code before requesting help.",
                 ),
-                page_record(
+                rich_page_record(
                     "roofing",
-                    f"https://{QUOTE_DOMAIN}/read/roofing-estimates/",
-                    "Roofing Estimate Comparison Guide | QuoteOtter",
-                    h1=["Roofing Estimate Comparison Guide"],
-                    field_text="A guide to comparing roofing estimates, timelines and contractor fit.",
+                    roofing_url,
+                    "Quote Comparison Guide | QuoteOtter",
+                    "Roofing Estimate Comparison Guide",
+                    """
+                    <h1>Roofing Estimate Comparison Guide</h1>
+                    <p>Compare roofing estimates by scope, materials, warranty, insurance and timeline before calling contractors.</p>
+                    <ul><li>Scope of work</li><li>Material grade</li><li>Warranty length</li><li>Start date</li></ul>
+                    <table><tr><th>Criterion</th><th>What to verify</th></tr><tr><td>Warranty</td><td>Labor and manufacturer terms</td></tr></table>
+                    <p>Confirm licensing with the <a href="https://licensing.example/roofing">state licensing board</a>.</p>
+                    """,
+                    meta="Compare roofing estimate terms, timelines and contractor fit.",
                 ),
-            ],
-            findings=[
-                {
-                    "id": "finding_h1_quotes",
-                    "category": "content",
-                    "title": "Local quote comparison topic observed",
-                    "severity": "info",
-                    "status": "verified_observation",
-                    "summary": "The scan captured a local service quote comparison page.",
-                    "evidence": evidence,
-                    "proposed_action": "Use this page topic as a real buyer investigation.",
-                    "verification_plan": "Open the captured URL and compare the H1/title topic.",
-                    "impact_status": "unmeasured",
-                }
             ],
             suffix="5",
         ),

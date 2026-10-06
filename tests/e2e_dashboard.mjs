@@ -239,8 +239,8 @@ test("website scan runs through the real API, stores exports, and renders source
   await page.waitForFunction(() => !document.querySelector("#scan-result")?.classList.contains("empty"));
   const resultText = await textContent(page.locator("#scan-result"));
   assert.match(resultText, /quoteotter\.com/i);
-  assert.match(resultText, /Recommended improvements/i);
-  assert.match(resultText, /Next: research an AI answer/i);
+  assert.match(resultText, /Scan-based fixes/i);
+  assert.match(resultText, /Untested buyer visibility tests/i);
   assert.match(resultText, /Technical evidence and scan coverage/i);
   assert.doesNotMatch(resultText, /(^|\s)(null|undefined)(\s|$)/i, "rendered scan report should not leak literal null/undefined text");
 
@@ -248,6 +248,8 @@ test("website scan runs through the real API, stores exports, and renders source
   if ((scan.findings || []).some((finding) => finding.severity !== "info")) {
     assert.ok(await proofDetails.count() >= 1, "rendered findings expose proof details");
     assert.equal(await proofDetails.first().getAttribute("open"), null, "proof details start closed");
+    await page.locator("#scan-result > details").filter({ hasText: "Technical evidence and scan coverage" }).locator(":scope > summary").click();
+    await page.locator("#scan-result summary").filter({ hasText: /^Raw recorded findings$/ }).click();
     await proofDetails.first().locator("summary").click();
     const proofText = await textContent(proofDetails.first());
     assert.match(proofText, /Field\/source proof/i);
@@ -270,6 +272,7 @@ test("website scan runs through the real API, stores exports, and renders source
 
 test("scan question handoff prepares AI research without posting a mission or bypassing the missing-key guard", async () => {
   const missionPostsBefore = requests.filter((request) => request.method === "POST" && request.url.endsWith("/api/missions")).length;
+  await page.locator("#scan-result > details").filter({ hasText: "Untested buyer visibility tests" }).locator(":scope > summary").click();
   const useQuestion = page.locator("#scan-result button", { hasText: "Use this question" }).first();
   assert.ok(await useQuestion.count(), "scan result provides a question handoff button");
   await useQuestion.click();
@@ -457,7 +460,7 @@ test("navigation, validation, key dialog cancel, and mobile layout remain safe",
   assert.ok(badScan.status() >= 400, "private or invalid scan URL is rejected by the real API");
   await page.waitForFunction(() => document.querySelector("#scan-error")?.hidden === false);
   assert.match(await textContent(page.locator("#scan-error")), /url|invalid|website|host|private|loopback|local/i);
-  assert.match(await textContent(page.locator("#scan-result")), /Recommended improvements|Scan a website|quoteotter\.com/i, "inline scan errors should not wipe unrelated results unexpectedly");
+  assert.match(await textContent(page.locator("#scan-result")), /Scan-based fixes|Scan a website|quoteotter\.com/i, "inline scan errors should not wipe unrelated results unexpectedly");
 
   await page.locator("#nav-reports").click();
   await page.waitForSelector("#view-reports:not([hidden])");

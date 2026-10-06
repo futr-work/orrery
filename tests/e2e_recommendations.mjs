@@ -113,12 +113,20 @@ test("recommendations prefill real scan-grounded questions without launching res
   await page.locator("#project-select").selectOption(quoteProjectId);
   await page.waitForFunction(() => document.querySelector("#selected-brand-label")?.textContent?.includes("QuoteOtter"));
 
+  await page.waitForFunction(() => document.querySelector("#mission-intent")?.value?.trim().length > 20);
   await page.waitForFunction(() => document.body.textContent?.includes("Compare Local Service Quotes by ZIP"));
   const question = await page.locator("#mission-intent").inputValue();
   assert.ok(question.trim().length > 20, "recommendation prefilled a ready-to-run buyer question");
   assert.doesNotMatch(question, /\[[^\]]+\]/, "recommended question must not use bracket placeholders");
   assert.match(question, /compare|quotes|local|roofing/i);
   assert.match(await page.locator("body").textContent(), /reason|source|evidence|QuoteOtter|local service quotes/i);
+  const primaryArticle = page.locator("#recommendations-panel article.primary").first();
+  const primaryTitle = (await primaryArticle.locator("h3, h4").first().textContent()).trim();
+  assert.notEqual(primaryTitle.toLowerCase(), "compare local service quotes by zip", "primary action title must not be a copied H1/blog title");
+  const primaryText = await primaryArticle.textContent();
+  assert.match(primaryText, /Change/i, "primary recommendation explains the proposed change");
+  assert.match(primaryText, /Verify/i, "primary recommendation explains verification");
+  assert.match(primaryText, /Evidence page|Evidence/i, "primary recommendation exposes evidence");
   const primaryTarget = page.locator('#recommendations-panel article.primary a[href="https://quoteotter.example/read/local-service-quotes/"]');
   assert.ok(await primaryTarget.count() >= 1, "primary recommendation renders its exact target_url as a link");
   assert.equal(countRequests((request) => request.method === "POST" && request.url.endsWith("/api/missions")), 0, "loading recommendations must not create a mission");
@@ -127,15 +135,15 @@ test("recommendations prefill real scan-grounded questions without launching res
 
 test("selecting recommendations updates the question while preserving later human edits", async () => {
   const initialQuestion = await page.locator("#mission-intent").inputValue();
-  const moreQuestions = page.locator("details", { hasText: "More recommended questions" }).first();
+  const moreQuestions = page.locator("#recommendations-panel details", { hasText: /Untested buyer visibility tests/i }).first();
   await moreQuestions.locator(":scope > summary").click();
-  const secondaryButtons = moreQuestions.locator("button", { hasText: /Use this question|Use recommendation|Select/i });
-  assert.ok(await secondaryButtons.count() >= 1, "fixture exposes a secondary recommended investigation");
-  await secondaryButtons.first().click();
+  const distinctCard = moreQuestions.locator("article").filter({ hasText: /roofing contractors/i }).first();
+  assert.equal(await distinctCard.count(), 1, "fixture exposes a distinct secondary recommended investigation");
+  await distinctCard.locator("button", { hasText: /Use this question|Use recommendation|Select/i }).click();
   await waitFor(async () => {
     const next = await page.locator("#mission-intent").inputValue();
-    return next && next !== initialQuestion;
-  }, { label: "secondary recommendation to prefill" });
+    return /roofing contractors/i.test(next || "") && next !== initialQuestion;
+  }, { label: "distinct secondary recommendation to prefill" });
 
   const humanQuestion = "How should homeowners compare roofing estimate timelines before requesting quotes?";
   await page.locator("#mission-intent").fill(humanQuestion);
