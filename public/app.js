@@ -1094,7 +1094,7 @@ function renderNvidiaResultSummary(mission, finding, answer) {
   }
   if (finding) {
     els.resultSummary.append(
-      el("h3", { text: "Recommended action" }),
+      el("h3", { text: "Model proposal · needs verification" }),
       el("p", { text: text(finding.title, "Review NVIDIA proposal") }),
       el("p", { text: text(finding.summary, "No summary recorded.") }),
       el("p", { class: "finding-action", text: "Action: " + text(finding.proposed_action, "No proposed action recorded.") }),
