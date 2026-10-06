@@ -206,6 +206,30 @@ class MissionStore:
                 rows = conn.execute("SELECT data_json FROM site_scans ORDER BY created_at DESC, rowid DESC LIMIT 20").fetchall()
         return [json_dict(row["data_json"]) for row in rows]
 
+    def get_project_recommendations(self, project_id: str) -> dict[str, Any]:
+        from recommendations import build_scan_recommendations
+
+        project = self.get_project(project_id)
+
+        def site_identity(value: str) -> tuple[str, int | None]:
+            try:
+                parsed = urllib.parse.urlparse(value if "://" in value else "https://" + value)
+                host = (parsed.hostname or "").lower().rstrip(".").removeprefix("www.")
+                port = parsed.port
+                return host, None if port in {None, 80, 443} else port
+            except ValueError:
+                return "", None
+
+        expected = site_identity(project["domain"])
+        scan_id = None
+        with closing(self._connect()) as conn:
+            for row in conn.execute("SELECT id, url FROM site_scans ORDER BY created_at DESC, rowid DESC"):
+                if site_identity(row["url"]) == expected:
+                    scan_id = row["id"]
+                    break
+        scan = self.get_site_scan(scan_id) if scan_id else None
+        return build_scan_recommendations(scan, project)
+
     def update_site_scan(self, scan_id: str, values: dict[str, Any]) -> dict[str, Any]:
         allowed = {"status", "completed_at", "progress", "pages", "findings", "buyer_questions", "resources", "roles", "warnings", "project_hint", "stopping_reason", "error", "changes", "coverage", "crawl_mode"}
         with self._lock, closing(self._connect()) as conn, conn:
@@ -907,6 +931,8 @@ class Handler(BaseHTTPRequestHandler):
                         "model": MODEL_NAME,
                         "local_only": True,
                         "site_scan_available": True,
+                        "recommendations_available": True,
+                        "live_unavailable_reason": None if self.server.config.openai_configured() else "openai_key_missing",
                     },
                 }
             )
@@ -936,6 +962,10 @@ class Handler(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/api/projects/([^/]+)/missions", path)
         if match:
             self.json_response(self.server.store.list_project_missions(match.group(1)))
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/recommendations", path)
+        if match:
+            self.json_response(self.server.store.get_project_recommendations(match.group(1)))
             return
         match = re.fullmatch(r"/api/missions/([^/]+)/export", path)
         if match:

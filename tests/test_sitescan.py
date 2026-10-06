@@ -636,8 +636,10 @@ class SiteScanFinalRegressionTests(unittest.TestCase):
         questions = sitescan.build_buyer_questions([page], "https://quoteotter.com/")
         question_text = "\n".join(item["question"] for item in questions)
 
-        self.assertIn("purpose", question_text.lower())
-        self.assertIn("customer", question_text.lower())
+        self.assertRegex(question_text.lower(), r"compare.*service quotes")
+        self.assertNotIn("customer purpose", question_text.lower())
+        self.assertNotRegex(question_text, r"\[[^\]]+\]")
+        self.assertTrue(all("https://quoteotter.com/" in item["evidence_urls"] for item in questions))
         self.assertNotIn("Compare Local Service Quotes by ZIP | QuoteOtter", question_text)
         self.assertNotIn("structured facts", question_text.lower())
         self.assertNotIn("answer engines", question_text.lower())

@@ -1419,36 +1419,31 @@ def page_evidence(pages: list[dict[str, Any]], field: str, observed: Any) -> lis
 def build_buyer_questions(pages: list[dict[str, Any]], start_url: str) -> list[dict[str, Any]]:
     if not pages:
         return []
-    home = pages[0]
+    from recommendations import build_scan_recommendations
+
+    scan = {
+        "id": "",
+        "url": start_url,
+        "completed_at": "",
+        "updated_at": "",
+        "created_at": "",
+        "pages": public_page_records(pages),
+        "findings": [],
+    }
     hint = infer_project_hint(start_url, pages)
-    topic = page_purpose(home, hint.get("brand", ""))
-    urls = [home.get("url", start_url)]
-    questions = [
-        {
-            "question": f"What customer purpose do sites for {topic} serve?",
-            "rationale": "Grounded in the captured homepage description and page purpose, with brand terms removed where possible.",
-            "evidence_urls": urls,
-        },
-        {
-            "question": f"What should customers compare before requesting {topic}?",
-            "rationale": "Grounded in the captured public HTML; suggested as a research prompt, not an observed answer-engine result.",
-            "evidence_urls": urls,
-        },
-        {
-            "question": f"What privacy or contact details should customers review before using {topic}?",
-            "rationale": "Grounded in the page purpose and useful for a quote/request flow; no live model or ranking claim is implied.",
-            "evidence_urls": urls,
-        },
-    ]
-    if not topic or topic == "this website":
+    project = {"domain": hint.get("domain", ""), "brand": hint.get("brand", "")}
+    recommendations = build_scan_recommendations(scan, project)
+    questions: list[dict[str, Any]] = []
+    for item in recommendations.get("investigations", [])[:4]:
+        evidence_urls = [evidence.get("url", "") for evidence in item.get("evidence", []) if evidence.get("url")]
         questions.append(
             {
-                "question": f"What is {hint.get('brand') or 'this site'} best known for?",
-                "rationale": "Brand fallback used because the scan did not capture a clear non-brand page purpose.",
-                "evidence_urls": urls,
+                "question": item.get("question", ""),
+                "rationale": f"{item.get('reason', '')} Evidence: {item.get('topic_basis', 'unknown')}.",
+                "evidence_urls": list(dict.fromkeys(evidence_urls)),
             }
         )
-    return questions[:4]
+    return [question for question in questions if question.get("question")]
 
 
 def roles_for_scan(status: str, pages: list[dict[str, Any]] | None = None) -> list[dict[str, str]]:
