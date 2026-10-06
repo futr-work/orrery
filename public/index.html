@@ -117,7 +117,7 @@
       <button id="use-my-brand" class="button button-secondary" type="button" hidden>Use my brand</button>
       <details class="demo-details">
         <summary>Try fictional demo</summary>
-        <p id="start-mode-note" class="help-text">The example uses fictional sources and costs nothing. Research your actual brand by connecting OpenAI.</p>
+        <p id="start-mode-note" class="help-text">The example uses fictional sources and costs nothing. Research your actual brand by connecting OpenAI or NVIDIA.</p>
         <button id="try-example" class="button button-secondary" type="button" disabled>Run demo example</button>
       </details>
     </section>
@@ -215,10 +215,21 @@
                 <small>Uses the OpenAI API and web search. Connect your API key to enable.</small>
               </span>
             </label>
+            <label class="mode-option" id="nvidia-mode-option">
+              <input type="radio" name="mode" value="nvidia" />
+              <span>
+                <strong>NVIDIA analysis</strong>
+                <small>Uses NVIDIA against saved website evidence. No web search or consumer visibility check.</small>
+              </span>
+            </label>
           </div>
           <div id="live-setup-help" class="live-setup-help" hidden>
             <span>Live research needs an OpenAI API key. Recommendations still work from saved scans.</span>
             <button id="connect-openai-inline" class="button button-secondary" type="button">Connect OpenAI</button>
+          </div>
+          <div id="nvidia-setup-help" class="live-setup-help" hidden>
+            <span>NVIDIA analysis needs a saved scan and an NVIDIA API key stored only in this server process.</span>
+            <button id="connect-nvidia-inline" class="button button-secondary" type="button">Connect NVIDIA</button>
           </div>
 
           <p id="research-mode-help" class="help-text"></p>
@@ -434,6 +445,25 @@
           <input id="openai-key" name="openai_api_key" type="password" autocomplete="off" required />
         </label>
         <button class="button button-primary" type="submit">Enable live research</button>
+      </form>
+    </dialog>
+
+    <dialog id="nvidia-dialog" aria-labelledby="nvidia-dialog-title">
+      <form id="nvidia-config-form" method="dialog" class="dialog-form">
+        <div class="section-head">
+          <div>
+            <h2 id="nvidia-dialog-title">Connect NVIDIA</h2>
+          </div>
+          <button id="close-nvidia-dialog" class="icon-button" type="button" aria-label="Close NVIDIA dialog">×</button>
+        </div>
+        <p class="muted">
+          Connect an existing NVIDIA API key to analyze saved website evidence. Each run uses your NVIDIA account and may incur charges. The key stays in this local server’s memory and clears when the server restarts.
+        </p>
+        <label>
+          <span>NVIDIA API key</span>
+          <input id="nvidia-key" name="nvidia_api_key" type="password" autocomplete="off" required />
+        </label>
+        <button class="button button-primary" type="submit">Enable NVIDIA analysis</button>
       </form>
     </dialog>
 

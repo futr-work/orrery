@@ -1,9 +1,10 @@
 const TERMINAL_STATUSES = new Set(["completed", "partial", "cancelled", "budget_exceeded", "failed"]);
 const ACTIVE_STATUSES = new Set(["queued", "running"]);
+const NVIDIA_DEFAULT_PROMPT = "Analyze captured evidence for this brand. Recommend specific SEO/AEO changes, cite source IDs and give verification steps. Recognize existing content strengths.";
 
 const state = {
   csrfToken: "",
-  capabilities: { openai_configured: false, live_available: false, model: "gpt-4.1-mini", local_only: true },
+  capabilities: { openai_configured: false, live_available: false, model: "gpt-4.1-mini", local_only: true, nvidia_configured: false, nvidia_available: false, nvidia_model: "", captured_evidence_available: false },
   projects: [],
   missionsByProject: new Map(),
   activeProjectId: null,
@@ -39,6 +40,7 @@ const els = {
   missionIntent: document.querySelector("#mission-intent"),
   modeLabel: document.querySelector("#mode-label"),
   liveModeOption: document.querySelector("#live-mode-option"),
+  nvidiaModeOption: document.querySelector("#nvidia-mode-option"),
   launchButton: document.querySelector("#launch-button"),
   cancelButton: document.querySelector("#cancel-button"),
   missionTitle: document.querySelector("#mission-title"),
@@ -71,6 +73,12 @@ const els = {
   recommendationsPanel: document.querySelector("#recommendations-panel"),
   liveSetupHelp: document.querySelector("#live-setup-help"),
   connectOpenAIInline: document.querySelector("#connect-openai-inline"),
+  nvidiaSetupHelp: document.querySelector("#nvidia-setup-help"),
+  connectNvidiaInline: document.querySelector("#connect-nvidia-inline"),
+  nvidiaDialog: document.querySelector("#nvidia-dialog"),
+  nvidiaConfigForm: document.querySelector("#nvidia-config-form"),
+  nvidiaKey: document.querySelector("#nvidia-key"),
+  closeNvidiaDialog: document.querySelector("#close-nvidia-dialog"),
   selectedBrandLabel: document.querySelector("#selected-brand-label"),
   researchModeHelp: document.querySelector("#research-mode-help"),
   startModeNote: document.querySelector("#start-mode-note"),
@@ -194,6 +202,7 @@ function numberText(value, fallback = "unknown") {
 function modeName(mode, forgeMode) {
   if (forgeMode === "api-controlled") return "Controlled live-model comparison";
   if (forgeMode === "rehearsal") return "Demo passage comparison";
+  if (mode === "nvidia") return "NVIDIA captured-source analysis";
   return mode === "live" ? "Live OpenAI API research" : "Demo · fictional evidence";
 }
 
@@ -416,28 +425,80 @@ function setActiveProject(projectId) {
   if (projectId) loadRecommendationsForActiveProject().catch(() => {});
 }
 
+function openAIConfigured() {
+  return Boolean(state.capabilities.openai_configured && state.capabilities.live_available);
+}
+
+function nvidiaConfigured() {
+  return Boolean(state.capabilities.nvidia_configured && state.capabilities.nvidia_available);
+}
+
+function activeRecommendationData() {
+  return state.recommendationsByProject.get(state.activeProjectId) || null;
+}
+
+function capturedEvidenceAvailable() {
+  const data = activeRecommendationData();
+  return Boolean(state.capabilities.captured_evidence_available || (data && data.source_scan_id));
+}
+
+function nvidiaReady() {
+  return nvidiaConfigured() && capturedEvidenceAvailable();
+}
+
+function preferredRealMode() {
+  if (nvidiaReady()) return "nvidia";
+  if (openAIConfigured()) return "live";
+  return "";
+}
+
+function ensureNvidiaPrompt() {
+  if (els.missionForm.elements.mode.value !== "nvidia") return;
+  const current = els.missionIntent.value.trim();
+  if (!current || current === state.generatedQuestion) setGeneratedQuestion(NVIDIA_DEFAULT_PROMPT);
+}
+
+function selectNvidiaIfReadyForEvidence() {
+  if (!nvidiaReady() || els.missionForm.elements.mode.value || !shouldPrefillQuestion()) return false;
+  els.missionForm.elements.mode.value = "nvidia";
+  ensureNvidiaPrompt();
+  state.scanQuestionRequiresExplicitMode = false;
+  setInlineError("mission", "");
+  updateModeLabel();
+  updateLaunchState();
+  return true;
+}
+
 function renderCapabilities() {
-  const configured = Boolean(state.capabilities.openai_configured && state.capabilities.live_available);
+  const configured = openAIConfigured();
+  const nvidiaOk = nvidiaConfigured();
   els.healthPill.textContent = "Local API ready";
   els.healthPill.className = "pill pill-good";
   els.healthPill.dataset.problem = "false";
   els.capabilityPill.textContent = configured
-    ? "Live research enabled"
-    : "Live research needs a key";
-  els.capabilityPill.className = configured ? "pill pill-teal" : "pill pill-warn";
+    ? "OpenAI live research enabled"
+    : nvidiaOk
+      ? "NVIDIA analysis enabled"
+      : "Connect a model key for real analysis";
+  els.capabilityPill.className = configured || nvidiaOk ? "pill pill-teal" : "pill pill-warn";
   updateHeaderControls();
 
   const liveInput = els.liveModeOption.querySelector("input");
   liveInput.disabled = !configured;
   els.liveModeOption.classList.toggle("disabled", !configured);
-  if (!configured && liveInput.checked) {
-    liveInput.checked = false;
-  }
+  if (!configured && liveInput.checked) liveInput.checked = false;
+
+  const nvidiaInput = els.nvidiaModeOption.querySelector("input");
+  nvidiaInput.disabled = !nvidiaOk;
+  els.nvidiaModeOption.classList.toggle("disabled", !nvidiaOk);
+  if (!nvidiaOk && nvidiaInput.checked) nvidiaInput.checked = false;
+
   renderLiveSetupHelp();
+  renderNvidiaSetupHelp();
   updateModeLabel();
-  els.startModeNote.textContent = configured
-    ? "The example uses fictional sources and costs nothing. Choose your own brand for live research."
-    : "The example uses fictional sources and costs nothing. Research your actual brand by connecting OpenAI.";
+  els.startModeNote.textContent = configured || nvidiaOk
+    ? "The example uses fictional sources and costs nothing. Choose your own brand for real analysis."
+    : "The example uses fictional sources and costs nothing. Connect OpenAI or NVIDIA to analyze your actual brand.";
   els.scanModeNote.textContent = "Public HTML scan. No API key required.";
   updateScanControls();
   updateLaunchState();
@@ -578,9 +639,29 @@ function openConfigDialog() {
   window.setTimeout(() => els.openaiKey.focus(), 0);
 }
 
+function openNvidiaDialog() {
+  els.nvidiaKey.value = "";
+  els.nvidiaDialog.showModal();
+  window.setTimeout(() => els.nvidiaKey.focus(), 0);
+}
+
 function renderLiveSetupHelp() {
-  const configured = Boolean(state.capabilities.openai_configured && state.capabilities.live_available);
-  els.liveSetupHelp.hidden = configured;
+  els.liveSetupHelp.hidden = openAIConfigured();
+}
+
+function renderNvidiaSetupHelp() {
+  if (nvidiaConfigured() && capturedEvidenceAvailable()) {
+    els.nvidiaSetupHelp.hidden = true;
+    return;
+  }
+  els.nvidiaSetupHelp.hidden = false;
+  const label = els.nvidiaSetupHelp.querySelector("span");
+  if (label) {
+    label.textContent = nvidiaConfigured()
+      ? "NVIDIA is connected. Load or run a saved website scan before analysis."
+      : "NVIDIA analysis needs a process-only API key and saved website evidence.";
+  }
+  els.connectNvidiaInline.hidden = nvidiaConfigured();
 }
 
 function recommendationSourceLabel(data) {
@@ -867,6 +948,8 @@ async function loadRecommendationsForActiveProject(options = {}) {
     if (requestId !== state.recommendationRequestId || state.activeProjectId !== project.id) return null;
     state.recommendationsByProject.set(project.id, data);
     renderRecommendations(data);
+    renderCapabilities();
+    selectNvidiaIfReadyForEvidence();
     return data;
   } catch (error) {
     if (requestId !== state.recommendationRequestId || state.activeProjectId !== project.id) return null;
@@ -891,8 +974,10 @@ function selectRecommendation(item, options = {}) {
   if (changed) setGeneratedQuestion(question);
   if (changed || options.forceModeUpdate) {
     state.scanQuestionRequiresExplicitMode = true;
-    if (state.capabilities.openai_configured && state.capabilities.live_available) {
-      els.missionForm.elements.mode.value = "live";
+    const mode = preferredRealMode();
+    if (mode) {
+      els.missionForm.elements.mode.value = mode;
+      if (mode === "nvidia") ensureNvidiaPrompt();
       state.scanQuestionRequiresExplicitMode = false;
       setInlineError("mission", "");
     } else {
@@ -933,22 +1018,31 @@ function renderResultSummary(mission) {
   const brand = project ? project.brand : "The studied brand";
   const answers = mission.answers || [];
   const answer = answers[0];
+  const findings = mission.findings || [];
+  const finding = findings[0];
   const active = ACTIVE_STATUSES.has(mission.status);
-  const title = active ? "Researching your question…" : answer
-    ? brand + (answer.brand_present ? " appeared in the first answer." : " was missing from the first answer.")
-    : "Research stopped before an answer was saved.";
+  const nvidiaMode = mission.mode === "nvidia";
+  const title = active ? (nvidiaMode ? "Analyzing saved website evidence…" : "Researching your question…") : nvidiaMode
+    ? answer ? "NVIDIA analyzed the captured website evidence." : "NVIDIA analysis stopped before a response was saved."
+    : answer
+      ? brand + (answer.brand_present ? " appeared in the first answer." : " was missing from the first answer.")
+      : "Research stopped before an answer was saved.";
   els.resultSummary.append(
-    el("p", { class: "eyebrow", text: mission.mode === "live" ? "Live OpenAI API result" : "Example result · fictional evidence" }),
+    el("p", { class: "eyebrow", text: nvidiaMode ? "NVIDIA captured-source analysis" : mission.mode === "live" ? "Live OpenAI API result" : "Example result · fictional evidence" }),
     el("h2", { text: title }),
     el("p", { text: mission.intent }),
   );
   if (active) {
-    els.resultSummary.append(el("p", { text: "Orrery is collecting an answer, checking its sources, and deciding whether a follow-up is needed. You can stop the research at any time." }));
+    els.resultSummary.append(el("p", { text: nvidiaMode ? "Orrery is asking NVIDIA to inspect the saved scan evidence and return proposals with source references." : "Orrery is collecting an answer, checking its sources, and deciding whether a follow-up is needed. You can stop the research at any time." }));
     return;
   }
   if (state.pendingResultScroll) {
     state.pendingResultScroll = false;
     window.requestAnimationFrame(showResult);
+  }
+  if (nvidiaMode) {
+    renderNvidiaResultSummary(mission, finding, answer);
+    return;
   }
   if (!answer) {
     els.resultSummary.append(el("p", { text: text(mission.error || mission.stopping_reason, "Try the example, or check your connection and run the question again.") }));
@@ -969,7 +1063,6 @@ function renderResultSummary(mission) {
   if (mission.status !== "completed") {
     els.resultSummary.append(el("p", { class: "help-text", text: "This run ended early: " + text(mission.error || mission.stopping_reason, mission.status) + ". The saved answer is partial evidence." }));
   }
-  const finding = (mission.findings || [])[0];
   els.resultSummary.append(el("div", { class: "result-next" }, [
     el("h3", { text: "What to do next" }),
     el("p", { text: !finding || finding.status !== "supported"
@@ -988,6 +1081,49 @@ function renderResultSummary(mission) {
       } }),
     ]),
   ]));
+}
+
+function renderNvidiaResultSummary(mission, finding, answer) {
+  els.resultSummary.append(el("div", { class: "result-flags" }, [
+    el("span", { text: `Model proposals: ${(mission.findings || []).length}` }),
+    el("span", { text: `Captured sources: ${(mission.sources || []).length}` }),
+    el("span", { text: "Evidence mode: saved website scan" }),
+  ]));
+  if (mission.status !== "completed") {
+    els.resultSummary.append(el("p", { class: "help-text", text: "This run ended early: " + text(mission.error || mission.stopping_reason, mission.status) + ". The saved proposals may be partial." }));
+  }
+  if (finding) {
+    els.resultSummary.append(
+      el("h3", { text: "Recommended action" }),
+      el("p", { text: text(finding.title, "Review NVIDIA proposal") }),
+      el("p", { text: text(finding.summary, "No summary recorded.") }),
+      el("p", { class: "finding-action", text: "Action: " + text(finding.proposed_action, "No proposed action recorded.") }),
+      el("p", { class: "help-text", text: "This is a model proposal from NVIDIA over saved website evidence. Verify the cited source IDs before changing production content." }),
+      el("div", { class: "result-next" }, [
+        el("h3", { text: "What to do next" }),
+        el("p", { text: text(finding.verification_plan, "Review the cited evidence, make the smallest matching page change, then re-scan the website.") }),
+        el("div", { class: "form-actions" }, [
+          el("button", { class: "button button-primary", type: "button", text: "Inspect proposal evidence", onClick: () => inspectFinding(finding) }),
+          el("button", { class: "button button-secondary", type: "button", text: "Read captured sources", onClick: () => {
+            els.evidenceDetails.open = true;
+            const source = (mission.sources || [])[0];
+            if (source) inspectSource(source);
+            els.evidenceGrid.scrollIntoView({ behavior: motionBehavior(), block: "start" });
+          } }),
+        ]),
+      ]),
+    );
+    return;
+  }
+  if (answer) {
+    els.resultSummary.append(
+      el("h3", { text: "What NVIDIA returned" }),
+      el("p", { text: text(answer.text, "No answer text recorded.") }),
+      el("p", { class: "help-text", text: "This is saved-source analysis, not a consumer AI visibility observation." }),
+    );
+    return;
+  }
+  els.resultSummary.append(el("p", { text: text(mission.error || mission.stopping_reason, "No NVIDIA proposal was saved for this run.") }));
 }
 
 function setEmpty(container, message, baseClass) {
@@ -1531,22 +1667,26 @@ function evidenceList(items) {
 
 function updateModeLabel() {
   const mode = els.missionForm.elements.mode.value;
-  els.modeLabel.textContent = mode ? modeName(mode) : "Choose research mode";
-  els.modeLabel.className = mode === "live" ? "pill pill-good" : mode === "sandbox" ? "pill pill-teal" : "pill pill-warn";
+  els.modeLabel.textContent = mode ? modeName(mode) : "Choose analysis mode";
+  els.modeLabel.className = mode === "live" ? "pill pill-good" : mode === "nvidia" ? "pill pill-good" : mode === "sandbox" ? "pill pill-teal" : "pill pill-warn";
   const project = activeProject();
   els.selectedBrandLabel.textContent = project ? "Researching: " + project.brand : "Choose a brand";
   els.researchModeHelp.textContent = !mode
-    ? "Choose Live research after connecting OpenAI, or explicitly choose Demo to use fictional evidence."
+    ? "Choose NVIDIA for saved-scan analysis, OpenAI Live for web-search observations, or Demo for fictional evidence."
     : mode === "live"
     ? "This will research " + (project ? project.brand : "your selected brand") + " with OpenAI and web search, using your API account."
-    : "Demo uses a fictional " + (project ? project.scenario : "software") + " example. To research your real brand, connect OpenAI and select Live research.";
+    : mode === "nvidia"
+      ? "This will ask NVIDIA to analyze saved website evidence. It does not run web search or measure consumer AI visibility."
+      : "Demo uses a fictional " + (project ? project.scenario : "software") + " example. To research your real brand, connect OpenAI or NVIDIA.";
 }
 
 function updateLaunchState() {
   const active = state.activeMission && ACTIVE_STATUSES.has(state.activeMission.status);
   const mode = els.missionForm.elements.mode.value;
-  const liveBlocked = mode === "live" && !(state.capabilities.openai_configured && state.capabilities.live_available);
-  els.launchButton.disabled = !state.activeProjectId || !state.csrfToken || state.missionSubmitting || active || !mode || liveBlocked;
+  const liveBlocked = mode === "live" && !openAIConfigured();
+  const nvidiaBlocked = mode === "nvidia" && !nvidiaReady();
+  els.launchButton.disabled = !state.activeProjectId || !state.csrfToken || state.missionSubmitting || active || !mode || liveBlocked || nvidiaBlocked;
+  els.launchButton.textContent = state.missionSubmitting ? "Starting analysis…" : mode === "nvidia" ? "Analyze with NVIDIA" : "Research this question";
   els.tryExample.disabled = !state.csrfToken || state.demoLaunching || state.missionSubmitting || active;
 }
 
@@ -1884,8 +2024,10 @@ async function useScanQuestion(question) {
     renderMissionList();
     updateModeLabel();
     els.missionIntent.value = text(question.question, "");
-    if (state.capabilities.openai_configured && state.capabilities.live_available) {
-      els.missionForm.elements.mode.value = "live";
+    const mode = preferredRealMode();
+    if (mode) {
+      els.missionForm.elements.mode.value = mode;
+      if (mode === "nvidia") ensureNvidiaPrompt();
       updateModeLabel();
       state.scanQuestionRequiresExplicitMode = false;
       setInlineError("mission", "");
@@ -1893,15 +2035,15 @@ async function useScanQuestion(question) {
       for (const input of els.missionForm.querySelectorAll('input[name="mode"]')) input.checked = false;
       state.scanQuestionRequiresExplicitMode = true;
       updateModeLabel();
-      setInlineError("mission", "This question came from a real website scan. Connect OpenAI for live research, or explicitly choose Demo to use fictional evidence.");
+      setInlineError("mission", "This question came from a real website scan. Connect NVIDIA or OpenAI for real analysis, or explicitly choose Demo to use fictional evidence.");
     }
     updateLaunchState();
     showWorkspace("answers");
     els.missionForm.scrollIntoView({ behavior: motionBehavior(), block: "start" });
     els.missionIntent.focus({ preventScroll: true });
-    const note = state.capabilities.openai_configured && state.capabilities.live_available
-      ? "Question filled. Review it, then start live research when ready."
-      : "Question filled from a real scan. Connect OpenAI before running real AI answer research.";
+    const note = preferredRealMode()
+      ? "Question filled. Review it, then start real analysis when ready."
+      : "Question filled from a real scan. Connect NVIDIA or OpenAI before running real analysis.";
     toast(note + (created && scenarioDefaulted ? " The new project type is an unconfirmed default; edit it if needed." : ""), created ? "good" : "neutral");
   } catch (error) {
     toast(error.message, "bad");
@@ -1974,14 +2116,25 @@ async function handleMissionSubmit(event) {
   const mode = els.missionForm.elements.mode.value;
   if (!mode) {
     setInlineError("mission", state.scanQuestionRequiresExplicitMode
-      ? "This scan-derived question needs Live research with a key, or an explicit Demo choice."
-      : "Choose Demo or Live research before starting.");
+      ? "This scan-derived question needs NVIDIA or OpenAI, or an explicit Demo choice."
+      : "Choose Demo, NVIDIA analysis, or Live research before starting.");
     els.missionForm.querySelector(".mode-grid").scrollIntoView({ behavior: motionBehavior(), block: "center" });
     return;
   }
-  if (mode === "live" && !(state.capabilities.openai_configured && state.capabilities.live_available)) {
-    setInlineError("mission", "Live research is unavailable until OpenAI is configured. Connect a key or choose Demo explicitly.");
+  if (mode === "live" && !openAIConfigured()) {
+    setInlineError("mission", "Live research is unavailable until OpenAI is configured. Connect a key or choose another mode explicitly.");
     return;
+  }
+  if (mode === "nvidia") {
+    ensureNvidiaPrompt();
+    if (!nvidiaConfigured()) {
+      setInlineError("mission", "NVIDIA analysis is unavailable until NVIDIA is configured. Connect a key or choose another mode explicitly.");
+      return;
+    }
+    if (!capturedEvidenceAvailable()) {
+      setInlineError("mission", "NVIDIA analysis needs a saved website scan for this brand. Run or load a scan first.");
+      return;
+    }
   }
 
   const body = {
@@ -2022,7 +2175,7 @@ async function handleMissionSubmit(event) {
     setInlineError("mission", error.message);
   } finally {
     state.missionSubmitting = false;
-    setBusy(els.launchButton, false, "Research this question");
+    setBusy(els.launchButton, false, mode === "nvidia" ? "Analyze with NVIDIA" : "Research this question");
     updateLaunchState();
   }
 }
@@ -2125,6 +2278,33 @@ async function handleConfig(event) {
   }
 }
 
+async function handleNvidiaConfig(event) {
+  event.preventDefault();
+  const key = els.nvidiaKey.value;
+  try {
+    const result = await api("/api/config", {
+      method: "POST",
+      body: { nvidia_api_key: key },
+    });
+    els.nvidiaKey.value = "";
+    state.capabilities.nvidia_configured = Boolean(result.nvidia_configured);
+    state.capabilities.nvidia_available = Boolean(result.nvidia_configured || result.nvidia_available);
+    if (result.nvidia_model) state.capabilities.nvidia_model = result.nvidia_model;
+    if (result.captured_evidence_available !== undefined) state.capabilities.captured_evidence_available = Boolean(result.captured_evidence_available);
+    if (state.capabilities.nvidia_configured && capturedEvidenceAvailable()) {
+      els.missionForm.elements.mode.value = "nvidia";
+      ensureNvidiaPrompt();
+    }
+    renderCapabilities();
+    updateLaunchState();
+    els.nvidiaDialog.close();
+    toast("NVIDIA configured for this server process.", "good");
+  } catch (error) {
+    els.nvidiaKey.value = "";
+    toast(error.message, "bad");
+  }
+}
+
 function bindEvents() {
   els.navWebsite.addEventListener("click", () => showWorkspace("website"));
   els.navAnswers.addEventListener("click", () => showWorkspace("answers"));
@@ -2193,6 +2373,7 @@ function bindEvents() {
     if (event.target.name === "mode") {
       state.scanQuestionRequiresExplicitMode = false;
       setInlineError("mission", "");
+      if (els.missionForm.elements.mode.value === "nvidia") ensureNvidiaPrompt();
       updateModeLabel();
       updateLaunchState();
     }
@@ -2202,11 +2383,17 @@ function bindEvents() {
   els.forgeForm.addEventListener("submit", handleForge);
   els.configureOpenAI.addEventListener("click", openConfigDialog);
   els.connectOpenAIInline.addEventListener("click", openConfigDialog);
+  els.connectNvidiaInline.addEventListener("click", openNvidiaDialog);
   els.closeDialog.addEventListener("click", () => {
     els.openaiKey.value = "";
     els.openaiDialog.close();
   });
+  els.closeNvidiaDialog.addEventListener("click", () => {
+    els.nvidiaKey.value = "";
+    els.nvidiaDialog.close();
+  });
   els.configForm.addEventListener("submit", handleConfig);
+  els.nvidiaConfigForm.addEventListener("submit", handleNvidiaConfig);
   for (const link of [els.exportMarkdown, els.exportJson]) {
     link.addEventListener("click", (event) => {
       if (link.classList.contains("disabled-link")) event.preventDefault();
