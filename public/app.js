@@ -84,6 +84,8 @@ const els = {
   brandFormHelp: document.querySelector("#brand-form-help"),
   scanForm: document.querySelector("#scan-form"),
   scanUrl: document.querySelector("#scan-url"),
+  crawlModeFull: document.querySelector("#crawl-mode-full"),
+  crawlModeSample: document.querySelector("#crawl-mode-sample"),
   scanButton: document.querySelector("#scan-button"),
   loadScanHistory: document.querySelector("#load-scan-history"),
   cancelScan: document.querySelector("#cancel-scan"),
@@ -197,22 +199,69 @@ function statusClass(status) {
   return "muted";
 }
 
+function isFullCrawl(scan) {
+  return text(scan && scan.crawl_mode, "sample") === "full";
+}
+
+function coverageFor(scan) {
+  return (scan && scan.coverage) || {};
+}
+
 function isFinishedSample(scan) {
-  return Boolean(scan && scan.status === "partial" && /page/i.test(text(scan.stopping_reason, "")));
+  return Boolean(scan && !isFullCrawl(scan) && scan.status === "partial" && /page/i.test(text(scan.stopping_reason, "")));
+}
+
+function isCompleteFullCrawl(scan) {
+  return Boolean(scan && isFullCrawl(scan) && scan.status === "completed" && coverageFor(scan).complete === true && !scan.error);
+}
+
+function isPartialFullCrawl(scan) {
+  return Boolean(scan && isFullCrawl(scan) && !ACTIVE_STATUSES.has(scan.status) && !isCompleteFullCrawl(scan));
+}
+
+function hasCoverage(scan) {
+  return Boolean(scan && scan.coverage && typeof scan.coverage === "object");
 }
 
 function scanStatusLabel(scan) {
   if (!scan) return "No scan loaded";
+  if (ACTIVE_STATUSES.has(scan.status)) return scan.status === "queued" ? "Queued" : "Crawling";
+  if (isCompleteFullCrawl(scan)) return "Crawl complete";
+  if (isPartialFullCrawl(scan)) return "Partial crawl";
   if (isFinishedSample(scan)) return "Finished sample";
   return labelize(scan.status || "unknown");
 }
 
 function scanProgressMessage(scan) {
   if (!scan) return "Enter a URL to scan public HTML.";
-  if (ACTIVE_STATUSES.has(scan.status)) return "Scanning public HTML. New requests stop when limits, cancellation or robots rules require it.";
+  if (ACTIVE_STATUSES.has(scan.status)) return "Crawling public HTML. New requests stop when cancellation, robots rules, or operational limits require it.";
+  if (isCompleteFullCrawl(scan)) return "Crawl complete: public discovery and crawlable frontier exhausted.";
+  if (isPartialFullCrawl(scan)) {
+    const coverage = coverageFor(scan);
+    return `Partial crawl: ${numberText(coverage.remaining, "unknown")} remaining. Stopped by ${text(scan.error || scan.stopping_reason, "an operational limit")}.`;
+  }
   if (isFinishedSample(scan)) return "Finished sample because the page limit was reached.";
   if (scan.error) return `Error: ${scan.error}`;
   return text(scan.stopping_reason, "Saved scan loaded.");
+}
+
+function coverageCount(scan, key, fallback = 0) {
+  const value = coverageFor(scan)[key];
+  return Number.isFinite(Number(value)) ? Number(value) : Number(fallback || 0);
+}
+
+function scanSummaryText(scan, counts, improvementCount, elapsedSeconds) {
+  if (!hasCoverage(scan) && !isFullCrawl(scan)) {
+    return `${counts.checked} checked · legacy sample; coverage details unavailable · ${improvementCount} improvement${improvementCount === 1 ? "" : "s"} found · ${numberText(elapsedSeconds, "0")}s elapsed`;
+  }
+  return `${counts.discovered} discovered · ${counts.checked} checked · ${counts.remaining} remaining · ${counts.failed} failed · ${counts.blocked} blocked · ${improvementCount} improvement${improvementCount === 1 ? "" : "s"} found · ${numberText(elapsedSeconds, "0")}s elapsed`;
+}
+
+function noFindingsMessage(scan) {
+  if (ACTIVE_STATUSES.has(scan.status)) return "Findings available when crawl finishes.";
+  if (isCompleteFullCrawl(scan)) return "Full crawl found no content improvements in this public HTML scope.";
+  if (isFullCrawl(scan)) return "No content improvements are available for this incomplete crawl.";
+  return "No content improvements detected in this HTML sample. This is not a complete site audit.";
 }
 
 function safeUrl(value) {
@@ -632,8 +681,10 @@ function renderScanProgress(scan) {
   const limits = scan.limits || {};
   const message = scanProgressMessage(scan);
   els.scanProgress.className = "scan-progress";
+  const checked = coverageCount(scan, "checked", progress.pages_scanned);
+  const discovered = coverageCount(scan, "discovered", progress.pages_discovered || progress.urls_discovered || checked);
   els.scanProgress.replaceChildren(
-    meterItem("Pages", Number(progress.pages_scanned || 0), Number(limits.max_pages || 0), `${numberText(progress.pages_scanned, "0")}/${numberText(limits.max_pages)}`),
+    meterItem("Pages", checked, Math.max(discovered, checked), `${numberText(checked, "0")}/${numberText(Math.max(discovered, checked), "0")} discovered`),
     meterItem("Requests", Number(progress.requests || 0), Number(limits.max_requests || 0), `${numberText(progress.requests, "0")}/${numberText(limits.max_requests)}`),
     meterItem("Time", Number(progress.elapsed_seconds || 0), Number(limits.max_seconds || 0), `${numberText(Math.round(Number(progress.elapsed_seconds || 0)), "0")}s/${numberText(limits.max_seconds)}s`),
     el("p", { class: "help-text", text: message }),
@@ -655,26 +706,41 @@ function renderScanResult(scan) {
   const roles = scan.roles || [];
   const warnings = scan.warnings || [];
   const progress = scan.progress || {};
+  const coverage = coverageFor(scan);
   const sourceUrl = safeUrl(scan.url);
   const siteName = sourceUrl ? new URL(sourceUrl).hostname : text(scan.url, "Website report");
+  const checked = coverageCount(scan, "checked", pages.length);
+  const discovered = coverageCount(scan, "discovered", Math.max(checked, pages.length));
+  const remaining = coverageCount(scan, "remaining", 0);
+  const failed = coverageCount(scan, "failed", 0);
+  const blocked = coverageCount(scan, "blocked", 0);
+  const skipped = coverageCount(scan, "skipped", 0);
+  const counts = { discovered, checked, remaining, failed, blocked, skipped };
+  const active = ACTIVE_STATUSES.has(scan.status);
+  const resultsReady = !active;
+  const statusNote = scanProgressMessage(scan);
+  const elapsedSeconds = Math.round(Number(progress.elapsed_seconds || 0));
 
   els.scanResult.className = "scan-result";
   els.scanResult.replaceChildren(...[
     el("div", { class: "report-heading" }, [
       el("div", {}, [
         el("h3", { text: siteName }),
-        el("p", { class: "help-text", text: `Saved ${formatDate(scan.updated_at || scan.created_at)}` }),
+        el("p", { class: "help-text", text: `${scanStatusLabel(scan)} · Saved ${formatDate(scan.updated_at || scan.created_at)}` }),
       ]),
       scanExportActions(scan),
     ]),
-    el("p", { class: "report-summary", text: `${pages.length} page${pages.length === 1 ? "" : "s"} checked · ${improvements.length} improvement${improvements.length === 1 ? "" : "s"} found · ${numberText(Math.round(Number(progress.elapsed_seconds || 0)), "0")}s elapsed` }),
-    el("p", { class: "help-text", text: "Based on sampled public HTML. JavaScript-rendered content and search rankings were not checked." }),
+    el("p", { class: "report-summary", text: active ? `Crawl running · ${checked} checked · ${discovered} discovered · ${numberText(elapsedSeconds, "0")}s elapsed` : scanSummaryText(scan, counts, improvements.length, elapsedSeconds) }),
+    skipped ? el("p", { class: "help-text", text: `${skipped} URL${skipped === 1 ? "" : "s"} skipped by scope or filters.` }) : null,
+    el("p", { class: "help-text", text: "Public HTML only. This does not render JavaScript, check private pages, verify Google indexing, or measure search rankings." }),
+    statusNote ? el("p", { class: isPartialFullCrawl(scan) || scan.error ? "scan-error" : "help-text", text: statusNote }) : null,
+    coverage.discovery_limited ? el("p", { class: "scan-error", text: "Discovery was limited before the crawlable frontier was exhausted." }) : null,
     scan.error ? el("p", { class: "scan-error", text: "Error: " + scan.error }) : null,
-    scanSection("Recommended improvements", improvements.length ? improvements.map(renderScanFinding) : [el("p", { class: "empty", text: "No content improvements detected in this HTML sample. This is not a complete site audit." })]),
-    scanSection("Next: research an AI answer", [
+    scanSection("Recommended improvements", improvements.length ? improvements.map(renderScanFinding) : [el("p", { class: "empty", text: noFindingsMessage(scan) })]),
+    resultsReady && questions.length ? scanSection("Next: research an AI answer", [
       el("p", { class: "help-text", text: "Choose a buyer question to see whether your brand appears in an AI answer. Selecting one prepares the form; it does not start research." }),
       ...questions.map(renderScanQuestion),
-    ]),
+    ]) : null,
     scanDetails("Technical evidence and scan coverage", [
       sourceUrl ? el("a", { class: "source-link", href: sourceUrl, target: "_blank", rel: "noreferrer", text: scan.url }) : null,
       ...warnings.map((warning) => el("p", { class: "help-text", text: text(warning, "unknown warning") })),
@@ -683,6 +749,7 @@ function renderScanResult(scan) {
       resources.length ? scanDetails("Discovered resources", resources.map((resource) => el("p", { text: formatStructuredValue(resource, "unknown") }))) : null,
       roles.length ? scanDetails("Deterministic checks", roles.map((role) => el("p", { text: `${text(role.role, "Role")} · ${text(role.status, "unknown")}: ${text(role.summary, "unknown")}` }))) : null,
       scan.changes ? scanDetails("Before / after changes", renderScanChanges(scan.changes)) : null,
+      el("p", { class: "help-text", text: hasCoverage(scan) ? `Coverage: ${discovered} discovered, ${checked} checked, ${remaining} remaining, ${failed} failed, ${blocked} blocked, ${coverageCount(scan, "sitemaps_checked", 0)} sitemap${coverageCount(scan, "sitemaps_checked", 0) === 1 ? "" : "s"} checked.` : `Coverage: ${checked} checked; legacy sample coverage details unavailable.` }),
       el("p", { class: "help-text", text: `Brand hint: ${text(hint.brand, "unknown")} · ${text(hint.scenario, "unknown type")} (inferred). Basis: ${text(hint.basis, "unknown")}` }),
     ]),
   ].filter(Boolean));
@@ -1303,15 +1370,53 @@ function editProject(project, proposed = {}) {
   els.brandSetup.scrollIntoView({ behavior: motionBehavior(), block: "center" });
 }
 
+function selectedCrawlMode() {
+  return els.crawlModeSample.checked ? "sample" : "full";
+}
+
+function numberFromField(selector, fallback) {
+  const value = document.querySelector(selector).value.trim();
+  if (!value) return fallback;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
+
+function optionalPageCapFor(mode) {
+  const value = document.querySelector("#scan-max-pages").value.trim();
+  if (!value) return mode === "sample" ? 10 : null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : mode === "sample" ? 10 : null;
+}
+
+function applyCrawlModeDefaults() {
+  const mode = selectedCrawlMode();
+  const pages = document.querySelector("#scan-max-pages");
+  const requests = document.querySelector("#scan-max-requests");
+  const seconds = document.querySelector("#scan-max-seconds");
+  if (mode === "sample") {
+    pages.value = "10";
+    requests.value = "24";
+    seconds.value = "60";
+    els.scanModeNote.textContent = "Sample scans use the legacy 10-page public HTML check. AI answers are a separate step.";
+    return;
+  }
+  if (pages.value === "10") pages.value = "";
+  if (requests.value === "24" || !requests.value) requests.value = "20000";
+  if (seconds.value === "60" || !seconds.value) seconds.value = "3600";
+  els.scanModeNote.textContent = "Full-site scans read public HTML only. They do not render JavaScript, check search rankings, or call a model.";
+}
+
 async function handleScanSubmit(event) {
   event.preventDefault();
   if (state.scanSubmitting || (state.activeScan && ACTIVE_STATUSES.has(state.activeScan.status))) return;
+  const crawlMode = selectedCrawlMode();
   const body = {
     url: els.scanUrl.value.trim(),
     client_request_id: crypto.randomUUID(),
-    max_pages: Number(document.querySelector("#scan-max-pages").value || 10),
-    max_requests: Number(document.querySelector("#scan-max-requests").value || 24),
-    max_seconds: Number(document.querySelector("#scan-max-seconds").value || 60),
+    crawl_mode: crawlMode,
+    max_pages: optionalPageCapFor(crawlMode),
+    max_requests: numberFromField("#scan-max-requests", crawlMode === "sample" ? 24 : 20000),
+    max_seconds: numberFromField("#scan-max-seconds", crawlMode === "sample" ? 60 : 3600),
   };
   if (!body.url) {
     setInlineError("scan", "Enter a website URL before scanning.");
@@ -1628,6 +1733,8 @@ function bindEvents() {
   els.scanForm.addEventListener("submit", handleScanSubmit);
   els.cancelScan.addEventListener("click", handleCancelScan);
   els.loadScanHistory.addEventListener("click", handleLoadScanHistory);
+  els.crawlModeFull.addEventListener("change", applyCrawlModeDefaults);
+  els.crawlModeSample.addEventListener("change", applyCrawlModeDefaults);
   els.editBrand.addEventListener("click", () => {
     const project = activeProject();
     if (project) editProject(project);
@@ -1694,6 +1801,7 @@ function bindEvents() {
 async function init() {
   bindEvents();
   renderCapabilities();
+  applyCrawlModeDefaults();
   renderMission();
   renderScan();
   showWorkspace("website", { focus: false });

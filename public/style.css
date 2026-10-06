@@ -22,6 +22,29 @@
   --font: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
+.crawl-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  min-width: 0;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.crawl-mode-grid legend {
+  margin-bottom: 6px;
+  padding: 0;
+  color: var(--secondary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.crawl-mode-grid .mode-option {
+  padding: 10px 12px;
+  min-height: 52px;
+}
+
 /* Phone operators need the question field before setup chrome. */
 @media (max-width: 680px) {
   body .topbar {

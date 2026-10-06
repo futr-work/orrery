@@ -50,29 +50,47 @@
             <button id="cancel-scan" class="button button-danger" type="button" disabled>Stop scan</button>
           </div>
         </div>
+        <fieldset class="crawl-mode-grid" aria-describedby="scan-mode-note">
+          <legend>Crawl scope</legend>
+          <label class="mode-option">
+            <input id="crawl-mode-full" type="radio" name="crawl_mode" value="full" checked />
+            <span>
+              <strong>Full site</strong>
+              <small>All discovered public pages. Default.</small>
+            </span>
+          </label>
+          <label class="mode-option">
+            <input id="crawl-mode-sample" type="radio" name="crawl_mode" value="sample" />
+            <span>
+              <strong>Sample</strong>
+              <small>An optional limited quick check.</small>
+            </span>
+          </label>
+        </fieldset>
         <div class="scan-secondary-row">
           <details class="scan-limit-details">
-            <summary>Scan limits</summary>
+            <summary>Operational limits</summary>
+            <p class="help-text">Full-site crawls are uncapped by pages unless you enter an optional page cap. Request and time limits stop runaway crawls; stopped crawls are reported as incomplete.</p>
             <fieldset class="scan-limit-grid">
               <legend>Public HTML only</legend>
               <label>
-                <span>Pages</span>
-                <input id="scan-max-pages" name="max_pages" type="number" min="1" max="20" value="10" />
+                <span>Optional page cap</span>
+                <input id="scan-max-pages" name="max_pages" type="number" min="1" placeholder="No page cap" />
               </label>
               <label>
                 <span>Requests</span>
-                <input id="scan-max-requests" name="max_requests" type="number" min="1" max="60" value="24" />
+                <input id="scan-max-requests" name="max_requests" type="number" min="1" value="20000" />
               </label>
               <label>
                 <span>Seconds</span>
-                <input id="scan-max-seconds" name="max_seconds" type="number" min="10" max="180" value="60" />
+                <input id="scan-max-seconds" name="max_seconds" type="number" min="1" value="3600" />
               </label>
             </fieldset>
           </details>
           <button id="load-scan-history" class="button button-secondary" type="button">Load saved scans</button>
         </div>
         <div id="scan-error" class="inline-alert" role="alert" data-error-for="scan-url" hidden></div>
-        <p id="scan-mode-note" class="help-text">Website scans are real and do not call a model. AI answers are a separate step.</p>
+        <p id="scan-mode-note" class="help-text">Full-site scans read public HTML only. They do not render JavaScript, check search rankings, or call a model.</p>
       </form>
 
       <div id="scan-progress" class="scan-progress empty" aria-live="polite">Enter a URL to scan public HTML.</div>

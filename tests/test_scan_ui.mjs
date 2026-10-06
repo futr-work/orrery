@@ -169,7 +169,7 @@ function hasId(id) {
 }
 
 await test("scan UI exposes URL-first form and result regions", () => {
-  for (const id of ["scan-form", "scan-url", "scan-button", "cancel-scan", "scan-history", "scan-status-pill", "scan-progress", "scan-result"]) {
+  for (const id of ["scan-form", "scan-url", "scan-button", "cancel-scan", "scan-history", "scan-status-pill", "scan-progress", "scan-result", "crawl-mode-full", "crawl-mode-sample"]) {
     assert.equal(hasId(id), true, `missing #${id}`);
   }
   assert.match(html, /Observed facts/);
@@ -179,6 +179,16 @@ await test("scan UI exposes URL-first form and result regions", () => {
 await test("scan URL field accepts bare domains before API normalization", () => {
   assert.match(html, /<input[^>]+id=["']scan-url["'][^>]+type=["']text["']/s);
   assert.match(html, /<input[^>]+id=["']scan-url["'][^>]+inputmode=["']url["']/s);
+});
+
+await test("full-site crawl is default and page cap has no native 20-page ceiling", () => {
+  assert.match(html, /id=["']crawl-mode-full["'][^>]+value=["']full["'][^>]+checked/s);
+  assert.match(html, /id=["']crawl-mode-sample["'][^>]+value=["']sample["']/s);
+  const pageInput = html.match(/<input[^>]+id=["']scan-max-pages["'][^>]*>/s)?.[0] || "";
+  assert.match(pageInput, /placeholder=["']No page cap["']/);
+  assert.doesNotMatch(pageInput, /max=["']20["']/);
+  assert.match(html, /id=["']scan-max-requests["'][^>]+value=["']20000["']/s);
+  assert.match(html, /id=["']scan-max-seconds["'][^>]+value=["']3600["']/s);
 });
 
 await test("using a scan question creates or reuses a project without starting a mission", async () => {

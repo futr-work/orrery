@@ -149,7 +149,7 @@ function createDocument() {
     "try-example", "use-my-brand", "use-sample-question", "selected-brand-label", "cancel-button", "inspection-panel",
     "decision-form", "decision-status", "decision-note", "forge-form", "forge-finding", "forge-candidate", "forge-result",
     "export-markdown", "export-json", "task-map", "answer-list", "finding-list", "run-details", "inspector", "evidence-grid", "passage-test",
-    "scan-max-pages", "scan-max-requests", "scan-max-seconds", "max-calls", "max-seconds", "max-cost", "toast",
+    "crawl-mode-full", "crawl-mode-sample", "scan-max-pages", "scan-max-requests", "scan-max-seconds", "max-calls", "max-seconds", "max-cost", "toast",
   ]) document.querySelector(`#${id}`);
   document.querySelector(".app-shell");
   document.querySelector(".inspector");
@@ -164,9 +164,11 @@ function createDocument() {
   document.querySelector("#skip-link").setAttribute("href", "#scan-title");
   document.querySelector("[data-error-for='scan-url']").setAttribute("role", "alert");
   document.querySelector("[data-error-for='mission-intent']").setAttribute("role", "alert");
-  document.querySelector("#scan-max-pages").value = "10";
-  document.querySelector("#scan-max-requests").value = "24";
-  document.querySelector("#scan-max-seconds").value = "60";
+  document.querySelector("#crawl-mode-full").checked = true;
+  document.querySelector("#crawl-mode-sample").checked = false;
+  document.querySelector("#scan-max-pages").value = "";
+  document.querySelector("#scan-max-requests").value = "20000";
+  document.querySelector("#scan-max-seconds").value = "3600";
   document.querySelector("#max-calls").value = "8";
   document.querySelector("#max-seconds").value = "120";
   document.querySelector("#max-cost").value = "0.50";
@@ -196,7 +198,7 @@ function loadApp(fetchImpl) {
     window: { setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {} },
   };
   context.globalThis = context;
-  const expose = `\nglobalThis.__app = {\n    state, els,\n    showWorkspace: typeof showWorkspace === "undefined" ? undefined : showWorkspace,\n    handleScanSubmit: typeof handleScanSubmit === "undefined" ? undefined : handleScanSubmit,\n    handleMissionSubmit: typeof handleMissionSubmit === "undefined" ? undefined : handleMissionSubmit,\n    useScanQuestion: typeof useScanQuestion === "undefined" ? undefined : useScanQuestion,\n    loadScan: typeof loadScan === "undefined" ? undefined : loadScan,\n    loadMission: typeof loadMission === "undefined" ? undefined : loadMission,\n    renderScanResult: typeof renderScanResult === "undefined" ? undefined : renderScanResult,\n    renderMission: typeof renderMission === "undefined" ? undefined : renderMission,\n    renderSources: typeof renderSources === "undefined" ? undefined : renderSources,\n    renderProjects: typeof renderProjects === "undefined" ? undefined : renderProjects,\n    setActiveProject: typeof setActiveProject === "undefined" ? undefined : setActiveProject,\n    renderCapabilities: typeof renderCapabilities === "undefined" ? undefined : renderCapabilities,\n    renderScanFinding: typeof renderScanFinding === "undefined" ? undefined : renderScanFinding,\n    inspectAnswer: typeof inspectAnswer === "undefined" ? undefined : inspectAnswer,\n    inspectSource: typeof inspectSource === "undefined" ? undefined : inspectSource,\n    inspectFinding: typeof inspectFinding === "undefined" ? undefined : inspectFinding,\n    preparePassageTest: typeof preparePassageTest === "undefined" ? undefined : preparePassageTest\n  };\n`;
+  const expose = `\nglobalThis.__app = {\n    state, els,\n    showWorkspace: typeof showWorkspace === "undefined" ? undefined : showWorkspace,\n    handleScanSubmit: typeof handleScanSubmit === "undefined" ? undefined : handleScanSubmit,\n    handleMissionSubmit: typeof handleMissionSubmit === "undefined" ? undefined : handleMissionSubmit,\n    useScanQuestion: typeof useScanQuestion === "undefined" ? undefined : useScanQuestion,\n    loadScan: typeof loadScan === "undefined" ? undefined : loadScan,\n    loadMission: typeof loadMission === "undefined" ? undefined : loadMission,\n    renderScanResult: typeof renderScanResult === "undefined" ? undefined : renderScanResult,\n    renderMission: typeof renderMission === "undefined" ? undefined : renderMission,\n    renderSources: typeof renderSources === "undefined" ? undefined : renderSources,\n    renderProjects: typeof renderProjects === "undefined" ? undefined : renderProjects,\n    setActiveProject: typeof setActiveProject === "undefined" ? undefined : setActiveProject,\n    renderCapabilities: typeof renderCapabilities === "undefined" ? undefined : renderCapabilities,\n    renderScanFinding: typeof renderScanFinding === "undefined" ? undefined : renderScanFinding,\n    inspectAnswer: typeof inspectAnswer === "undefined" ? undefined : inspectAnswer,\n    inspectSource: typeof inspectSource === "undefined" ? undefined : inspectSource,\n    inspectFinding: typeof inspectFinding === "undefined" ? undefined : inspectFinding,\n    preparePassageTest: typeof preparePassageTest === "undefined" ? undefined : preparePassageTest,\n    applyCrawlModeDefaults: typeof applyCrawlModeDefaults === "undefined" ? undefined : applyCrawlModeDefaults\n  };\n`;
   vm.runInNewContext(appSource.replace(/\ninit\(\);\s*$/, expose), context, { filename: "public/app.js" });
   context.__app.state.csrfToken = "csrf-test";
   context.__app.document = document;
@@ -251,6 +253,68 @@ await test("dashboard exposes one visible main view and aria-current nav state",
   assert.equal(app.document.querySelector("#view-answers").hidden, false);
   assert.equal(app.document.querySelector("#nav-answers").getAttribute("aria-current"), "page");
   assert.ok([app.document.querySelector("#view-answers h2"), app.document.querySelector("#answers-title")].includes(app.document.activeElement));
+});
+
+
+await test("full-site scan submit sends uncapped default payload", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null });
+    return jsonResponse({ id: "scan_full", status: "queued", crawl_mode: "full", coverage: { complete: false } });
+  });
+  requireFunction(app, "handleScanSubmit");
+  app.els.scanUrl.value = "quoteotter.com";
+  app.els.crawlModeFull.checked = true;
+  app.els.crawlModeSample.checked = false;
+  app.document.querySelector("#scan-max-pages").value = "";
+  app.document.querySelector("#scan-max-requests").value = "20000";
+  app.document.querySelector("#scan-max-seconds").value = "3600";
+
+  await app.handleScanSubmit({ preventDefault() {} });
+
+  assert.equal(calls[0].url, "/api/site-scans");
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[0].body.crawl_mode, "full");
+  assert.equal(calls[0].body.max_pages, null);
+  assert.equal(calls[0].body.max_requests, 20000);
+  assert.equal(calls[0].body.max_seconds, 3600);
+});
+
+await test("full-site scan accepts explicit 100 page cap", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null });
+    return jsonResponse({ id: "scan_cap", status: "queued", crawl_mode: "full", coverage: { complete: false } });
+  });
+  app.els.scanUrl.value = "quoteotter.com";
+  app.els.crawlModeFull.checked = true;
+  app.els.crawlModeSample.checked = false;
+  app.document.querySelector("#scan-max-pages").value = "100";
+
+  await app.handleScanSubmit({ preventDefault() {} });
+
+  assert.equal(calls[0].body.crawl_mode, "full");
+  assert.equal(calls[0].body.max_pages, 100);
+});
+
+await test("sample crawl mode applies legacy defaults", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET", body: options.body ? JSON.parse(options.body) : null });
+    return jsonResponse({ id: "scan_sample", status: "queued", crawl_mode: "sample" });
+  });
+  app.els.scanUrl.value = "quoteotter.com";
+  requireFunction(app, "applyCrawlModeDefaults");
+  app.els.crawlModeFull.checked = false;
+  app.els.crawlModeSample.checked = true;
+  app.applyCrawlModeDefaults();
+
+  await app.handleScanSubmit({ preventDefault() {} });
+
+  assert.equal(calls[0].body.crawl_mode, "sample");
+  assert.equal(calls[0].body.max_pages, 10);
+  assert.equal(calls[0].body.max_requests, 24);
+  assert.equal(calls[0].body.max_seconds, 60);
 });
 
 await test("website check is the initial no-key workspace", () => {
@@ -416,6 +480,77 @@ await test("page-limit partial scan reads as a finished sample, not an error", (
   const text = app.els.scanResult.allText().toLowerCase();
   assert.match(text, /finished|sample|page limit/);
   assert.doesNotMatch(text, /error:/);
+});
+
+
+await test("active full crawl is labeled running not partial and does not claim final findings", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.renderScanResult({
+    id: "scan_running",
+    url: "https://example.com/",
+    status: "running",
+    crawl_mode: "full",
+    coverage: { complete: false, discovered: 42, checked: 12, remaining: 30, failed: 0, blocked: 0 },
+    progress: { pages_scanned: 12, elapsed_seconds: 8 },
+    pages: [], findings: [], buyer_questions: [{ question: "Should stay hidden", rationale: "pending" }], resources: [], roles: [], warnings: [],
+  });
+
+  const text = app.els.scanResult.allText().toLowerCase();
+  assert.match(text, /crawling/);
+  assert.doesNotMatch(text, /partial crawl/);
+  assert.match(text, /findings available when crawl finishes/);
+  assert.doesNotMatch(text, /0 improvements found/);
+  assert.doesNotMatch(text, /next: research an ai answer/);
+});
+
+await test("legacy sample without coverage does not invent remaining counts", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.renderScanResult({
+    id: "scan_legacy",
+    url: "https://example.com/",
+    status: "completed",
+    progress: { elapsed_seconds: 3 },
+    pages: Array.from({ length: 10 }, (_, index) => ({ url: `https://example.com/${index}`, status_code: 200 })),
+    findings: [], buyer_questions: [], resources: [], roles: [], warnings: [],
+  });
+
+  const text = app.els.scanResult.allText().toLowerCase();
+  assert.match(text, /10 checked · legacy sample; coverage details unavailable/);
+  assert.doesNotMatch(text, /0 remaining/);
+  assert.doesNotMatch(text, /10 discovered/);
+});
+
+await test("full crawl coverage labels distinguish complete and partial reports", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.renderScanResult({
+    id: "scan_full_complete",
+    url: "https://example.com/",
+    status: "completed",
+    crawl_mode: "full",
+    coverage: { complete: true, discovered: 120, checked: 120, remaining: 0, failed: 0, blocked: 0, skipped: 2, sitemaps_checked: 3 },
+    progress: { elapsed_seconds: 20 },
+    pages: [], findings: [], buyer_questions: [], resources: [], roles: [], warnings: [],
+  });
+  let text = app.els.scanResult.allText().toLowerCase();
+  assert.match(text, /crawl complete/);
+  assert.match(text, /120 discovered/);
+  assert.doesNotMatch(text, /partial crawl/);
+
+  app.renderScanResult({
+    id: "scan_full_partial",
+    url: "https://example.com/",
+    status: "completed",
+    crawl_mode: "full",
+    stopping_reason: "request_limit",
+    coverage: { complete: false, discovered: 150, checked: 100, remaining: 50, failed: 1, blocked: 3, skipped: 0, discovery_limited: true },
+    progress: { elapsed_seconds: 30 },
+    pages: [], findings: [], buyer_questions: [], resources: [], roles: [], warnings: [],
+  });
+  text = app.els.scanResult.allText().toLowerCase();
+  assert.match(text, /partial crawl/);
+  assert.match(text, /50 remaining/);
+  assert.match(text, /request_limit/);
+  assert.match(text, /discovery was limited/);
 });
 
 await test("source facts are rendered as escaped text", () => {
