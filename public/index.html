@@ -1,4 +1,5 @@
 <!doctype html>
+<!-- Direction: Orrery is a light operating workspace. Start with a website check, show observed facts plainly, then let the operator move into AI answer research or saved reports. Keep all controls familiar, compact, evidence-led, and honest about demo/live modes. Preserve existing IDs for the vanilla JS controller. -->
 <html lang="en">
   <head>
     <meta charset="utf-8" />
@@ -10,9 +11,12 @@
     <a id="skip-link" class="skip-link" href="#scan-title">Skip to active workspace</a>
 
     <header class="topbar">
-      <div>
-        <p class="eyebrow">URL-first AI search visibility</p>
-        <h1>Orrery</h1>
+      <div class="topbar-brand">
+        <span class="brand-mark" aria-hidden="true">O</span>
+        <div>
+          <h1>Orrery</h1>
+          <p>Website checks and AI answer research</p>
+        </div>
       </div>
       <div class="system-strip" aria-live="polite" hidden>
         <span id="health-pill" class="pill pill-muted" hidden>Starting</span>
@@ -31,41 +35,44 @@
     <section id="view-website" class="workspace-view" aria-labelledby="scan-title">
     <section class="scan-panel" aria-labelledby="scan-title">
       <div class="scan-intro">
-        <p class="eyebrow">Primary flow</p>
-        <h2 id="scan-title">Scan a website first.</h2>
-        <p>Orrery reads public HTML, records exactly what it saw, and turns observed gaps into buyer questions you can research next. The scan works without an OpenAI key.</p>
+        <h2 id="scan-title">Website check</h2>
+        <p>Scan public HTML, review the observed gaps, and choose a buyer question to research next.</p>
       </div>
 
       <form id="scan-form" class="scan-form">
-        <label class="scan-url-field" for="scan-url">
-          <span>Website URL</span>
-          <input id="scan-url" name="url" type="text" inputmode="url" autocomplete="url" required placeholder="quoteotter.com or https://quoteotter.com" aria-describedby="scan-error scan-mode-note" />
-        </label>
-        <details class="scan-limit-details">
-          <summary>Scan limits</summary>
-          <fieldset class="scan-limit-grid">
-            <legend>Public HTML only</legend>
-            <label>
-              <span>Pages</span>
-              <input id="scan-max-pages" name="max_pages" type="number" min="1" max="20" value="10" />
-            </label>
-            <label>
-              <span>Requests</span>
-              <input id="scan-max-requests" name="max_requests" type="number" min="1" max="60" value="24" />
-            </label>
-            <label>
-              <span>Seconds</span>
-              <input id="scan-max-seconds" name="max_seconds" type="number" min="10" max="180" value="60" />
-            </label>
-          </fieldset>
-        </details>
-        <div class="form-actions">
-          <button id="scan-button" class="button button-primary" type="submit">Scan website</button>
+        <div class="scan-primary-row">
+          <label class="scan-url-field" for="scan-url">
+            <span>Website</span>
+            <input id="scan-url" name="url" type="text" inputmode="url" autocomplete="url" required placeholder="quoteotter.com" aria-describedby="scan-error scan-mode-note" />
+          </label>
+          <div class="form-actions scan-primary-actions">
+            <button id="scan-button" class="button button-primary" type="submit">Scan website</button>
+            <button id="cancel-scan" class="button button-danger" type="button" disabled>Stop scan</button>
+          </div>
+        </div>
+        <div class="scan-secondary-row">
+          <details class="scan-limit-details">
+            <summary>Scan limits</summary>
+            <fieldset class="scan-limit-grid">
+              <legend>Public HTML only</legend>
+              <label>
+                <span>Pages</span>
+                <input id="scan-max-pages" name="max_pages" type="number" min="1" max="20" value="10" />
+              </label>
+              <label>
+                <span>Requests</span>
+                <input id="scan-max-requests" name="max_requests" type="number" min="1" max="60" value="24" />
+              </label>
+              <label>
+                <span>Seconds</span>
+                <input id="scan-max-seconds" name="max_seconds" type="number" min="10" max="180" value="60" />
+              </label>
+            </fieldset>
+          </details>
           <button id="load-scan-history" class="button button-secondary" type="button">Load saved scans</button>
-          <button id="cancel-scan" class="button button-danger" type="button" disabled>Stop scan</button>
         </div>
         <div id="scan-error" class="inline-alert" role="alert" data-error-for="scan-url" hidden></div>
-        <p id="scan-mode-note" class="help-text">Real scan, no model call. AI answer research stays separate.</p>
+        <p id="scan-mode-note" class="help-text">Website scans are real and do not call a model. AI answers are a separate step.</p>
       </form>
 
       <div id="scan-progress" class="scan-progress empty" aria-live="polite">Enter a URL to scan public HTML.</div>
@@ -74,7 +81,6 @@
         <section class="scan-results" aria-labelledby="scan-results-title">
           <div class="section-head compact">
             <div>
-              <p class="eyebrow">Website scan</p>
               <h2 id="scan-results-title">Observed facts</h2>
             </div>
             <span id="scan-status-pill" class="pill pill-muted">No scan loaded</span>
@@ -87,19 +93,15 @@
 
     <section id="view-answers" class="workspace-view" aria-labelledby="answers-title" hidden>
     <section class="start-panel ai-heading" aria-labelledby="answers-title">
-      <div>
-        <p class="eyebrow">AI answers</p>
-        <h2 id="answers-title">Research the buyer questions next.</h2>
-        <p>Choose a brand, ask a buyer question, then run live research after connecting OpenAI. Demo is available as an explicit fictional test.</p>
-      </div>
-      <div class="start-actions">
-        <button id="use-my-brand" class="button button-secondary" type="button">Use my brand</button>
-        <details class="demo-details">
-          <summary>Try fictional demo</summary>
-          <button id="try-example" class="button button-secondary" type="button" disabled>Run demo example</button>
-        </details>
+      <h2 id="answers-title">AI answers</h2>
+      <span id="start-title" class="sr-only">AI answer workspace</span>
+      <p>Ask a buyer question to see whether your brand is mentioned or cited.</p>
+      <button id="use-my-brand" class="button button-secondary" type="button" hidden>Use my brand</button>
+      <details class="demo-details">
+        <summary>Try fictional demo</summary>
         <p id="start-mode-note" class="help-text">The example uses fictional sources and costs nothing. Research your actual brand by connecting OpenAI.</p>
-      </div>
+        <button id="try-example" class="button button-secondary" type="button" disabled>Run demo example</button>
+      </details>
     </section>
 
     <div class="app-shell">
@@ -107,7 +109,6 @@
         <section class="rail-section">
           <div class="section-head">
             <div>
-              <p class="eyebrow">Projects</p>
               <h2>Brand</h2>
             </div>
           </div>
@@ -116,7 +117,7 @@
             <span>Selected brand</span>
             <select id="project-select"></select>
           </label>
-          <p class="help-text">Choose the brand for this AI answer run. Brand setup is optional and collapsed below.</p>
+          <p class="help-text">Select the brand for AI answer research. Setup stays out of the way until needed.</p>
 
           <details id="brand-setup" class="setup-details">
             <summary id="brand-form-title">Brand management</summary>
@@ -159,7 +160,7 @@
           <div class="section-head">
             <div>
               <p id="selected-brand-label" class="eyebrow">Choose a brand</p>
-              <h2>What would your customer ask?</h2>
+              <h2>Buyer question</h2>
             </div>
             <span id="mode-label" class="pill pill-teal">Rehearsal</span>
           </div>
@@ -170,7 +171,7 @@
             name="intent"
             rows="3"
             required
-            placeholder="Example: What is the best cashflow software for a small service business?"
+            placeholder="Example: Which provider is best for a buyer comparing cost, service and reliability?"
             aria-describedby="mission-error research-mode-help"
           ></textarea>
           <div class="question-helper">
@@ -239,19 +240,19 @@
         <section class="work-map">
           <div class="section-head">
             <div>
-              <p class="eyebrow">Recorded jobs</p>
-              <h2>Role / Task Map</h2>
+              <h2>Recorded jobs</h2>
             </div>
           </div>
           <div id="task-map" class="task-grid empty">No tasks recorded yet.</div>
         </section>
         </details>
 
+        <details id="evidence-details" class="run-details" hidden>
+          <summary>All answers, sources and findings</summary>
         <section class="evidence-grid">
           <article>
             <div class="section-head compact">
               <div>
-                <p class="eyebrow">Answers</p>
                 <h2>Answer details</h2>
               </div>
             </div>
@@ -261,7 +262,6 @@
           <article>
             <div class="section-head compact">
               <div>
-                <p class="eyebrow">Sources</p>
                 <h2>Evidence</h2>
               </div>
             </div>
@@ -272,12 +272,12 @@
         <section class="findings-panel">
           <div class="section-head">
             <div>
-              <p class="eyebrow">Findings</p>
               <h2>What we found</h2>
             </div>
           </div>
           <div id="finding-list" class="finding-list empty">No findings yet.</div>
         </section>
+        </details>
       </section>
 
       <aside class="inspector" aria-label="Mission inspector">
@@ -286,7 +286,6 @@
         <section class="inspector-section">
           <div class="section-head compact">
             <div>
-              <p class="eyebrow">Inspection</p>
               <h2>Answer / Source</h2>
             </div>
           </div>
@@ -296,7 +295,6 @@
         <section class="inspector-section">
           <div class="section-head compact">
             <div>
-              <p class="eyebrow">Decision notes</p>
               <h2>Your decision</h2>
             </div>
           </div>
@@ -320,7 +318,6 @@
         <section id="passage-test" class="inspector-section" tabindex="-1">
           <div class="section-head compact">
             <div>
-              <p class="eyebrow">Improve the answer</p>
               <h2>Test a better passage</h2>
             </div>
           </div>
@@ -342,7 +339,6 @@
         <section class="inspector-section">
           <div class="section-head compact">
             <div>
-              <p class="eyebrow">Export</p>
               <h2>Download report</h2>
             </div>
           </div>
@@ -355,7 +351,6 @@
         <section class="inspector-section event-section">
           <div class="section-head compact">
             <div>
-              <p class="eyebrow">Timeline</p>
               <h2>Events</h2>
             </div>
           </div>
@@ -369,7 +364,6 @@
     <section id="view-reports" class="workspace-view reports-view" aria-labelledby="reports-title" hidden>
       <div class="section-head">
         <div>
-          <p class="eyebrow">Read-only</p>
           <h2 id="reports-title">Saved reports</h2>
         </div>
       </div>
@@ -377,7 +371,6 @@
         <section class="scan-history-panel" aria-label="Website scan history">
           <div class="section-head compact">
             <div>
-              <p class="eyebrow">Website scan</p>
               <h2>Saved scans</h2>
             </div>
           </div>
@@ -387,7 +380,6 @@
         <section class="rail-section" aria-label="AI answer history">
           <div class="section-head compact">
             <div>
-              <p class="eyebrow">AI answers</p>
               <h2>Saved research</h2>
             </div>
           </div>
@@ -405,10 +397,9 @@
       <form id="config-form" method="dialog" class="dialog-form">
         <div class="section-head">
           <div>
-            <p class="eyebrow">Server memory only</p>
             <h2 id="openai-dialog-title">Connect OpenAI</h2>
           </div>
-          <button id="close-dialog" class="icon-button" type="button" aria-label="Close dialog">x</button>
+          <button id="close-dialog" class="icon-button" type="button" aria-label="Close dialog">×</button>
         </div>
         <p class="muted">
           Connect an existing OpenAI API key to research real websites. Each live run uses your OpenAI account and may incur charges. The key stays in this local server’s memory and clears when the server restarts.

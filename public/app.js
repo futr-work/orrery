@@ -73,6 +73,7 @@ const els = {
   inspector: document.querySelector(".inspector"),
   postResultDetails: document.querySelector(".post-result-details"),
   evidenceGrid: document.querySelector(".evidence-grid"),
+  evidenceDetails: document.querySelector("#evidence-details"),
   findingsPanel: document.querySelector(".findings-panel"),
   passageTest: document.querySelector("#passage-test"),
   appShell: document.querySelector(".app-shell"),
@@ -273,6 +274,8 @@ function setInlineError(target, message) {
 }
 
 function showWorkspace(view, options = {}) {
+  window.clearTimeout(toast.timer);
+  els.toast.classList.remove("visible");
   const views = {
     website: { node: els.viewWebsite, nav: els.navWebsite, heading: document.querySelector("#scan-title"), skip: "Skip to website check" },
     answers: { node: els.viewAnswers, nav: els.navAnswers, heading: document.querySelector("#answers-title"), skip: "Skip to AI answers" },
@@ -288,11 +291,12 @@ function showWorkspace(view, options = {}) {
   els.skipLink.setAttribute("href", `#${views[selected].heading.getAttribute("id")}`);
   els.skipLink.textContent = views[selected].skip;
   updateHeaderControls();
+  const heading = views[selected].heading;
+  heading.setAttribute("tabindex", "-1");
   if (options.focus !== false) {
-    const heading = views[selected].heading;
-    heading.setAttribute("tabindex", "-1");
     heading.focus({ preventScroll: true });
-    heading.scrollIntoView({ behavior: motionBehavior(), block: "start" });
+    if (window.scrollTo) window.scrollTo({ top: 0, behavior: "auto" });
+    else heading.scrollIntoView({ behavior: "auto", block: "start" });
   }
 }
 
@@ -345,6 +349,7 @@ function setActiveProject(projectId) {
     renderMission();
   }
   state.activeProjectId = projectId;
+  try { window.localStorage?.setItem("orrery.selectedBrand", projectId); } catch { /* Storage is optional. */ }
   renderProjects();
   renderMissionList();
   updateLaunchState();
@@ -361,7 +366,7 @@ function renderCapabilities() {
   els.healthPill.dataset.problem = "false";
   els.capabilityPill.textContent = configured
     ? "Live research enabled"
-    : "Connect OpenAI for live research · Demo is explicit";
+    : "Live research needs a key";
   els.capabilityPill.className = configured ? "pill pill-teal" : "pill pill-warn";
   updateHeaderControls();
 
@@ -375,9 +380,7 @@ function renderCapabilities() {
   els.startModeNote.textContent = configured
     ? "The example uses fictional sources and costs nothing. Choose your own brand for live research."
     : "The example uses fictional sources and costs nothing. Research your actual brand by connecting OpenAI.";
-  els.scanModeNote.textContent = configured
-    ? "Website scans use public HTML only and do not call a model. Live AI answer research is available after you choose a question."
-    : "Website scans are real and work now. Live AI answer research requires an OpenAI key.";
+  els.scanModeNote.textContent = "Public HTML scan. No API key required.";
   updateScanControls();
 }
 
@@ -451,8 +454,10 @@ function renderMissionList() {
 
 function renderMission() {
   const mission = state.activeMission;
+  els.cancelButton.hidden = !mission || !ACTIVE_STATUSES.has(mission.status);
   els.resultSummary.hidden = !mission;
   els.runDetails.hidden = !mission;
+  els.evidenceDetails.hidden = !mission;
   els.inspector.hidden = !mission;
   els.evidenceGrid.hidden = !mission || !(mission.answers || []).length;
   els.findingsPanel.hidden = !mission || !(mission.findings || []).length;
@@ -582,6 +587,7 @@ function renderResultSummary(mission) {
       finding && ["completed", "partial"].includes(mission.status)
         ? el("button", { class: "button button-primary", type: "button", text: "Test a better passage", onClick: preparePassageTest }) : null,
       el("button", { class: "button button-secondary", type: "button", text: "Read the sources", onClick: () => {
+        els.evidenceDetails.open = true;
         const source = (mission.sources || [])[0];
         if (source) inspectSource(source);
         els.evidenceGrid.scrollIntoView({ behavior: motionBehavior(), block: "start" });
@@ -612,10 +618,12 @@ function updateScanControls() {
   els.scanButton.disabled = !state.csrfToken || state.scanSubmitting || active;
   els.loadScanHistory.disabled = !state.csrfToken || state.scanSubmitting;
   els.cancelScan.disabled = !active;
+  els.cancelScan.hidden = !active;
   els.scanButton.textContent = state.scanSubmitting ? "Starting scan…" : active ? "Scan in progress" : "Scan website";
 }
 
 function renderScanProgress(scan) {
+  els.scanProgress.hidden = !scan || !ACTIVE_STATUSES.has(scan.status);
   if (!scan) {
     setEmpty(els.scanProgress, "Enter a URL to scan public HTML.", "scan-progress");
     return;
@@ -640,49 +648,44 @@ function renderScanResult(scan) {
   const hint = scan.project_hint || {};
   const pages = scan.pages || [];
   const findings = scan.findings || [];
+  const improvements = findings.filter((finding) => finding.severity !== "info");
+  const observations = findings.filter((finding) => finding.severity === "info");
   const questions = scan.buyer_questions || [];
   const resources = scan.resources || [];
   const roles = scan.roles || [];
   const warnings = scan.warnings || [];
   const progress = scan.progress || {};
-  const finishedSample = isFinishedSample(scan);
-  const issueCount = findings.filter((finding) => ["high", "medium"].includes(finding.severity)).length;
+  const sourceUrl = safeUrl(scan.url);
+  const siteName = sourceUrl ? new URL(sourceUrl).hostname : text(scan.url, "Website report");
 
   els.scanResult.className = "scan-result";
-  els.scanResult.replaceChildren(
-    el("div", { class: "scan-summary-strip" }, [
-      el("span", { text: scanStatusLabel(scan) }),
-      el("span", { text: `${pages.length} page${pages.length === 1 ? "" : "s"} checked` }),
-      el("span", { text: `${issueCount} primary issue${issueCount === 1 ? "" : "s"}` }),
-      el("span", { text: `${numberText(Math.round(Number(progress.elapsed_seconds || 0)), "0")}s elapsed` }),
+  els.scanResult.replaceChildren(...[
+    el("div", { class: "report-heading" }, [
+      el("div", {}, [
+        el("h3", { text: siteName }),
+        el("p", { class: "help-text", text: `Saved ${formatDate(scan.updated_at || scan.created_at)}` }),
+      ]),
+      scanExportActions(scan),
     ]),
-    el("div", { class: "scan-overview" }, [
-      el("div", {}, [
-        el("p", { class: "eyebrow", text: "Source URL" }),
-        safeUrl(scan.url)
-          ? el("a", { class: "source-link", href: safeUrl(scan.url), target: "_blank", rel: "noreferrer", text: scan.url })
-          : el("p", { text: text(scan.url, "unknown") }),
-      ]),
-      el("div", {}, [
-        el("p", { class: "eyebrow", text: "Coverage" }),
-        el("p", { text: `${pages.length} page${pages.length === 1 ? "" : "s"} saved · Page metadata and short excerpts saved. JavaScript-rendered content was not checked.` }),
-      ]),
-      el("div", {}, [
-        el("p", { class: "eyebrow", text: "Inferred project" }),
-        el("p", { text: `${text(hint.brand, "unknown brand")} · ${text(hint.domain, "unknown domain")} · ${text(hint.scenario, "unknown type")}` }),
-        el("p", { class: "help-text", text: `Basis: ${text(hint.basis, "unknown")}${hint.inferred ? " · inferred" : ""}` }),
-      ]),
-    ]),
+    el("p", { class: "report-summary", text: `${pages.length} page${pages.length === 1 ? "" : "s"} checked · ${improvements.length} improvement${improvements.length === 1 ? "" : "s"} found · ${numberText(Math.round(Number(progress.elapsed_seconds || 0)), "0")}s elapsed` }),
+    el("p", { class: "help-text", text: "Based on sampled public HTML. JavaScript-rendered content and search rankings were not checked." }),
     scan.error ? el("p", { class: "scan-error", text: "Error: " + scan.error }) : null,
-    warnings.length ? scanSection("Warnings", warnings.map((warning) => el("p", { text: text(warning, "unknown warning") }))) : null,
-    scanSection("Plain findings", findings.length ? findings.map(renderScanFinding) : [el("p", { class: "empty", text: "No verified findings saved." })]),
-    scanSection("Suggested buyer questions", questions.length ? questions.map(renderScanQuestion) : [el("p", { class: "empty", text: "No suggested questions saved." })]),
-    scanDetails("Page facts", pages.length ? pages.map(renderScanPage) : [el("p", { class: "empty", text: "No page facts saved." })]),
-    resources.length ? scanDetails("Discovered resources", resources.map((resource) => el("p", { text: formatStructuredValue(resource, "unknown") }))) : null,
-    roles.length ? scanDetails("Deterministic checks", roles.map((role) => el("p", { text: `${text(role.role, "Role")} · ${text(role.status, "unknown")}: ${text(role.summary, "unknown")}` }))) : null,
-    scan.changes ? scanDetails("Before / after changes", renderScanChanges(scan.changes)) : null,
-    scanSection("Downloads", [scanExportActions(scan)]),
-  );
+    scanSection("Recommended improvements", improvements.length ? improvements.map(renderScanFinding) : [el("p", { class: "empty", text: "No content improvements detected in this HTML sample. This is not a complete site audit." })]),
+    scanSection("Next: research an AI answer", [
+      el("p", { class: "help-text", text: "Choose a buyer question to see whether your brand appears in an AI answer. Selecting one prepares the form; it does not start research." }),
+      ...questions.map(renderScanQuestion),
+    ]),
+    scanDetails("Technical evidence and scan coverage", [
+      sourceUrl ? el("a", { class: "source-link", href: sourceUrl, target: "_blank", rel: "noreferrer", text: scan.url }) : null,
+      ...warnings.map((warning) => el("p", { class: "help-text", text: text(warning, "unknown warning") })),
+      ...observations.map(renderScanFinding),
+      scanDetails("Page facts", pages.length ? pages.map(renderScanPage) : [el("p", { class: "empty", text: "No page facts saved." })]),
+      resources.length ? scanDetails("Discovered resources", resources.map((resource) => el("p", { text: formatStructuredValue(resource, "unknown") }))) : null,
+      roles.length ? scanDetails("Deterministic checks", roles.map((role) => el("p", { text: `${text(role.role, "Role")} · ${text(role.status, "unknown")}: ${text(role.summary, "unknown")}` }))) : null,
+      scan.changes ? scanDetails("Before / after changes", renderScanChanges(scan.changes)) : null,
+      el("p", { class: "help-text", text: `Brand hint: ${text(hint.brand, "unknown")} · ${text(hint.scenario, "unknown type")} (inferred). Basis: ${text(hint.basis, "unknown")}` }),
+    ]),
+  ].filter(Boolean));
 }
 
 function scanSection(title, children) {
@@ -726,9 +729,12 @@ function renderScanFinding(finding) {
 function renderScanQuestion(question) {
   return el("article", { class: "scan-card" }, [
     el("h4", { text: text(question.question, "Unknown question") }),
-    el("p", { text: text(question.rationale, "unknown rationale") }),
-    el("p", { class: "help-text", text: `Evidence URLs: ${(question.evidence_urls || []).map((url) => text(url)).join(", ") || "unknown"}` }),
     el("button", { class: "button button-secondary", type: "button", text: "Use this question", onClick: () => useScanQuestion(question) }),
+    el("details", { class: "question-basis" }, [
+      el("summary", { text: "Why this question?" }),
+      el("p", { text: text(question.rationale, "unknown rationale") }),
+      el("p", { class: "help-text", text: `Evidence URLs: ${(question.evidence_urls || []).map((url) => text(url)).join(", ") || "unknown"}` }),
+    ]),
   ]);
 }
 
@@ -790,7 +796,7 @@ function renderScanHistory() {
     }, [
       el("span", { class: "item-title", text: text(scan.url, "unknown URL") }),
       el("span", { class: "item-meta", text: `${text(scan.collection_mode, "public-html")} | ${formatDate(scan.updated_at || scan.created_at)}` }),
-      el("span", { class: `mini-pill ${statusClass(scan.status)}`, text: text(scan.status, "unknown") }),
+      el("span", { class: `mini-pill ${statusClass(scan.status)}`, text: scanStatusLabel(scan) }),
     ]));
   }
 }
@@ -809,7 +815,7 @@ function renderBudget(mission) {
       meterItem("Time", elapsed, secondsMax, `${Math.round(elapsed)}s/${secondsMax || "?"}s`),
       meterItem("Estimated", estimated, costMax, `${money(estimated)} / ${money(costMax)}`),
       el("div", { class: "budget-note", text: `Reserved ${money(budget.reserved_usd)} | Provider billed ${budget.billed_usd === null || budget.billed_usd === undefined ? "not reported" : money(budget.billed_usd)}` }),
-      budget.estimate_note ? el("div", { class: "budget-note", text: budget.estimate_note }) : null,
+      ...(budget.estimate_note ? [el("div", { class: "budget-note", text: budget.estimate_note })] : []),
   );
 }
 
@@ -1126,7 +1132,12 @@ async function loadBootstrap() {
   state.csrfToken = bootstrap.csrf_token || "";
   state.capabilities = bootstrap.capabilities || state.capabilities;
   state.projects = Array.isArray(bootstrap.projects) ? bootstrap.projects : [];
-  state.activeProjectId = state.projects[0] ? state.projects[0].id : null;
+  let savedProjectId;
+  try { savedProjectId = window.localStorage?.getItem("orrery.selectedBrand"); } catch { /* Storage is optional. */ }
+  const savedProject = state.projects.find((project) => project.id === savedProjectId);
+  const latestProject = [...state.projects].sort((a, b) =>
+    String(b.updated_at || b.created_at || "").localeCompare(String(a.updated_at || a.created_at || "")))[0];
+  state.activeProjectId = savedProject?.id || latestProject?.id || null;
   renderCapabilities();
   renderProjects();
   updateLaunchState();
@@ -1316,10 +1327,8 @@ async function handleScanSubmit(event) {
     upsertScan(scan);
     renderScan();
     startScanPollingIfNeeded();
-    toast("Website scan queued. This reads public HTML only.", "good");
   } catch (error) {
     setInlineError("scan", error.message);
-    toast(error.message, "bad");
   } finally {
     state.scanSubmitting = false;
     updateScanControls();
@@ -1347,6 +1356,7 @@ async function handleCancelScan() {
 async function handleLoadScanHistory() {
   try {
     await loadScanHistory(els.scanUrl.value.trim());
+    showWorkspace("reports");
     toast("Saved scans loaded. No crawl or model call was started.", "good");
   } catch (error) {
     toast(error.message, "bad");
@@ -1495,11 +1505,9 @@ async function handleMissionSubmit(event) {
     renderMission();
     renderMissionList();
     startPollingIfNeeded();
-    toast("Mission queued.", "good");
   } catch (error) {
     state.pendingResultScroll = false;
     setInlineError("mission", error.message);
-    toast(error.message, "bad");
   } finally {
     state.missionSubmitting = false;
     setBusy(els.launchButton, false, "Research this question");
@@ -1607,7 +1615,10 @@ async function handleConfig(event) {
 function bindEvents() {
   els.navWebsite.addEventListener("click", () => showWorkspace("website"));
   els.navAnswers.addEventListener("click", () => showWorkspace("answers"));
-  els.navReports.addEventListener("click", () => showWorkspace("reports"));
+  els.navReports.addEventListener("click", () => {
+    showWorkspace("reports");
+    loadScanHistory().catch((error) => toast(error.message, "bad"));
+  });
   els.projectSelect.addEventListener("change", () => {
     if (els.projectSelect.value) setActiveProject(els.projectSelect.value);
   });
@@ -1689,7 +1700,6 @@ async function init() {
   try {
     await loadBootstrap();
     loadScanHistory("", { hydrateLatest: true }).catch((error) => toast(error.message, "bad"));
-    toast("Orrery workspace loaded.", "good");
   } catch (error) {
     els.healthPill.textContent = "API unavailable";
     els.healthPill.className = "pill pill-bad";

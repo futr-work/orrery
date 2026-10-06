@@ -52,9 +52,13 @@ own brand is selected.
 Open **Saved reports** to revisit a scan or research run. Filter research by brand;
 opening a record does not start new research. Supporting scan evidence, project
 management, passage tests, decisions and task details are expandable.
+The selected brand survives a refresh. A new session uses your most recently
+updated brand if no valid selection is saved. Click **Read the sources** in a
+research result to open the full answers, sources and findings.
 
 To update a saved brand, select it and click **Edit selected brand**, change the
-fields, then click **Save changes**. **Add a new brand** is a separate action.
+fields, then click **Save changes**. To add a brand, expand **Brand management**
+and use the new-brand form.
 Repeated submissions for the same brand and website reuse the existing entry;
 a different business type requires an explicit edit. Old research retains the
 brand, website and business type from when it ran, including in exports and Forge.
@@ -113,9 +117,19 @@ python3 -m py_compile orrery.py swarm.py providers.py sitescan.py
 node --check public/app.js
 node tests/test_scan_ui.mjs
 node tests/test_dashboard_ui.mjs
+node tests/e2e_dashboard.mjs
 ```
 
-Tests use temporary data and offline transports; they do not call paid providers.
+Unit/client tests use temporary data and offline transports. The browser E2E
+suite starts a real server with a separate temporary SQLite database, scans up
+to two public QuoteOtter pages, and exercises explicit fictional research,
+passage comparison, decisions, saved reports, brand edits and exports. It does
+not call paid model providers or modify your application data.
+
+The E2E runner uses an existing Playwright installation and Chromium/Chrome;
+it installs nothing. Set `PLAYWRIGHT_MODULE_PATH` to an installed Playwright
+entry point on other hosts. `ORRERY_E2E_ARTIFACT_DIR` chooses the output directory
+for screenshots and a browser trace; otherwise it uses a temporary directory.
 
 ## Included and deferred
 
