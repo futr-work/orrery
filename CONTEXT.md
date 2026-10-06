@@ -99,3 +99,16 @@ and export. The 80 Python and 24 client checks also passed. See the follow-up in
 docs/ux-review-2026-10-05.md and tests/e2e_dashboard.mjs. The earlier browser blocker
 is historical, not a current validation gap. Live provider authentication and
 formal accessibility/user studies remain unverified.
+
+## Full-site crawl correction (2026-10-05)
+
+The user rejected the 20-page sampling ceiling. Full site is now the default,
+with no page cap unless one is explicitly entered. The API, form and scanner use
+the same policy; 100-page caps are accepted. All nested sitemap children and the
+deduplicated link frontier are followed, including sitemap-declared query pages.
+Robots/public-network boundaries remain. Coverage reports discovered, checked,
+pending, failed, blocked and excluded URLs and cannot silently claim completeness
+after truncation or operational stops. Legacy samples remain distinct. The real
+QuoteOtter crawl completed 39 discovered URLs with 39 checked, none pending or
+failed, and six excluded tracking variants. See docs/full-site-crawl.md for the
+contract and current evidence; the 39-page result is persisted in the local app.

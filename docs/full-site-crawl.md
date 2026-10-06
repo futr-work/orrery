@@ -62,3 +62,24 @@ stubs or consumer-search observations.
 The scope is public HTML and discoverable crawlable URLs. Rendering JavaScript,
 private/login pages, Google indexing and consumer engine citations are separate
 capabilities and cannot be claimed by completing this crawl.
+
+## Implemented and verified
+
+The 20-page form/API/scanner ceiling, first-child sitemap shortcut and silent
+80-link cutoff were replaced. Compressed sitemap transport uses bounded decoding;
+sitemap-declared query pages retain their identities and obey query-specific
+robots rules. Optional limits reject non-finite, fractional or invalid inputs.
+An admitted-request stop keeps the current unchecked URL pending; HTTP errors are
+saved as evidence and keep coverage incomplete while other URLs continue.
+
+Root verification passed 98 Python tests, 31 client behavior checks, four full-crawl
+browser journeys and five existing dashboard journeys. The generated browser site
+has over 120 pages; its transport is explicitly a fixture. The real QuoteOtter
+full crawl stored `scan_ef71eb8fd05143c6`: 39 discovered, 39 checked, zero remaining,
+zero failures, six excluded tracking variants, 41 HTTP requests, 11.768 seconds,
+complete coverage for the discovered crawlable frontier.
+
+The standard document sizes/compression behavior were checked against the
+[Sitemaps protocol](https://www.sitemaps.org/protocol.html). Runtime reports,
+screenshots and traces are under the canonical `full-site-crawl` evidence directory.
+No model calls, paid services, dependency installation or recurring scans were used.

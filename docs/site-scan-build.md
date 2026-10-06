@@ -1,5 +1,10 @@
 # Website scan MVP contract
 
+This records the initial bounded-sample implementation. The user's full-site
+crawl request supersedes its original 10/20-page limits; see
+[full-site-crawl.md](full-site-crawl.md) and README.md for the current defaults,
+coverage contract and verified full-crawl behavior.
+
 User authorized the URL-first website scan on 2026-10-05. Implement directly;
 preserve existing projects, research and Forge. Python stdlib and current plain JS.
 No added dependencies, installers, paid provider calls, publishing or recurring work.

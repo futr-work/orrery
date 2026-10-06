@@ -27,11 +27,17 @@ public HTML, records page metadata and short excerpts, checks technical/content/
 schema facts, and saves a report with source evidence and a recheck for each finding.
 It does not call an AI model or paid SEO API for this scan.
 
-The default scan samples up to 10 pages, 24 HTTP requests and 60 seconds. A
-`partial` result at a page/time/request limit is a bounded sample, not a claim that
-the entire site was audited. Robots restrictions and incomplete coverage remain
-visible. JavaScript-rendered content, Google indexing and actual engine citations
-are not measured by the HTML scan.
+**Full site** is the default. It follows public sitemaps, all child sitemap
+indexes and internal links until the discovered crawlable frontier is exhausted.
+The page cap is blank by default; entering an optional cap such as 100 is supported.
+**Sample** is an explicit quick-check option with 10-page defaults.
+
+Full crawls have finite operational request/time controls (20,000 requests and
+one hour by default). If a limit, retrieval failure or discovery restriction stops
+coverage, the report stays incomplete and lists pending, failed, blocked and
+excluded URLs. Only successful frontier exhaustion is labeled **Crawl complete**.
+Robots restrictions remain enforced. JavaScript-rendered content, private pages,
+Google indexing and actual engine citations are not measured by this HTML crawl.
 
 Saved scans load from SQLite on open. Opening history starts no new crawl. A new
 scan compares matching captured pages with the previous saved baseline; missing
@@ -118,6 +124,7 @@ node --check public/app.js
 node tests/test_scan_ui.mjs
 node tests/test_dashboard_ui.mjs
 node tests/e2e_dashboard.mjs
+node tests/e2e_full_scan.mjs
 ```
 
 Unit/client tests use temporary data and offline transports. The browser E2E
@@ -125,6 +132,11 @@ suite starts a real server with a separate temporary SQLite database, scans up
 to two public QuoteOtter pages, and exercises explicit fictional research,
 passage comparison, decisions, saved reports, brand edits and exports. It does
 not call paid model providers or modify your application data.
+
+The separate full-crawl browser suite uses an explicit generated-site transport
+with over 120 pages and nested/cyclic sitemaps, exercising the real scanner, API
+and SQLite store. It verifies uncapped discovery, an accepted 100-page cap and
+honest incomplete coverage after a page failure. No frontend route mocks are used.
 
 The E2E runner uses an existing Playwright installation and Chromium/Chrome;
 it installs nothing. Set `PLAYWRIGHT_MODULE_PATH` to an installed Playwright

@@ -21,6 +21,11 @@ evidence. Projects and reports persist locally. Consumer search-engine visibilit
 indexing, revenue impact and future ranking improvements are not established.
 README.md and docs/mvp-build.md own implementation details.
 
+The default website workflow is a full crawl of discovered public crawlable URLs,
+using sitemaps and links. Sampling is optional. Request/time/resource stops and
+inaccessible URLs remain explicit incomplete or excluded coverage; completing a
+crawl is not a claim about undiscoverable/private URLs or JavaScript rendering.
+
 Preserve saved data, API contracts and evidence labels. No paid provisioning,
 publishing or recurrence is part of dashboard usability work. The Python/SQLite
 pilot is local and uses plain HTML/CSS/JavaScript without a frontend build.
