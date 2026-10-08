@@ -1,0 +1,787 @@
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import hashlib
+import io
+import json
+import math
+import re
+import sqlite3
+import threading
+import time
+import urllib.parse
+import uuid
+from contextlib import closing
+from typing import Any
+
+MAX_CSV_BYTES = 50_000
+MAX_ROWS = 500
+MAX_DRAFT_CHARS = 12_000
+MAX_MODEL_RAW_CHARS = 16_000
+_ALLOWED_SEGMENTS = {"organic_search", "all_traffic", "unknown"}
+_PERSONAL_COLUMNS = re.compile(r"\b(email|e-mail|name|user|person|visitor|distinct.?id|ip|phone|address)\b", re.I)
+_SECRET_TEXT = re.compile(r"(?i)(api[_-]?key|secret|password|bearer\s+[a-z0-9._-]{12,}|sk-[a-z0-9_-]{12,})")
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _new_id(prefix: str, *parts: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:16]}"
+
+
+def _stable_id(prefix: str, *parts: str) -> str:
+    return f"{prefix}_{hashlib.sha256('|'.join(parts).encode()).hexdigest()[:16]}"
+
+
+def _clean(value: Any, limit: int = 1000) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+
+
+def _bounded_text(value: Any, limit: int = MAX_DRAFT_CHARS) -> str:
+    return str(value or "").strip()[:limit]
+
+
+def _date(value: Any) -> str:
+    text = _clean(value, 40)
+    try:
+        return dt.date.fromisoformat(text).isoformat()
+    except ValueError as exc:
+        raise ValueError("dates must use YYYY-MM-DD") from exc
+
+
+def _days(start: str, end: str) -> int:
+    return (dt.date.fromisoformat(end) - dt.date.fromisoformat(start)).days + 1
+
+
+def _overlaps(a_start: str, a_end: str, b_start: str, b_end: str) -> bool:
+    return dt.date.fromisoformat(a_start) <= dt.date.fromisoformat(b_end) and dt.date.fromisoformat(b_start) <= dt.date.fromisoformat(a_end)
+
+
+def _domain(value: str) -> str:
+    parsed = urllib.parse.urlparse(value if "://" in value else "https://" + value)
+    return (parsed.hostname or "").lower().rstrip(".").removeprefix("www.")
+
+
+def _url_for(project: dict[str, Any], value: str) -> str:
+    text = _clean(value, 2048).lstrip("\ufeff")
+    if not text:
+        raise ValueError("page URL is required")
+    if text.startswith("/"):
+        return "https://" + _domain(project.get("domain", "")) + text
+    parsed = urllib.parse.urlparse(text if "://" in text else "https://" + text)
+    if not parsed.hostname:
+        raise ValueError("page URL is required")
+    return urllib.parse.urlunparse((parsed.scheme or "https", parsed.netloc.lower(), parsed.path or "/", "", parsed.query, ""))
+
+
+def _same_domain(project: dict[str, Any], url: str) -> bool:
+    expected = _domain(str(project.get("domain") or ""))
+    actual = _domain(url)
+    return bool(expected and actual and actual == expected)
+
+
+def _num(value: Any, *, percent: bool = False) -> float:
+    text = _clean(value, 80).replace(",", "")
+    if text.endswith("%"):
+        text = text[:-1]
+        percent = True
+    try:
+        number = float(text)
+    except ValueError as exc:
+        raise ValueError("metrics must be finite nonnegative numbers") from exc
+    if not math.isfinite(number) or number < 0:
+        raise ValueError("metrics must be finite nonnegative numbers")
+    return number / 100 if percent else number
+
+
+
+
+def _ctr(value: Any) -> float:
+    text = _clean(value, 80).replace(",", "")
+    is_percent = text.endswith("%")
+    if is_percent:
+        text = text[:-1]
+    try:
+        number = float(text)
+    except ValueError as exc:
+        raise ValueError("CTR must be a finite nonnegative percentage or fraction") from exc
+    if not math.isfinite(number) or number < 0:
+        raise ValueError("CTR must be a finite nonnegative percentage or fraction")
+    number = number / 100 if is_percent else number
+    if number > 1:
+        raise ValueError("CTR must be less than or equal to 1.0 after parsing")
+    return number
+
+
+def _same_site_source(project: dict[str, Any], payload: dict[str, Any]) -> None:
+    declared = _clean(payload.get("source_domain") or payload.get("domain"), 255)
+    if declared and _domain(declared) != _domain(str(project.get("domain") or "")):
+        raise ValueError("source_domain must match project domain for this single-site import")
+
+def _json_loads(value: str | None, fallback: Any) -> Any:
+    if not value:
+        return fallback
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return fallback
+
+
+def _hash_text(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def _parse_json_text(text: str) -> dict[str, Any]:
+    body = text.strip()
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", body, re.I | re.S)
+    if fenced:
+        body = fenced.group(1).strip()
+    parsed = json.loads(body)
+    if not isinstance(parsed, dict):
+        raise ValueError("model response must be a JSON object")
+    return parsed
+
+
+class GrowthService:
+    def __init__(self, store: Any, nvidia_provider: Any | None = None) -> None:
+        self.store = store
+        self.nvidia_provider = nvidia_provider
+        self._writers = threading.BoundedSemaphore(2)
+        self._init_db()
+
+    def _init_db(self) -> None:
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS growth_imports (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, client_request_id TEXT,
+                source_kind TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+                created_at TEXT NOT NULL, data_json TEXT NOT NULL,
+                UNIQUE(project_id, client_request_id)
+            )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS growth_cycles (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, client_request_id TEXT,
+                status TEXT NOT NULL, target_url TEXT NOT NULL, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, data_json TEXT NOT NULL,
+                UNIQUE(project_id, client_request_id)
+            )""")
+
+    def import_metrics(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("import payload must be a JSON object")
+        project = self.store.get_project(project_id)
+        if _clean(payload.get("source_domain") or payload.get("domain"), 255):
+            project = {**project, "_active_source_domain": _domain(_clean(payload.get("source_domain") or payload.get("domain"), 255))}
+        request_id = _clean(payload.get("client_request_id"), 180)
+        if not request_id:
+            raise ValueError("client_request_id is required")
+        with self.store._lock, closing(self.store._connect()) as conn:
+            if request_id:
+                row = conn.execute("SELECT data_json FROM growth_imports WHERE project_id = ? AND client_request_id = ?", (project_id, request_id)).fetchone()
+                if row:
+                    return _json_loads(row["data_json"], {})
+        source_kind = _clean(payload.get("source_kind") or payload.get("source"), 40).lower()
+        if source_kind not in {"gsc", "posthog"}:
+            raise ValueError("source_kind must be gsc or posthog")
+        start_date, end_date = _date(payload.get("start_date")), _date(payload.get("end_date"))
+        if dt.date.fromisoformat(start_date) > dt.date.fromisoformat(end_date):
+            raise ValueError("start_date must be on or before end_date")
+        _same_site_source(project, payload)
+        text = str(payload.get("csv") or payload.get("csv_text") or "")
+        if len(text.encode("utf-8")) > MAX_CSV_BYTES:
+            raise ValueError("CSV exceeds 50KB limit")
+        rows = self._parse_csv(project, source_kind, text, payload)
+        now = _now()
+        source_domain = _clean(payload.get("source_domain") or payload.get("domain") or project.get("domain"), 255)
+        record = {
+            "id": _new_id("gimp", project_id, request_id or source_kind), "project_id": project_id,
+            "project_snapshot": project, "source_domain": _domain(source_domain),
+            "source_kind": source_kind, "source_label": "uploaded_export/user-supplied",
+            "client_request_id": request_id, "start_date": start_date, "end_date": end_date,
+            "created_at": now, "row_count": len(rows), "metrics": rows,
+            "conversion_goal": _clean(payload.get("conversion_goal"), 120) if source_kind == "posthog" else None,
+            "traffic_segment": _clean(payload.get("traffic_segment") or "unknown", 40) if source_kind == "posthog" else None,
+        }
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if request_id:
+                row = conn.execute("SELECT data_json FROM growth_imports WHERE project_id = ? AND client_request_id = ?", (project_id, request_id)).fetchone()
+                if row:
+                    return _json_loads(row["data_json"], {})
+            conn.execute("INSERT INTO growth_imports VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (record["id"], project_id, request_id, source_kind, start_date, end_date, now, json.dumps(record, allow_nan=False)))
+        return record
+
+    def _parse_csv(self, project: dict[str, Any], source_kind: str, text: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        if not text.strip():
+            raise ValueError("CSV content is required")
+        sample = text.lstrip("\ufeff")
+        reader = csv.DictReader(io.StringIO(sample))
+        headers = [h or "" for h in (reader.fieldnames or [])]
+        if not headers:
+            raise ValueError("CSV header is required")
+        lowered_headers = [h.strip().lower() for h in headers]
+        if len(lowered_headers) != len(set(lowered_headers)):
+            raise ValueError("CSV must not contain duplicate headers")
+        if any(_PERSONAL_COLUMNS.search(h) for h in headers):
+            raise ValueError("CSV must not include personal data columns")
+        unsupported_dims = {"query", "queries", "search term", "search terms", "date", "day", "device", "country", "search appearance"}
+        if any(h.strip().lower() in unsupported_dims for h in headers):
+            raise ValueError("query/date/device grouped exports are not supported; use page-level exports")
+        rows: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        for idx, row in enumerate(reader, start=2):
+            if idx > MAX_ROWS + 1:
+                raise ValueError("CSV exceeds 500 row limit")
+            if row.get(None):
+                raise ValueError(f"row {idx}: CSV row has extra cells")
+            if source_kind == "gsc":
+                parsed = self._parse_gsc_row(project, row, idx)
+            else:
+                parsed = self._parse_posthog_row(project, row, payload, idx)
+            key = parsed["url"].rstrip("/")
+            if key in seen_urls:
+                raise ValueError(f"row {idx}: duplicate page rows are not supported")
+            seen_urls.add(key)
+            rows.append(parsed)
+        if not rows:
+            raise ValueError("CSV contained no data rows")
+        return rows
+
+    def _page_value(self, row: dict[str, Any], names: list[str], row_num: int) -> str:
+        found = []
+        lowered = {str(k).strip().lower(): k for k in row}
+        for name in names:
+            key = lowered.get(name.lower())
+            if key and _clean(row.get(key), 2048):
+                found.append(_clean(row.get(key), 2048))
+        if not found:
+            raise ValueError(f"row {row_num}: page URL/path column is required")
+        if len(set(found)) > 1:
+            raise ValueError(f"row {row_num}: ambiguous mixed page grouping")
+        return found[0]
+
+    def _field(self, row: dict[str, Any], names: list[str], row_num: int) -> Any:
+        lowered = {str(k).strip().lower(): k for k in row}
+        for name in names:
+            key = lowered.get(name.lower())
+            if key is not None:
+                return row.get(key)
+        raise ValueError(f"row {row_num}: missing required column {names[0]}")
+
+    def _parse_gsc_row(self, project: dict[str, Any], row: dict[str, Any], row_num: int) -> dict[str, Any]:
+        page_value = self._page_value(row, ["Top pages", "Page", "URL"], row_num)
+        if page_value.startswith("/") and not _clean(project.get("_active_source_domain"), 255):
+            raise ValueError("relative page imports require source_domain")
+        url = _url_for(project, page_value)
+        if not _same_domain(project, url):
+            raise ValueError(f"row {row_num}: URL does not match project domain")
+        clicks = _num(self._field(row, ["Clicks"], row_num))
+        impressions = _num(self._field(row, ["Impressions"], row_num))
+        if clicks > impressions:
+            raise ValueError(f"row {row_num}: Clicks cannot exceed Impressions")
+        ctr = _ctr(self._field(row, ["CTR"], row_num))
+        expected = clicks / impressions if impressions else 0
+        if impressions and abs(ctr - expected) > 0.000051:
+            raise ValueError(f"row {row_num}: CTR contradicts Clicks and Impressions")
+        return {"url": url, "clicks": clicks, "impressions": impressions, "ctr": ctr, "position": _num(self._field(row, ["Position"], row_num))}
+
+    def _parse_posthog_row(self, project: dict[str, Any], row: dict[str, Any], payload: dict[str, Any], row_num: int) -> dict[str, Any]:
+        goal = _clean(payload.get("conversion_goal"), 120)
+        segment = _clean(payload.get("traffic_segment") or "", 40)
+        if not goal:
+            raise ValueError("PostHog imports require conversion_goal")
+        if segment not in _ALLOWED_SEGMENTS:
+            raise ValueError("PostHog traffic_segment must be organic_search, all_traffic, or unknown")
+        page_value = self._page_value(row, ["Path", "URL"], row_num)
+        if page_value.startswith("/") and not _clean(payload.get("source_domain") or payload.get("domain"), 255):
+            raise ValueError("PostHog relative path imports require source_domain")
+        url = _url_for(project, page_value)
+        if not _same_domain(project, url):
+            raise ValueError(f"row {row_num}: URL does not match project domain")
+        sessions = _num(self._field(row, ["Sessions"], row_num))
+        conversions = _num(self._field(row, ["Conversions"], row_num))
+        if conversions > sessions:
+            raise ValueError(f"row {row_num}: Conversions cannot exceed Sessions")
+        return {"url": url, "sessions": sessions, "conversions": conversions, "conversion_rate": conversions / sessions if sessions else None}
+
+    def overview(self, project_id: str) -> dict[str, Any]:
+        project = self.store.get_project(project_id)
+        imports = self._imports(project_id)
+        cycles = self._cycles(project_id)
+        scan = self.store.latest_project_scan(project_id, require_pages=True)
+        return {"project_id": project_id, "imports": imports, "opportunities": self._opportunities(project, imports), "pages": self._captured_pages(project, scan), "cycles": cycles, "limits": {"max_csv_bytes": MAX_CSV_BYTES, "max_rows": MAX_ROWS, "max_opportunities": 5, "draft_status": "draft_requires_human_review"}}
+
+    def create_draft(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("draft payload must be a JSON object")
+        project = self.store.get_project(project_id)
+        request_id = _clean(payload.get("client_request_id"), 180)
+        if not request_id:
+            raise ValueError("client_request_id is required")
+        with self.store._lock, closing(self.store._connect()) as conn:
+            row = conn.execute("SELECT data_json FROM growth_cycles WHERE project_id = ? AND client_request_id = ?", (project_id, request_id)).fetchone()
+            if row:
+                return _json_loads(row["data_json"], {})
+        imports = self._imports(project_id)
+        opportunities = self._opportunities(project, imports)
+        try:
+            opportunity = self._select_opportunity(opportunities, payload)
+        except ValueError:
+            page_url = _clean(payload.get("page_url") or payload.get("url"), 2048)
+            opportunity = self._captured_page_opportunity(project, imports, page_url) if page_url else None
+            if not opportunity:
+                raise
+        mode = _clean(payload.get("mode") or "manual", 20).lower()
+        if mode not in {"manual", "nvidia"}:
+            raise ValueError("mode must be manual or nvidia")
+        now = _now()
+        baseline_imports = [item for item in imports if item["id"] in opportunity.get("source_import_ids", [])]
+        cycle = {"id": _new_id("gcyc", project_id, opportunity["id"]), "project_id": project_id, "client_request_id": request_id, "status": "drafting", "created_at": now, "updated_at": now, "mode": mode, "target_url": opportunity["page_url"], "opportunity_id": opportunity["id"], "project_snapshot": project, "source_scan_id": opportunity.get("scan_id"), "source_import_ids": opportunity.get("source_import_ids", []), "frozen_baseline_imports": baseline_imports, "frozen_evidence": opportunity, "timeline": self._timeline("started"), "history": [], "versions": [], "approvals": [], "publication": None, "evaluations": [], "evaluation": None, "budget": self._draft_budget(payload)}
+        self._journal(cycle, "created", {"mode": mode, "target_url": opportunity["page_url"]})
+        existing = self._insert_cycle_placeholder(cycle)
+        if existing:
+            return existing
+        try:
+            text, model_raw = self._draft_text(cycle, payload)
+            self._add_version(cycle, text, source="model" if mode == "nvidia" else "manual_guided", model_raw=model_raw)
+            cycle["status"] = "draft_requires_human_review"
+            cycle["timeline"] = self._timeline("draft_ready")
+        except Exception as exc:
+            cycle["status"] = "draft_held"
+            cycle["safe_error"] = exc.__class__.__name__
+            cycle["safe_error_reason"] = self._safe_error_reason(exc)
+            cycle["timeline"] = self._timeline("held")
+        cycle["updated_at"] = _now()
+        return self._save_cycle(cycle)
+
+    def approve(self, project_id: str, cycle_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        expected = _clean(payload.get("expected_hash") or payload.get("hash"), 80)
+        expected_version = payload.get("expected_version") or payload.get("local_version")
+        if not expected or expected_version is None:
+            raise ValueError("expected_hash and expected_version are required")
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cycle = self._cycle_from_row(conn, project_id, cycle_id)
+            if cycle["status"] not in {"draft_requires_human_review", "approved"}:
+                raise ValueError("cycle is not ready for approval")
+            current = cycle["versions"][-1]
+            if expected != current["hash"]:
+                raise ValueError("expected hash does not match current draft")
+            if int(expected_version) != int(current["version"]):
+                raise ValueError("expected version does not match current draft")
+            revised = payload.get("revised_text")
+            if revised is not None and str(revised) != current["text"]:
+                cycle["approvals"] = []
+                self._add_version(cycle, str(revised), source="human_revision")
+                current = cycle["versions"][-1]
+            reviewer = _clean(payload.get("reviewer") or "user", 80)
+            cycle.setdefault("approval_history", [])
+            approval = {"reviewer": reviewer, "approved_at": _now(), "version_hash": current["hash"], "local_version": current["version"], "reviewed": True}
+            cycle["approvals"] = [approval]
+            cycle["approval_history"] = (cycle["approval_history"] + [approval])[-20:]
+            self._journal(cycle, "approved", {"version_hash": current["hash"], "version": current["version"]})
+            cycle["status"] = "approved"
+            cycle["updated_at"] = _now()
+            self._write_cycle(conn, cycle)
+        return cycle
+
+    def record_publication(self, project_id: str, cycle_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        expected = _clean(payload.get("expected_hash") or payload.get("hash"), 80)
+        expected_version = payload.get("expected_version") or payload.get("local_version")
+        if not expected or expected_version is None:
+            raise ValueError("expected_hash and expected_version are required")
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cycle = self._cycle_from_row(conn, project_id, cycle_id)
+            if cycle["status"] != "approved":
+                raise ValueError("publication requires an approved cycle")
+            current = cycle["versions"][-1]
+            if expected != current["hash"]:
+                raise ValueError("expected hash does not match approved version")
+            if int(expected_version) != int(current["version"]):
+                raise ValueError("expected version does not match approved version")
+            url = _clean(payload.get("url"), 2048)
+            if url.rstrip("/") != cycle["target_url"].rstrip("/"):
+                raise ValueError("publication URL must match the target page")
+            cycle["publication"] = {"reported_at": _now(), "published_date": _date(payload.get("published_date") or payload.get("date")), "url": url, "version_hash": current["hash"], "reporting_basis": "user-reported publication; CMS write and live verification not claimed"}
+            self._journal(cycle, "publication_reported", {"url": url, "published_date": cycle["publication"]["published_date"]})
+            cycle["status"] = "publication_reported"
+            cycle["updated_at"] = _now()
+            self._write_cycle(conn, cycle)
+        return cycle
+
+    def evaluate(self, project_id: str, cycle_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cycle = self._cycle_from_row(conn, project_id, cycle_id)
+            if cycle["status"] not in {"publication_reported", "evaluated", "needs_more_data"}:
+                raise ValueError("evaluation requires a reported publication")
+            imports = {item["id"]: item for item in self._imports(project_id)}
+            follow_ids = payload.get("followup_import_ids") or payload.get("import_ids") or []
+            if len(follow_ids) != len(set(follow_ids)):
+                raise ValueError("follow-up import ids must be unique")
+            if any(item not in imports for item in follow_ids):
+                raise ValueError("follow-up imports must belong to the project")
+            followups = [imports[item] for item in follow_ids]
+            baseline = cycle.get("frozen_baseline_imports") or [imports[item] for item in cycle.get("source_import_ids", []) if item in imports]
+            result = self._evaluate_windows(cycle["target_url"], baseline, followups, cycle.get("publication") or {})
+            cycle["evaluation"] = result
+            cycle["evaluations"] = (cycle.get("evaluations") or [])[-19:] + [result]
+            self._journal(cycle, "evaluated", {"status": result.get("status"), "recommendation": result.get("recommendation")})
+            cycle["status"] = "evaluated" if result["status"] == "observed" else "needs_more_data"
+            cycle["updated_at"] = _now()
+            self._write_cycle(conn, cycle)
+        return cycle
+
+    def get_cycle(self, project_id: str, cycle_id: str) -> dict[str, Any]:
+        with closing(self.store._connect()) as conn:
+            row = conn.execute("SELECT data_json FROM growth_cycles WHERE id = ? AND project_id = ?", (cycle_id, project_id)).fetchone()
+        if not row:
+            raise KeyError("growth cycle not found")
+        return _json_loads(row["data_json"], {})
+
+    def export_markdown(self, cycle: dict[str, Any]) -> str:
+        version = (cycle.get("versions") or [{}])[-1]
+        evidence = cycle.get("frozen_evidence") or {}
+        lines = [f"# Growth cycle {cycle.get('id', '')}", "", f"Status: {cycle.get('status', '')}", f"Target: {cycle.get('target_url', '')}", "", "## Why this page", evidence.get("why", ""), "", "## Draft", version.get("text", ""), "", "## Evidence"]
+        for item in evidence.get("evidence", [])[:8]:
+            lines.append(f"- {item.get('field', 'evidence')}: {item.get('observed', item.get('text', ''))}")
+        lines.append("\nMeasured deltas, if present, are observed changes only and are not causal proof.")
+        return "\n".join(lines)
+
+    def _imports(self, project_id: str) -> list[dict[str, Any]]:
+        with closing(self.store._connect()) as conn:
+            rows = conn.execute("SELECT data_json FROM growth_imports WHERE project_id = ? ORDER BY end_date DESC, created_at DESC LIMIT 100", (project_id,)).fetchall()
+        return [_json_loads(row["data_json"], {}) for row in rows]
+
+    def _cycles(self, project_id: str) -> list[dict[str, Any]]:
+        with closing(self.store._connect()) as conn:
+            rows = conn.execute("SELECT data_json FROM growth_cycles WHERE project_id = ? ORDER BY created_at DESC LIMIT 100", (project_id,)).fetchall()
+        return [_json_loads(row["data_json"], {}) for row in rows]
+
+    def _opportunities(self, project: dict[str, Any], imports: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        from recommendations import build_scan_recommendations, same_project_page
+        scan = self.store.latest_project_scan(project["id"], require_pages=True)
+        if not scan:
+            return []
+        pages = [p for p in scan.get("pages") or [] if isinstance(p, dict) and self._page_success(p) and same_project_page(p, _domain(project["domain"]))]
+        try:
+            advice = build_scan_recommendations(scan, project)
+        except Exception:
+            advice = {}
+        page_by_url = {p.get("url"): p for p in pages if p.get("url")}
+        actions = [a for a in advice.get("actions", []) if isinstance(a, dict)] or [a for a in advice.get("investigations", []) if isinstance(a, dict)]
+        by_url: dict[str, dict[str, Any]] = {}
+        for page in pages:
+            url = page.get("url")
+            related = [a for a in actions if url in (a.get("affected_urls") or a.get("evidence_urls") or [])]
+            gsc = self._baseline(imports, "gsc", url)
+            posthog = self._baseline(imports, "posthog", url)
+            action = related[0] if related else {"title": "Review captured page evidence", "reason": "The page has captured scan evidence and imported performance can be reviewed.", "issue_type": "page_review"}
+            ev = self._page_evidence(page, action)
+            score = self._score(gsc, posthog, action)
+            by_url[url] = {"id": _stable_id("gopp", scan.get("id", ""), url, action.get("id") or action.get("title", "")), "page_url": url, "title": page.get("title") or page.get("h1", [""])[0] if isinstance(page.get("h1"), list) and page.get("h1") else page.get("title") or url, "why": _clean(action.get("reason") or action.get("title") or "Review this existing captured page.", 500), "action_type": self._action_type(action), "scan_id": scan.get("id"), "evidence": ev, "gsc_baseline": gsc or {"status": "unknown"}, "posthog_baseline": posthog or {"status": "unknown"}, "source_import_ids": [m["import_id"] for m in [gsc, posthog] if m and m.get("import_id")], "score": score}
+        return sorted(by_url.values(), key=lambda item: item["score"], reverse=True)[:5]
+
+    def _page_evidence(self, page: dict[str, Any], action: dict[str, Any]) -> list[dict[str, str]]:
+        evidence = []
+        for field in ("title", "canonical", "meta_description"):
+            if page.get(field):
+                evidence.append({"field": field, "observed": _clean(page.get(field), 260)})
+        h1 = page.get("h1") if isinstance(page.get("h1"), list) else []
+        if h1:
+            evidence.append({"field": "h1", "observed": _clean(" | ".join(map(str, h1[:3])), 260)})
+        content = page.get("content_evidence") if isinstance(page.get("content_evidence"), dict) else {}
+        for para in (content.get("paragraphs") or [])[:2]:
+            evidence.append({"field": "paragraph_excerpt", "observed": _clean((para.get("text") or para.get("excerpt")) if isinstance(para, dict) else para, 260)})
+        if page.get("schema_types"):
+            evidence.append({"field": "schema_types", "observed": _clean(", ".join(map(str, page.get("schema_types") or [])), 260)})
+        for ev in action.get("evidence", [])[:3]:
+            if isinstance(ev, dict):
+                evidence.append({"field": _clean(ev.get("field") or "recommendation", 80), "observed": _clean(ev.get("observed") or ev.get("text") or ev.get("reason"), 260)})
+        return evidence[:8]
+
+    def _baseline(self, imports: list[dict[str, Any]], kind: str, url: str) -> dict[str, Any] | None:
+        for imp in imports:
+            if imp.get("source_kind") != kind:
+                continue
+            for metric in imp.get("metrics") or []:
+                if metric.get("url", "").rstrip("/") == url.rstrip("/"):
+                    data = {k: v for k, v in metric.items() if k != "url"}
+                    return {"status": "observed", "import_id": imp["id"], "window": {"start_date": imp["start_date"], "end_date": imp["end_date"]}, **data, "conversion_goal": imp.get("conversion_goal"), "traffic_segment": imp.get("traffic_segment")}
+        return None
+
+    def _score(self, gsc: dict[str, Any] | None, posthog: dict[str, Any] | None, action: dict[str, Any]) -> float:
+        score = 1.0
+        if gsc:
+            score += float(gsc.get("impressions") or 0) / 100 + max(0, 20 - float(gsc.get("position") or 20))
+        if posthog:
+            score += float(posthog.get("sessions") or 0) / 50
+        if action.get("impact_status") == "unmeasured":
+            score += 1
+        return score
+
+    def _action_type(self, action: dict[str, Any]) -> str:
+        text = _clean(action.get("issue_type") or action.get("title") or action.get("id"), 300).lower()
+        if "canonical" in text or "title" in text:
+            return "metadata_review"
+        if "raw" in text or "content" in text:
+            return "content_delivery_review"
+        return "existing_page_revision"
+
+    def _select_opportunity(self, opportunities: list[dict[str, Any]], payload: dict[str, Any]) -> dict[str, Any]:
+        opp_id = _clean(payload.get("opportunity_id"), 120)
+        page_url = _clean(payload.get("page_url") or payload.get("url"), 2048)
+        for opp in opportunities:
+            if (opp_id and opp["id"] == opp_id) or (page_url and opp["page_url"].rstrip("/") == page_url.rstrip("/")):
+                return opp
+        raise ValueError("opportunity not found for this project")
+
+    def _page_success(self, page: dict[str, Any]) -> bool:
+        status = page.get("status_code")
+        return status is None or (200 <= int(status) <= 399)
+
+    def _journal(self, cycle: dict[str, Any], event: str, data: dict[str, Any]) -> None:
+        entry = {"at": _now(), "event": event, "data": data}
+        cycle["history"] = (cycle.get("history") or [])[-19:] + [entry]
+
+    def _captured_pages(self, project: dict[str, Any], scan: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        from recommendations import same_project_page
+        scan = scan if scan is not None else self.store.latest_project_scan(project["id"], require_pages=True)
+        if not scan:
+            return []
+        domain = _domain(project["domain"])
+        pages = []
+        for page in scan.get("pages") or []:
+            if isinstance(page, dict) and self._page_success(page) and same_project_page(page, domain) and page.get("url"):
+                pages.append({"url": page.get("url"), "title": page.get("title") or (page.get("h1") or [page.get("url")])[0], "scan_id": scan.get("id"), "evidence_status": "captured"})
+        return pages
+
+    def _captured_page_opportunity(self, project: dict[str, Any], imports: list[dict[str, Any]], page_url: str) -> dict[str, Any] | None:
+        from recommendations import same_project_page
+        scan = self.store.latest_project_scan(project["id"], require_pages=True)
+        if not scan:
+            return None
+        domain = _domain(project["domain"])
+        target = page_url.rstrip("/")
+        for page in scan.get("pages") or []:
+            if not isinstance(page, dict) or not self._page_success(page) or not same_project_page(page, domain):
+                continue
+            if str(page.get("url") or "").rstrip("/") != target:
+                continue
+            gsc = self._baseline(imports, "gsc", page["url"])
+            posthog = self._baseline(imports, "posthog", page["url"])
+            return {"id": _stable_id("gopp", scan.get("id", ""), page["url"], "selected-page"), "page_url": page["url"], "title": page.get("title") or (page.get("h1") or [page["url"]])[0], "why": "Explicitly selected captured page for human-reviewed revision.", "action_type": "selected_existing_page_revision", "scan_id": scan.get("id"), "evidence": self._page_evidence(page, {}), "gsc_baseline": gsc or {"status": "unknown"}, "posthog_baseline": posthog or {"status": "unknown"}, "source_import_ids": [m["import_id"] for m in [gsc, posthog] if m and m.get("import_id")], "score": 0}
+        return None
+
+    def _draft_budget(self, payload: dict[str, Any]) -> dict[str, Any]:
+        max_calls_raw = payload.get("max_calls", 1)
+        max_seconds_raw = payload.get("max_seconds", 60)
+        max_calls = int(max_calls_raw)
+        max_seconds = float(max_seconds_raw)
+        if max_calls < 1 or max_calls > 2 or not math.isfinite(max_seconds) or max_seconds <= 0 or max_seconds > 60:
+            raise ValueError("draft budget must be finite with max_calls<=2 and max_seconds<=60")
+        return {"max_calls": max_calls, "actual_calls": 0, "max_seconds": max_seconds, "elapsed_seconds": 0.0, "max_seconds_remaining": max_seconds}
+
+    def _insert_cycle_placeholder(self, cycle: dict[str, Any]) -> dict[str, Any] | None:
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT data_json FROM growth_cycles WHERE project_id = ? AND client_request_id = ?", (cycle["project_id"], cycle["client_request_id"])).fetchone()
+            if row:
+                return _json_loads(row["data_json"], {})
+            conn.execute("INSERT INTO growth_cycles VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (cycle["id"], cycle["project_id"], cycle.get("client_request_id"), cycle["status"], cycle["target_url"], cycle["created_at"], cycle["updated_at"], json.dumps(cycle, allow_nan=False)))
+        return None
+
+    def _draft_timeout(self, payload: dict[str, Any], cycle: dict[str, Any]) -> float:
+        raw = payload.get("timeout_seconds", 35)
+        timeout = float(raw)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("draft timeout must be finite and positive")
+        remaining = float(cycle["budget"].get("max_seconds_remaining") or 0)
+        if remaining <= 0:
+            raise RuntimeError("draft time budget exhausted")
+        return min(timeout, remaining, 60.0)
+
+    def _safe_error_reason(self, exc: Exception) -> str:
+        text = _clean(str(exc), 300)
+        safe_prefixes = ("NVIDIA draft", "draft ", "model response", "growth writer", "evidence references", "unsupported numerical", "unsupported firsthand")
+        if isinstance(exc, ValueError) and (text.startswith(safe_prefixes) or "budget" in text or "timeout" in text):
+            return text
+        if isinstance(exc, RuntimeError) and ("configured" in text or "budget" in text or "concurrency" in text):
+            return text
+        return "NVIDIA request failed or returned unusable draft output"
+
+    def _draft_text(self, cycle: dict[str, Any], payload: dict[str, Any]) -> tuple[str, str | None]:
+        evidence_text = self._evidence_prompt(cycle)
+        if cycle["mode"] == "manual":
+            return self._manual_revision_packet(cycle, evidence_text), None
+        if not self.nvidia_provider or not getattr(self.nvidia_provider, "configured", lambda: True)():
+            raise RuntimeError("NVIDIA provider is not configured")
+        if cycle["budget"]["actual_calls"] >= cycle["budget"]["max_calls"]:
+            raise RuntimeError("draft call budget exhausted")
+        if not self._writers.acquire(timeout=0):
+            raise RuntimeError("growth writer concurrency limit reached")
+        try:
+            question = "Return JSON only with revised_text and evidence_refs. Write a concrete partial page revision, not advice: for metadata issues include proposed title/canonical/H1 fields; for content issues include a revised lead or section. Preserve line breaks. Use only supplied evidence. evidence_refs must cite supplied evidence ids and exact nonempty supporting_quote text."
+            timeout = self._draft_timeout(payload, cycle)
+            started = time.monotonic()
+            cycle["budget"]["actual_calls"] += 1
+            try:
+                result = self.nvidia_provider.answer_fixed_evidence(question, evidence_text, timeout_seconds=timeout)
+            finally:
+                cycle["budget"]["elapsed_seconds"] += round(time.monotonic() - started, 3)
+                cycle["budget"]["max_seconds_remaining"] = max(0, cycle["budget"]["max_seconds"] - cycle["budget"]["elapsed_seconds"])
+        finally:
+            self._writers.release()
+        raw = _clean((result or {}).get("text"), MAX_MODEL_RAW_CHARS)
+        parsed = _parse_json_text(raw)
+        revised = _clean(parsed.get("revised_text"), MAX_DRAFT_CHARS)
+        refs = parsed.get("evidence_refs") or []
+        supplied = {f"e{i+1}": ev["observed"] for i, ev in enumerate(cycle["frozen_evidence"].get("evidence", []))}
+        if not revised or not isinstance(refs, list) or not refs:
+            raise ValueError("NVIDIA draft missing revised_text or evidence_refs")
+        evidence_blob = " ".join(supplied.values())
+        for ref in refs:
+            quote = _clean(ref.get("supporting_quote"), 260) if isinstance(ref, dict) else ""
+            if not isinstance(ref, dict) or ref.get("id") not in supplied or not quote or quote not in supplied[ref.get("id")]:
+                raise ValueError("NVIDIA draft evidence references did not match supplied evidence")
+        for number in re.findall(r"\b\d+(?:\.\d+)?%?\b", revised):
+            if number not in evidence_blob:
+                raise ValueError("NVIDIA draft introduced unsupported numerical claims")
+        if re.search(r"\b(we tested|our customers|guaranteed|will rank|proven to rank)\b", revised, re.I):
+            raise ValueError("NVIDIA draft introduced unsupported firsthand or outcome claims")
+        return revised, raw
+
+    def _manual_revision_packet(self, cycle: dict[str, Any], evidence_text: str) -> str:
+        ev = cycle["frozen_evidence"]
+        original = {item.get("field"): item.get("observed") for item in ev.get("evidence", []) if item.get("field")}
+        title = _clean(ev.get("title") or original.get("title") or cycle["target_url"], 180)
+        path_words = [w for w in re.split(r"[^a-zA-Z0-9]+", urllib.parse.urlparse(cycle["target_url"]).path) if w and w.lower() not in {"read", "blog", "page"}]
+        service = " ".join(path_words[-3:]).replace("home insurance", "home insurance") or title
+        brand = _clean((cycle.get("project_snapshot") or {}).get("brand") or _domain(cycle["target_url"]), 80)
+        proposed_title = _clean(original.get("h1") or original.get("title") or f"{service.title()} | {brand}", 70)
+        first_excerpt = next((item.get("observed") for item in ev.get("evidence", []) if item.get("field") == "paragraph_excerpt"), "")
+        lead = first_excerpt or f"Use this page to compare {service} options with criteria buyers can verify before requesting quotes."
+        checklist = [
+            "Confirm the proposed title/canonical matches the intended live route before publishing.",
+            "Keep existing CMS content that is not represented in the captured excerpts.",
+            "Re-scan the page and compare raw title, canonical, H1, and captured excerpts after publication.",
+        ]
+        if ev.get("action_type") == "metadata_review" or "canonical" in ev.get("why", "").lower() or "title" in ev.get("why", "").lower():
+            body = [
+                "Partial revision packet for human review",
+                "",
+                "Scope: captured metadata/excerpts only; retain the CMS original separately for rollback.",
+                "",
+                "Original captured values:",
+                f"- Title: {original.get('title', 'unknown')}",
+                f"- Canonical: {original.get('canonical', 'unknown')}",
+                f"- H1: {original.get('h1', 'unknown')}",
+                "",
+                "Proposed metadata values to review:",
+                f"- Title: {proposed_title}",
+                f"- Canonical: {cycle['target_url']}",
+                f"- H1: {original.get('h1') or title}",
+            ]
+        else:
+            body = [
+                "Partial revision packet for human review",
+                "",
+                "Scope: captured metadata/excerpts only; retain the CMS original separately for rollback.",
+                "",
+                "Original captured context:",
+                f"- Title: {original.get('title', title)}",
+                f"- Lead/source excerpt: {first_excerpt or 'No paragraph excerpt was captured.'}",
+                "",
+                "Proposed lead section to review:",
+                f"{lead}",
+            ]
+        body.extend(["", "Verification checklist:", *[f"- {item}" for item in checklist], "", "Evidence notes:", evidence_text])
+        return "\n".join(body)[:MAX_DRAFT_CHARS]
+
+    def _evidence_prompt(self, cycle: dict[str, Any]) -> str:
+        lines = [f"Target URL: {cycle['target_url']}", f"Opportunity: {cycle['frozen_evidence'].get('why', '')}"]
+        for i, ev in enumerate(cycle["frozen_evidence"].get("evidence", [])[:8], start=1):
+            lines.append(f"e{i}: {ev.get('field')}: {ev.get('observed')}")
+        lines.append("Do not add numerical claims beyond the provided baselines. Structural checks are not SEO proof.")
+        return "\n".join(lines)[:8000]
+
+    def _add_version(self, cycle: dict[str, Any], text: str, *, source: str, model_raw: str | None = None) -> None:
+        clean = _bounded_text(text, MAX_DRAFT_CHARS)
+        if not clean or len(clean) > MAX_DRAFT_CHARS:
+            raise ValueError("draft text is empty or too long")
+        if _SECRET_TEXT.search(clean):
+            raise ValueError("draft text appears to contain credential material")
+        version = {"version": len(cycle["versions"]) + 1, "created_at": _now(), "source": source, "text": clean, "hash": _hash_text(clean), "status": "draft_requires_human_review", "provenance_status": "provenance_checked"}
+        if model_raw is not None:
+            version["model_raw"] = model_raw[:MAX_MODEL_RAW_CHARS]
+        version["rollback_scope"] = "captured metadata/excerpts only; rollback requires retaining the CMS original separately"
+        cycle["versions"] = (cycle.get("versions") or [])[-19:] + [version]
+
+    def _timeline(self, state: str) -> list[dict[str, str]]:
+        if state == "held":
+            return [{"step": "Audit", "status": "completed"}, {"step": "Plan", "status": "completed"}, {"step": "Write", "status": "held"}, {"step": "Verify", "status": "pending"}, {"step": "Journal", "status": "pending"}]
+        return [{"step": name, "status": "completed" if state == "draft_ready" or name in {"Audit", "Plan"} else "pending"} for name in ["Audit", "Plan", "Write", "Verify", "Journal"]]
+
+    def _cycle_from_row(self, conn: Any, project_id: str, cycle_id: str) -> dict[str, Any]:
+        row = conn.execute("SELECT data_json FROM growth_cycles WHERE id = ? AND project_id = ?", (cycle_id, project_id)).fetchone()
+        if not row:
+            raise KeyError("growth cycle not found")
+        return _json_loads(row["data_json"], {})
+
+    def _write_cycle(self, conn: Any, cycle: dict[str, Any]) -> None:
+        conn.execute("UPDATE growth_cycles SET status = ?, target_url = ?, updated_at = ?, data_json = ? WHERE id = ? AND project_id = ?", (cycle["status"], cycle["target_url"], cycle["updated_at"], json.dumps(cycle, allow_nan=False), cycle["id"], cycle["project_id"]))
+
+    def _save_cycle(self, cycle: dict[str, Any]) -> dict[str, Any]:
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._write_cycle(conn, cycle)
+        return cycle
+
+    def _evaluate_windows(self, url: str, baseline: list[dict[str, Any]], followups: list[dict[str, Any]], publication: dict[str, Any]) -> dict[str, Any]:
+        if not baseline or not followups:
+            return {"status": "needs_more_data", "reason": "baseline and follow-up imports are required"}
+        if {item["source_kind"] for item in baseline} != {item["source_kind"] for item in followups} or len(followups) != len(baseline):
+            return {"status": "needs_more_data", "reason": "exactly one matching follow-up import is required for each baseline source kind"}
+        publication_date = publication.get("published_date")
+        deltas = []
+        favorable = []
+        for base in baseline:
+            match = next((f for f in followups if f.get("source_kind") == base.get("source_kind") and f.get("conversion_goal") == base.get("conversion_goal") and f.get("traffic_segment") == base.get("traffic_segment")), None)
+            if not match:
+                return {"status": "needs_more_data", "reason": "matching source, goal, and traffic segment are required"}
+            if _days(base["start_date"], base["end_date"]) != _days(match["start_date"], match["end_date"]):
+                return {"status": "needs_more_data", "reason": "comparison windows must be equal length"}
+            if _overlaps(base["start_date"], base["end_date"], match["start_date"], match["end_date"]):
+                return {"status": "needs_more_data", "reason": "comparison windows must not overlap"}
+            if publication_date and dt.date.fromisoformat(base["end_date"]) >= dt.date.fromisoformat(publication_date):
+                return {"status": "needs_more_data", "reason": "baseline window must end before the reported publication date"}
+            if dt.date.fromisoformat(match["start_date"]) <= dt.date.fromisoformat(base["end_date"]):
+                return {"status": "needs_more_data", "reason": "follow-up imports must be after the baseline window"}
+            if publication_date and dt.date.fromisoformat(match["start_date"]) <= dt.date.fromisoformat(publication_date):
+                return {"status": "needs_more_data", "reason": "follow-up imports must start after the reported publication date"}
+            before = self._metric_for(base, url)
+            after = self._metric_for(match, url)
+            if not before or not after:
+                return {"status": "needs_more_data", "reason": "target URL metrics are missing from one comparison window"}
+            keys = ["clicks", "impressions", "ctr", "position"] if base["source_kind"] == "gsc" else ["sessions", "conversions", "conversion_rate"]
+            observed = {k: self._delta(after.get(k), before.get(k)) for k in keys}
+            if base["source_kind"] == "gsc":
+                favorable.append((observed.get("clicks") or 0) >= 0 and (observed.get("position") is None or observed.get("position") <= 0))
+            else:
+                favorable.append((observed.get("conversions") or 0) >= 0 and (observed.get("conversion_rate") is None or observed.get("conversion_rate") >= 0))
+            deltas.append({"source_kind": base["source_kind"], "baseline_import_id": base["id"], "followup_import_id": match["id"], "window_days": _days(base["start_date"], base["end_date"]), "observed_deltas": observed, "interpretation": "observed change only; not causal proof"})
+        exposure = any(any((m.get("clicks") or m.get("impressions") or m.get("sessions") or m.get("conversions") or 0) > 0 for m in item.get("metrics", [])) for item in baseline + followups)
+        if not exposure:
+            return {"status": "needs_more_data", "reason": "no exposure or sessions available for evaluation"}
+        recommendation = "Keep" if deltas and all(favorable) else "Investigate"
+        return {"status": "observed", "deltas": deltas, "recommendation": recommendation, "causality": "not_claimed"}
+
+    def _delta(self, after: Any, before: Any) -> float | None:
+        if after is None or before is None:
+            return None
+        return after - before
+
+    def _metric_for(self, imp: dict[str, Any], url: str) -> dict[str, Any] | None:
+        return next((m for m in imp.get("metrics") or [] if m.get("url", "").rstrip("/") == url.rstrip("/")), None)

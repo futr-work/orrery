@@ -142,3 +142,29 @@ schema/circular claims, complete-catalog stopping, useful adaptation, repeated
 follow-up stopping, a one-call budget, export provenance, report reopening and
 mobile usability. Fake-provider browser tests run without paid remote calls;
 a separate bounded live replay verifies the real NVIDIA adapter and dashboard.
+
+
+## Single-site improvement loop MVP (2026-10-08)
+
+The next implemented workflow connects existing pages to user-supplied page-level
+GSC and PostHog exports, then prepares a sourced revision and records its outcome.
+It runs on explicit user actions. No recurring jobs or CMS publishing are activated.
+
+- Import bounded CSVs with declared source domain and date ranges; PostHog also
+  records the conversion goal and traffic segment. Preserve parsed aggregate
+  metrics only. Missing data is unknown; imports do not authenticate a property.
+- Prioritize a small existing-page queue using captured evidence and metrics.
+  Priority is a heuristic, not a visibility score or a causal conclusion.
+- Freeze the selected page, scan, baseline imports, project identity and excerpts
+  in a revision cycle. Audit, planning, writing, verification and journal outputs
+  are explicit. Manual guided drafting needs no key; NVIDIA is an explicit mode.
+- Native drafting has finite call/time/concurrency limits, no retry loop and no
+  silent fallback. Source/provenance checks do not prove every factual claim.
+  All drafts require human review; unsupported output is held with a reason.
+- Approve the specific revision/version and export it for manual publication.
+  Recording publication is a user report, never a claim that Orrery changed a site.
+- Evaluate non-overlapping, comparable follow-up exports against frozen baselines.
+  Preserve goal and segment identity. Report observed deltas and inadequate data;
+  do not infer causation or promise rankings. Keep originals for rollback.
+- Verify import rejection, ownership, stale revisions, restart persistence,
+  bounded model failures, end-to-end import/draft/review/measurement, and mobile UI.

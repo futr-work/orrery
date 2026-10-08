@@ -26,6 +26,7 @@ from providers import MODEL_NAME, OpenAIResponsesProvider, url_matches_domain
 from nvidia import NVIDIA_MODEL_NAME, NvidiaChatProvider
 from swarm import MissionRunner, iso_now, new_id
 from sitescan import SiteScanner, compare_scans, normalize_scan_url, normalize_scan_limits
+from growth import GrowthService
 
 
 MAX_JSON_BODY_BYTES = 65_536
@@ -39,8 +40,10 @@ ACTIVE_STATUSES = {"queued", "running"}
 def ui_version() -> str:
     public = Path(__file__).resolve().parent / "public"
     digest = hashlib.sha256()
-    for name in ("index.html", "app.js", "style.css"):
-        digest.update((public / name).read_bytes())
+    for name in ("index.html", "app.js", "style.css", "growth.js"):
+        target = public / name
+        if target.exists():
+            digest.update(target.read_bytes())
     return digest.hexdigest()[:16]
 
 
@@ -874,6 +877,7 @@ class OrreryHTTPServer(ThreadingHTTPServer):
         self.runner = runner
         self.config = config
         self.scan_runner = scan_runner or SiteScanManager(store)
+        self.growth = GrowthService(store, getattr(runner, "nvidia", None))
         self.csrf_token = secrets.token_urlsafe(32)
         host, port = self.server_address
         self.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -992,6 +996,7 @@ class Handler(BaseHTTPRequestHandler):
                         "local_only": True,
                         "site_scan_available": True,
                         "recommendations_available": True,
+                        "growth_available": True,
                         "live_unavailable_reason": None if self.server.config.openai_configured() else "openai_key_missing",
                         "nvidia_configured": self.server.config.nvidia_configured(),
                         "nvidia_available": self.server.config.nvidia_configured(),
@@ -1002,6 +1007,24 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/projects":
             self.json_response(self.server.store.list_projects())
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/growth", path)
+        if match:
+            self.json_response(self.server.growth.overview(match.group(1)))
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/growth/cycles/([^/]+)(/export)?", path)
+        if match:
+            cycle = self.server.growth.get_cycle(match.group(1), match.group(2))
+            if not match.group(3):
+                self.json_response(cycle)
+                return
+            fmt = (urllib.parse.parse_qs(parsed.query).get("format") or ["json"])[0]
+            if fmt == "json":
+                self.download_bytes(json.dumps(cycle, indent=2).encode("utf-8"), "application/json; charset=utf-8", cycle["id"] + ".json")
+            elif fmt == "markdown":
+                self.download_bytes(self.server.growth.export_markdown(cycle).encode("utf-8"), "text/markdown; charset=utf-8", cycle["id"] + ".md")
+            else:
+                raise ValueError("format must be json or markdown")
             return
         if path == "/api/site-scans":
             params = urllib.parse.parse_qs(parsed.query)
@@ -1064,6 +1087,16 @@ class Handler(BaseHTTPRequestHandler):
             if "nvidia_api_key" in payload:
                 self.server.config.set_nvidia_api_key(clean_text(payload["nvidia_api_key"], 20_000))
             self.json_response({"openai_configured": self.server.config.openai_configured(), "nvidia_configured": self.server.config.nvidia_configured()})
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/growth/(import|drafts)", path)
+        if match:
+            action = self.server.growth.import_metrics if match.group(2) == "import" else self.server.growth.create_draft
+            self.json_response(action(match.group(1), payload))
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/growth/cycles/([^/]+)/(approve|publication|evaluate)", path)
+        if match:
+            actions = {"approve": self.server.growth.approve, "publication": self.server.growth.record_publication, "evaluate": self.server.growth.evaluate}
+            self.json_response(actions[match.group(3)](match.group(1), match.group(2), payload))
             return
         if path == "/api/site-scans":
             scan, created = self.server.store.create_site_scan(payload)
