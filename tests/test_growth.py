@@ -73,6 +73,19 @@ class GrowthTests(unittest.TestCase):
         csv_text = "Path,Sessions,Conversions\n/insurance/home-insurance/,%s,%s\n" % (sessions, conversions)
         return self.service.import_metrics(self.project["id"], {"source_kind": "posthog", "start_date": start, "end_date": end, "csv": csv_text, "client_request_id": request, "conversion_goal": "lead_submit", "traffic_segment": "organic_search", "source_domain": QUOTE_DOMAIN})
 
+    def test_native_source_contract_is_explicit_and_invalid_output_is_preserved_as_unchecked(self):
+        self.seed_scan()
+        provider = FakeNvidia(json.dumps({"revised_text": "Compare options before requesting quotes.",
+                                         "evidence_refs": [{"evidence_id": "e1", "supporting_quote": "Compare Home Insurance"}]}))
+        service = growth.GrowthService(self.store, provider)
+        cycle = service.create_draft(self.project["id"], {"mode": "nvidia", "page_url": f"https://{QUOTE_DOMAIN}/insurance/home-insurance/", "client_request_id": "bad-reference-shape"})
+        self.assertEqual(cycle["status"], "draft_held")
+        self.assertEqual(cycle["budget"]["actual_calls"], 1)
+        self.assertEqual(cycle["writer_response"]["claims_status"], "unchecked_model_output")
+        self.assertIn("evidence_id", cycle["writer_response"]["text"])
+        self.assertEqual(cycle["versions"], [])
+        self.assertIn('"id":"e1"', provider.calls[0]["question"])
+
     def test_import_metrics_validates_domain_limits_numbers_and_idempotence(self):
         first = self.import_gsc(clicks=1000, impressions=2000)
         second = self.import_gsc(clicks=1, impressions=2)
@@ -141,7 +154,15 @@ class GrowthTests(unittest.TestCase):
         gsc_delta = next(item for item in evaluated["evaluation"]["deltas"] if item["source_kind"] == "gsc")
         self.assertIn("ctr", gsc_delta["observed_deltas"])
         self.assertEqual({d["baseline_import_id"] for d in evaluated["evaluation"]["deltas"]}, {base_gsc["id"], base_ph["id"]})
-        self.assertIn("observed changes only", self.service.export_markdown(evaluated))
+        exported = self.service.export_markdown(evaluated)
+        self.assertIn("observed changes only", exported)
+        self.assertIn("Baseline imports", exported)
+        self.assertIn(base_gsc["id"], exported)
+        self.assertIn("Approval and publication", exported)
+        self.assertIn("Publication reported", exported)
+        self.assertIn("Evaluation", exported)
+        self.assertIn("Journal", exported)
+        self.assertIn("uploaded_export/user-supplied", exported)
 
         restarted = growth.GrowthService(self.store)
         reloaded = restarted.get_cycle(self.project["id"], cycle["id"])
@@ -216,15 +237,42 @@ class GrowthTests(unittest.TestCase):
         self.assertEqual(held["timeline"][2]["status"], "held")
         self.assertIn("evidence references", held["safe_error_reason"])
         self.assertEqual(held["budget"]["actual_calls"], 1)
-        self.assertNotIn("unsupported proof", json.dumps(held).lower())
+        self.assertNotIn("unsupported proof", json.dumps(held["versions"]).lower())
+        self.assertEqual(held["writer_response"]["claims_status"], "unchecked_model_output")
 
-        good_text = json.dumps({"revised_text": "Revise the page using the captured title and canonical evidence.", "evidence_refs": [{"id": "e1", "supporting_quote": "Compare Home Insurance"}]})
+        good_text = json.dumps({"revised_text": "Revise the page using the captured title.\n\nKeep the canonical evidence visible.", "evidence_refs": [{"id": "e1", "supporting_quote": "Compare Home Insurance"}]})
         good_provider = FakeNvidia(good_text)
         good = growth.GrowthService(self.store, good_provider)
         cycle = good.create_draft(self.project["id"], {"mode": "nvidia", "page_url": f"https://{QUOTE_DOMAIN}/insurance/home-insurance/", "client_request_id": "nv-good"})
         self.assertEqual(cycle["status"], "draft_requires_human_review")
         self.assertEqual(len(good_provider.calls), 1)
         self.assertIn("model_raw", cycle["versions"][-1])
+        self.assertEqual(cycle["versions"][-1]["model_refs"][0]["id"], "e1")
+        self.assertIn("\n\n", cycle["versions"][-1]["text"])
+
+
+    def test_version_sequence_retains_original_and_marks_human_revisions(self):
+        self.seed_scan()
+        cycle = self.service.create_draft(self.project["id"], {"mode": "manual", "page_url": f"https://{QUOTE_DOMAIN}/about/", "client_request_id": "many-versions"})
+        first_hash = cycle["versions"][-1]["hash"]
+        current = self.service.approve(self.project["id"], cycle["id"], {"expected_hash": first_hash, "expected_version": 1, "revised_text": "Revision 2", "reviewer": "tester"})
+        for expected in range(3, 24):
+            current = self.service.approve(
+                self.project["id"],
+                cycle["id"],
+                {
+                    "expected_hash": current["versions"][-1]["hash"],
+                    "expected_version": current["versions"][-1]["version"],
+                    "revised_text": f"Revision {expected}",
+                    "reviewer": "tester",
+                },
+            )
+        versions = current["versions"]
+        self.assertEqual(len(versions), 20)
+        self.assertEqual(versions[0]["version"], 1)
+        self.assertEqual(versions[-1]["version"], 23)
+        self.assertEqual(versions[-1]["provenance_status"], "human_revision_requires_manual_factcheck")
+        self.assertEqual(len(current["approval_history"]), 20)
 
     def test_cross_project_cycle_access_is_denied(self):
         self.seed_scan()
