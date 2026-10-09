@@ -537,8 +537,13 @@ class GrowthService:
         if h1:
             evidence.append({"field": "h1", "observed": _clean(" | ".join(map(str, h1[:3])), 260)})
         content = page.get("content_evidence") if isinstance(page.get("content_evidence"), dict) else {}
-        for para in (content.get("paragraphs") or [])[:2]:
-            evidence.append({"field": "paragraph_excerpt", "observed": _clean((para.get("text") or para.get("excerpt")) if isinstance(para, dict) else para, 260)})
+        observed = {item["observed"] for item in evidence}
+        paragraphs = [_clean((para.get("text") or para.get("excerpt")) if isinstance(para, dict) else para, 260)
+                      for para in content.get("paragraphs") or []]
+        distinct = list(dict.fromkeys(value for value in paragraphs if value and value not in observed))
+        substantive = [value for value in distinct if len(value) >= 40]
+        for value in (substantive or distinct)[:2]:
+            evidence.append({"field": "paragraph_excerpt", "observed": value})
         if page.get("schema_types"):
             evidence.append({"field": "schema_types", "observed": _clean(", ".join(map(str, page.get("schema_types") or [])), 260)})
         for ev in action.get("evidence", [])[:3]:

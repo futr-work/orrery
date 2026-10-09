@@ -100,6 +100,20 @@ class GrowthTests(unittest.TestCase):
         self.assertEqual(cycle["budget"]["actual_calls"], 0)
         self.assertEqual(cycle["frozen_evidence"]["gsc_baseline"]["status"], "unknown")
 
+    def test_writer_receives_distinct_body_evidence_instead_of_labels_and_duplicate_description(self):
+        captured = page(f"https://{QUOTE_DOMAIN}/guide/", "Comparison guide")
+        captured["content_evidence"]["paragraphs"] = [
+            {"excerpt": "Consumer guide"}, {"excerpt": captured["meta_description"]},
+            {"excerpt": "Match policy forms and deductible terms before comparing premiums from different providers."},
+            {"excerpt": "Check exclusions and endorsements separately so that price comparisons retain equivalent cover."},
+        ]
+        evidence = self.service._page_evidence(captured, {})
+        body = [item["observed"] for item in evidence if item["field"] == "paragraph_excerpt"]
+        self.assertEqual(len(body), 2)
+        self.assertTrue(body[0].startswith("Match policy forms"))
+        self.assertNotIn("Consumer guide", body)
+        self.assertNotIn(captured["meta_description"], body)
+
     def test_import_metrics_validates_domain_limits_numbers_and_idempotence(self):
         first = self.import_gsc(clicks=1000, impressions=2000)
         second = self.import_gsc(clicks=1, impressions=2)

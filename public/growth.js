@@ -370,7 +370,7 @@
     if (!state.selectedCycleId || !cycles.some((item) => item.id === state.selectedCycleId)) state.selectedCycleId = cycles[0].id;
     els.cycleList.className = "growth-list";
     els.cycleList.replaceChildren(...cycles.map((cycle) => el("button", { class: `growth-cycle${cycle.id === state.selectedCycleId ? " selected" : ""}`, type: "button", onClick: () => selectCycle(cycle.id) }, [
-      el("span", { class: "item-title", text: text(cycle.title || cycle.opportunity_title, "Improvement cycle") }),
+      el("span", { class: "item-title", text: cycleTitle(cycle) }),
       el("span", { class: "item-meta", text: `${statusLabel(cycle.status)} · ${formatDate(cycle.updated_at || cycle.created_at)}` }),
     ])));
     renderCycle(selectedCycle());
