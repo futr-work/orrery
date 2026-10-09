@@ -475,6 +475,9 @@
         el("section", {}, [el("h4", { text: "Frozen baseline" }), el("p", { text: baseline })]),
         el("section", {}, [
           el("label", { for: "growth-revised-text" }, [el("span", { text: "Proposed revision" })]),
+          proposed.includes("Proposed metadata values to review:")
+            ? el("div", { class: "finding-action" }, proposed.split("Proposed metadata values to review:")[1].split("\n\n")[0].trim().split("\n").map((line) => el("p", { text: line.replace(/^- /, "") })))
+            : null,
           el("textarea", { id: "growth-revised-text", rows: "9" }, proposed),
         ]),
       ]),
