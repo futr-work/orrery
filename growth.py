@@ -716,6 +716,13 @@ class GrowthService:
         service = " ".join(path_words[-3:]).replace("home insurance", "home insurance") or title
         brand = _clean((cycle.get("project_snapshot") or {}).get("brand") or _domain(cycle["target_url"]), 80)
         proposed_title = _clean(original.get("h1") or original.get("title") or f"{service.title()} | {brand}", 70)
+        proposed_h1 = original.get("h1") or title
+        route = urllib.parse.urlparse(cycle["target_url"]).path.rstrip("/")
+        if ev.get("action_type") == "metadata_review" and not original.get("h1") and route:
+            leaf = route.rsplit("/", 1)[-1].replace("-", " ").replace("_", " ").title()
+            utility = {"about": f"About {brand}", "contact": f"Contact {brand}", "support": f"{brand} Support", "privacy": f"{brand} Privacy Policy", "terms": f"{brand} Terms"}
+            proposed_h1 = utility.get(leaf.lower(), leaf)
+            proposed_title = utility.get(leaf.lower(), f"{leaf} | {brand}")[:70]
         first_excerpt = next((item.get("observed") for item in ev.get("evidence", []) if item.get("field") == "paragraph_excerpt"), "")
         lead = first_excerpt or f"Use this page to compare {service} options with criteria buyers can verify before requesting quotes."
         checklist = [
@@ -737,7 +744,7 @@ class GrowthService:
                 "Proposed metadata values to review:",
                 f"- Title: {proposed_title}",
                 f"- Canonical: {cycle['target_url']}",
-                f"- H1: {original.get('h1') or title}",
+                f"- H1: {proposed_h1}",
             ]
         else:
             body = [

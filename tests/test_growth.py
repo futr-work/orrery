@@ -86,6 +86,20 @@ class GrowthTests(unittest.TestCase):
         self.assertEqual(cycle["versions"], [])
         self.assertIn('"id":"e1"', provider.calls[0]["question"])
 
+    def test_sparse_about_metadata_packet_proposes_route_specific_values_without_metrics(self):
+        scan, _ = self.store.create_site_scan({"url": f"https://{QUOTE_DOMAIN}/", "client_request_id": "about-snapshot"})
+        about = page(f"https://{QUOTE_DOMAIN}/about/", "Compare Local Service Quotes", canonical=f"https://{QUOTE_DOMAIN}/")
+        about["h1"] = []
+        self.store.update_site_scan(scan["id"], {"status": "completed", "pages": [about], "progress": {"pages_scanned": 1, "requests": 1, "elapsed_seconds": 1}})
+        cycle = self.service.create_draft(self.project["id"], {"mode": "manual", "page_url": about["url"], "client_request_id": "about-metadata"})
+        self.assertEqual(cycle["status"], "draft_requires_human_review")
+        draft = cycle["versions"][-1]["text"]
+        self.assertIn("- Title: About QuoteOtter", draft)
+        self.assertIn("- H1: About QuoteOtter", draft)
+        self.assertIn(f"- Canonical: https://{QUOTE_DOMAIN}/about/", draft)
+        self.assertEqual(cycle["budget"]["actual_calls"], 0)
+        self.assertEqual(cycle["frozen_evidence"]["gsc_baseline"]["status"], "unknown")
+
     def test_import_metrics_validates_domain_limits_numbers_and_idempotence(self):
         first = self.import_gsc(clicks=1000, impressions=2000)
         second = self.import_gsc(clicks=1, impressions=2)
