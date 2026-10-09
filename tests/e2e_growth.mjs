@@ -131,7 +131,13 @@ async function openGrowthWorkspace(page) {
   }
 }
 
+async function ensureImportsVisible(page) {
+  const details = page.locator('#growth-import-details');
+  if (await details.count() && !(await details.evaluate((node) => node.open))) await details.locator('summary').click();
+}
+
 async function importMetricsViaUi(page, { sourceKind, start, end, csv, requestId, goal = "lead_submit", segment = "organic_search" }) {
+  await ensureImportsVisible(page);
   await setRadio(page, "growth-import-kind", sourceKind);
   await fillField(page, "growth-start-date", start, "growth start date");
   await fillField(page, "growth-end-date", end, "growth end date");
@@ -268,6 +274,7 @@ test("invalid import and held draft states stay visible in the Improve pages UI"
   await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
   await bootstrapProjectId();
   await openGrowthWorkspace(page);
+  await ensureImportsVisible(page);
   await setRadio(page, "growth-import-kind", "gsc");
   await fillField(page, "growth-start-date", "2026-09-01", "growth start date");
   await fillField(page, "growth-end-date", "2026-09-14", "growth end date");
@@ -283,6 +290,8 @@ test("invalid import and held draft states stay visible in the Improve pages UI"
 });
 
 test("Improve pages layout has no horizontal overflow on desktop and mobile", async () => {
+  assert.equal((await page.locator('body').innerText()).includes('[object Object]'), false, 'Metrics and evidence must render as readable values');
+
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
   await openGrowthWorkspace(page);

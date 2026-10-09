@@ -200,3 +200,38 @@ The URL-first audit, verification, history and cockpit conventions were informed
 The scan implementation uses Python's standard library and Orrery's existing
 pinned public HTTP transport. No Claude Code plugin installation or FLOW prompt
 import is required. See `docs/site-scan-build.md` for the implementation contract.
+
+
+## Improve pages
+
+Open `http://127.0.0.1:8787/?view=improve` and select a saved brand.
+
+1. Import a page-level GSC or PostHog CSV with its source domain and date range.
+   Blank templates show the accepted columns. PostHog also requires the goal name
+   and traffic segment. Imports contain aggregate page metrics, not visitor data.
+2. Choose an opportunity or expand Captured pages to select another existing page.
+   Without metrics, scan evidence remains usable and performance is unknown.
+3. Prepare a manual guided revision packet or explicitly choose NVIDIA for a
+   source-linked partial revision. Review the frozen evidence and edit the draft.
+4. Approve the reviewed version, then export it for manual publication through your
+   existing CMS. Record its URL and publication date after the human publishes.
+5. Import equivalent follow-up windows and evaluate the observed changes. Baseline
+   windows end before publication; follow-up windows begin after it. Missing,
+   mismatched, overlapping or zero-exposure data remains insufficient.
+
+Import baseline metrics before preparing a cycle if you plan to measure it later.
+A data-free draft preserves an unknown baseline. Prepare a new measurement cycle
+with imported baselines instead of rewriting that historical snapshot.
+
+Orrery stores original metadata/excerpts, revision versions, approvals and journal
+entries. Retain the full CMS original separately for rollback. This MVP uses CSV
+inputs; it does not authenticate GSC/PostHog properties, publish to your website,
+start recurring jobs, or establish that a revision caused a metric change.
+
+Additional verification:
+
+```sh
+python3 -m unittest tests.test_growth tests.test_growth_api -v
+node --check public/growth.js
+node tests/e2e_growth.mjs
+```

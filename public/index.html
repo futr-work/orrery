@@ -415,7 +415,7 @@
           <div class="section-head compact">
             <div>
               <h2 id="growth-brand-title">Brand and data</h2>
-              <p>Choose a saved brand, then paste a small page-level CSV export.</p>
+              <p>Choose a brand and an existing page. Add page-level metrics when you have exports.</p>
             </div>
             <button id="growth-refresh" class="button button-secondary" type="button">Refresh</button>
           </div>
@@ -425,6 +425,9 @@
             <select id="growth-project-select"></select>
           </label>
 
+          <details id="growth-import-details" class="scan-details">
+            <summary>Import search and conversion data</summary>
+            <p class="help-text">Import a baseline before preparing a revision you want to measure. You can also explore captured pages without analytics.</p>
           <form id="growth-import-form" class="growth-import-form">
             <fieldset class="growth-kind-grid">
               <legend>Import source</legend>
@@ -478,6 +481,7 @@
             <div id="growth-error" class="inline-alert" role="alert" hidden></div>
             <p id="growth-status" class="help-text" aria-live="polite" hidden></p>
           </form>
+          </details>
 
           <details class="scan-details">
             <summary>Imported evidence</summary>

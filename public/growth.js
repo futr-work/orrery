@@ -99,11 +99,17 @@
     return date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
   }
 
-  function metricText(metrics) {
+  function metricText(metrics, delta = false) {
     if (!metrics || typeof metrics !== "object") return "Metrics unknown";
-    const entries = Object.entries(metrics).filter(([, value]) => value !== null && value !== undefined && value !== "");
-    if (!entries.length) return "Metrics unknown";
-    return entries.slice(0, 5).map(([key, value]) => `${key.replace(/_/g, " ")}: ${value}`).join(" · ");
+    const labels = { clicks: "Search clicks", impressions: "Search impressions", ctr: "CTR", position: "Average position", sessions: "Sessions", conversions: "Goal completions", conversion_rate: "Conversion rate" };
+    const values = Object.entries(labels).filter(([key]) => typeof metrics[key] === "number" && Number.isFinite(metrics[key]));
+    if (!values.length) return "Metrics unknown";
+    return values.map(([key, label]) => {
+      const value = metrics[key];
+      const rate = key === "ctr" || key === "conversion_rate";
+      const display = rate ? `${(value * 100).toFixed(1)}${delta ? " percentage points" : "%"}` : String(Number(value.toFixed(2)));
+      return `${label}: ${display}`;
+    }).join(" · ");
   }
 
   function currentMode() {
@@ -450,7 +456,7 @@
     const latest = latestVersion(cycle);
     const baseline = baselineText(cycle);
     const proposed = text(cycle.revised_text || (latest && latest.text) || cycle.proposed_text || cycle.draft_text, "");
-    els.cyclePanel.replaceChildren(
+    els.cyclePanel.replaceChildren(...[
       el("div", { class: "report-heading" }, [
         el("div", {}, [
           el("h3", { text: cycleTitle(cycle) }),
@@ -487,7 +493,7 @@
       renderTechnicalCycleDetails(cycle),
       renderPublicationPanel(cycle),
       renderEvaluationPanel(cycle),
-    );
+    ].filter((node) => node !== null && node !== undefined));
     restoreCycleDraft(cycle.id);
     renderEvaluateSelectors();
   }
@@ -531,7 +537,7 @@
       needsMoreData ? el("p", { class: "help-text", text: `Needs more data: ${reason}` }) : null,
       deltas.length ? el("div", { class: "citation-list" }, deltas.map((delta) => el("div", { class: "citation-row" }, [
         el("strong", { text: sourceKindLabel(delta.source_kind || delta.metric || delta.name) }),
-        el("p", { text: metricText(delta.observed_deltas || delta) }),
+        el("p", { text: metricText(delta.observed_deltas || delta, true) }),
       ]))) : el("p", { class: "help-text", text: "No observed deltas recorded yet." }),
     ]);
   }
