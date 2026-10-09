@@ -33,6 +33,7 @@
     <nav id="workspace-nav" class="workspace-nav" aria-label="Workspace">
       <button id="nav-website" type="button" aria-current="page">Website check</button>
       <button id="nav-answers" type="button">AI answers</button>
+      <button id="nav-improve" type="button">Improve pages</button>
       <button id="nav-reports" type="button">Saved reports</button>
     </nav>
 
@@ -402,6 +403,134 @@
     </div>
     </section>
 
+
+    <section id="view-improve" class="workspace-view growth-view" aria-labelledby="growth-title" hidden>
+      <section class="growth-heading" aria-labelledby="growth-title">
+        <h2 id="growth-title">Improve pages</h2>
+        <p>Use read-only page metrics to choose existing pages, prepare reviewed revisions, and journal what changed after publication.</p>
+      </section>
+
+      <div class="growth-workspace">
+        <section class="growth-panel" aria-labelledby="growth-brand-title">
+          <div class="section-head compact">
+            <div>
+              <h2 id="growth-brand-title">Brand and data</h2>
+              <p>Choose a saved brand, then paste a small page-level CSV export.</p>
+            </div>
+            <button id="growth-refresh" class="button button-secondary" type="button">Refresh</button>
+          </div>
+
+          <label class="brand-select-label" for="growth-project-select">
+            <span>Selected brand</span>
+            <select id="growth-project-select"></select>
+          </label>
+
+          <form id="growth-import-form" class="growth-import-form">
+            <fieldset class="growth-kind-grid">
+              <legend>Import source</legend>
+              <label class="mode-option">
+                <input type="radio" name="growth-import-kind" value="gsc" checked />
+                <span><strong>GSC CSV</strong><small>Page-level search export.</small></span>
+              </label>
+              <label class="mode-option">
+                <input type="radio" name="growth-import-kind" value="posthog" />
+                <span><strong>PostHog CSV</strong><small>Goal or traffic segment export.</small></span>
+              </label>
+            </fieldset>
+
+            <div class="growth-import-grid">
+              <label>
+                <span>Start date</span>
+                <input id="growth-start-date" name="start_date" type="date" required />
+              </label>
+              <label>
+                <span>End date</span>
+                <input id="growth-end-date" name="end_date" type="date" required />
+              </label>
+              <label>
+                <span>Source domain</span>
+                <input id="growth-source-domain" name="source_domain" type="text" inputmode="url" placeholder="quoteotter.com" required />
+              </label>
+              <label>
+                <span>Conversion goal</span>
+                <input id="growth-conversion-goal" name="conversion_goal" type="text" placeholder="Required for PostHog imports" />
+              </label>
+              <label>
+                <span>Traffic segment</span>
+                <select id="growth-traffic-segment" name="traffic_segment">
+                  <option value="unknown" selected>Unknown</option>
+                  <option value="organic_search">Organic search</option>
+                  <option value="all_traffic">All traffic</option>
+                </select>
+              </label>
+            </div>
+
+            <label for="growth-csv">
+              <span>Page-level CSV</span>
+              <textarea id="growth-csv" name="csv_text" rows="6" spellcheck="false" placeholder="Paste a page-level CSV export. Limit 50KB / 500 rows." aria-describedby="growth-error growth-limits"></textarea>
+            </label>
+
+            <div class="form-actions">
+              <button id="growth-import-button" class="button button-primary" type="submit">Import read-only data</button>
+              <a id="growth-template-link" class="button button-secondary" download="orrery-gsc-template.csv" href="data:text/csv;charset=utf-8,Top%20pages%2CClicks%2CImpressions%2CCTR%2CPosition%0A">Download GSC CSV template</a>
+            </div>
+            <p id="growth-limits" class="help-text">CSV imports are limited to 50KB and 500 rows. Source domain is user-declared and must match the selected brand; it is not property authentication proof.</p>
+            <div id="growth-error" class="inline-alert" role="alert" hidden></div>
+            <p id="growth-status" class="help-text" aria-live="polite" hidden></p>
+          </form>
+
+          <details class="scan-details">
+            <summary>Imported evidence</summary>
+            <div id="growth-import-list" class="growth-list empty">No read-only analytics imports yet.</div>
+          </details>
+        </section>
+
+        <section class="growth-panel" aria-labelledby="growth-queue-title">
+          <div class="section-head compact">
+            <div>
+              <h2 id="growth-queue-title">Opportunity queue</h2>
+              <p>Existing pages only. Missing metrics are shown as unknown.</p>
+            </div>
+          </div>
+          <div id="growth-opportunity-list" class="growth-list empty">Import GSC or PostHog CSV data to see existing-page opportunities.</div>
+
+          <div id="growth-draft-panel" class="growth-draft-panel" hidden>
+            <form id="growth-draft-form">
+              <h3>Prepare draft</h3>
+              <p id="growth-selected-page" class="item-meta">No page selected.</p>
+              <p id="growth-selected-why" class="help-text">Select an opportunity first.</p>
+              <fieldset class="growth-kind-grid">
+                <legend>Draft mode</legend>
+                <label class="mode-option">
+                  <input id="growth-mode-manual" type="radio" name="growth-draft-mode" value="manual" checked />
+                  <span><strong>Manual guided draft</strong><small>Default. No model run.</small></span>
+                </label>
+                <label class="mode-option">
+                  <input id="growth-mode-nvidia" type="radio" name="growth-draft-mode" value="nvidia" />
+                  <span><strong>NVIDIA draft</strong><small>Explicit model draft from imported evidence.</small></span>
+                </label>
+              </fieldset>
+              <p id="growth-draft-mode-note" class="help-text">Manual draft is the default.</p>
+              <button id="growth-draft-button" class="button button-primary" type="submit">Prepare draft workspace</button>
+            </form>
+          </div>
+        </section>
+
+        <section class="growth-panel" aria-labelledby="growth-cycles-title">
+          <div class="section-head compact">
+            <div>
+              <h2 id="growth-cycles-title">Review and publish journal</h2>
+              <p>Approve a reviewed revision, export it for human publishing, then record publication manually.</p>
+            </div>
+          </div>
+          <div class="growth-review-grid">
+            <div id="growth-cycle-list" class="growth-list empty">No improvement cycles yet.</div>
+            <div id="growth-cycle-panel" class="growth-cycle-panel empty">Select an opportunity and prepare a draft.</div>
+          </div>
+        </section>
+      </div>
+    </section>
+
     <section id="view-reports" class="workspace-view reports-view" aria-labelledby="reports-title" hidden>
       <div class="section-head">
         <div>
@@ -473,6 +602,7 @@
     </dialog>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="/growth.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

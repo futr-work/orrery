@@ -119,8 +119,10 @@ const els = {
   navWebsite: document.querySelector("#nav-website"),
   navAnswers: document.querySelector("#nav-answers"),
   navReports: document.querySelector("#nav-reports"),
+  navImprove: document.querySelector("#nav-improve"),
   viewWebsite: document.querySelector("#view-website"),
   viewAnswers: document.querySelector("#view-answers"),
+  viewImprove: document.querySelector("#view-improve"),
   viewReports: document.querySelector("#view-reports"),
 };
 
@@ -346,6 +348,7 @@ function showWorkspace(view, options = {}) {
   const views = {
     website: { node: els.viewWebsite, nav: els.navWebsite, heading: document.querySelector("#scan-title"), skip: "Skip to website check" },
     answers: { node: els.viewAnswers, nav: els.navAnswers, heading: document.querySelector("#answers-title"), skip: "Skip to AI answers" },
+    improve: { node: els.viewImprove, nav: els.navImprove, heading: document.querySelector("#growth-title"), skip: "Skip to Improve pages" },
     reports: { node: els.viewReports, nav: els.navReports, heading: document.querySelector("#reports-title"), skip: "Skip to saved reports" },
   };
   const selected = views[view] ? view : "website";
@@ -360,6 +363,7 @@ function showWorkspace(view, options = {}) {
   updateHeaderControls();
   const heading = views[selected].heading;
   if (selected === "answers" && state.csrfToken) checkDashboardVersion();
+  if (selected === "improve") window.OrreryGrowth?.onViewShown?.();
   heading.setAttribute("tabindex", "-1");
   if (options.focus !== false) {
     heading.focus({ preventScroll: true });
@@ -436,10 +440,21 @@ function reloadDashboard() {
     seconds: document.querySelector("#max-seconds").value,
     cost: document.querySelector("#max-cost").value,
     missionId: state.activeMission?.id || null,
+    growth: window.OrreryGrowth?.getDraft?.() || null,
   };
   try { window.sessionStorage.setItem("orrery.reloadDraft", JSON.stringify(draft)); }
   catch { toast("The browser could not preserve your draft. Copy your question before reloading.", "bad"); return; }
   window.location.reload();
+}
+
+function initialWorkspaceViewFromUrl() {
+  try {
+    const params = new URLSearchParams((window.location && window.location.search) || "");
+    const view = params.get("view");
+    return ["website", "answers", "improve", "reports"].includes(view) ? view : "";
+  } catch {
+    return "";
+  }
 }
 
 async function restoreReloadDraft() {
@@ -447,8 +462,8 @@ async function restoreReloadDraft() {
   try {
     saved = JSON.parse(window.sessionStorage.getItem("orrery.reloadDraft") || "null");
     window.sessionStorage.removeItem("orrery.reloadDraft");
-  } catch { return; }
-  if (!saved || typeof saved.question !== "string") return;
+  } catch { return false; }
+  if (!saved || typeof saved.question !== "string") return false;
   if (state.projects.some((project) => project.id === saved.project)) setActiveProject(saved.project);
   if (saved.missionId) {
     try { await loadMission(saved.missionId); } catch { /* The draft is still recoverable. */ }
@@ -460,9 +475,11 @@ async function restoreReloadDraft() {
     if (value !== undefined) document.querySelector(selector).value = value;
   }
   if (["sandbox", "nvidia", "live"].includes(saved.mode)) els.missionForm.elements.mode.value = saved.mode;
+  window.OrreryGrowth?.restoreDraft?.(saved.growth);
   updateModeLabel();
   updateLaunchState();
   showWorkspace(saved.view || "answers", { focus: false });
+  return true;
 }
 
 function activeProject() {
@@ -489,6 +506,7 @@ function setActiveProject(projectId) {
     loadProjectMissions(projectId).catch((error) => toast(error.message, "bad"));
   }
   if (projectId) loadRecommendationsForActiveProject().catch(() => {});
+  window.OrreryGrowth?.onProjectChange?.(activeProject());
 }
 
 function openAIConfigured() {
@@ -1930,6 +1948,7 @@ async function loadBootstrap() {
   renderProjects();
   renderRecommendationsForProject(state.activeProjectId);
   updateLaunchState();
+  window.OrreryGrowth?.onBootstrap?.({ projects: state.projects, activeProjectId: state.activeProjectId, capabilities: state.capabilities });
   if (state.activeProjectId) {
     await loadProjectMissions(state.activeProjectId);
     loadRecommendationsForActiveProject().catch(() => {});
@@ -2491,6 +2510,7 @@ function bindEvents() {
   document.addEventListener?.("visibilitychange", () => { if (!document.hidden) checkDashboardVersion(); });
   els.navWebsite.addEventListener("click", () => showWorkspace("website"));
   els.navAnswers.addEventListener("click", () => showWorkspace("answers"));
+  els.navImprove?.addEventListener("click", () => showWorkspace("improve"));
   els.navReports.addEventListener("click", () => {
     showWorkspace("reports");
     loadScanHistory().catch((error) => toast(error.message, "bad"));
@@ -2586,6 +2606,16 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
+  window.OrreryGrowth?.init?.({
+    api,
+    getProjects: () => state.projects,
+    getActiveProject: activeProject,
+    setActiveProject,
+    showWorkspace,
+    toast,
+    getCapabilities: () => state.capabilities,
+    clientRequestId: () => crypto.randomUUID(),
+  });
   renderCapabilities();
   applyCrawlModeDefaults();
   renderMission();
@@ -2593,7 +2623,11 @@ async function init() {
   showWorkspace("website", { focus: false });
   try {
     await loadBootstrap();
-    await restoreReloadDraft();
+    const restoredView = await restoreReloadDraft();
+    if (!restoredView) {
+      const initialView = initialWorkspaceViewFromUrl();
+      if (initialView) showWorkspace(initialView, { focus: false });
+    }
     loadScanHistory("", { hydrateLatest: true }).catch((error) => toast(error.message, "bad"));
   } catch (error) {
     els.healthPill.textContent = "API unavailable";

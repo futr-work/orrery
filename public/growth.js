@@ -1,0 +1,883 @@
+(() => {
+  "use strict";
+
+  const MAX_CSV_BYTES = 50_000;
+  const MAX_CSV_ROWS = 500;
+
+  const state = {
+    api: null,
+    getProjects: () => [],
+    getActiveProject: () => null,
+    setActiveProject: null,
+    showWorkspace: null,
+    toast: null,
+    getCapabilities: () => ({}),
+    clientRequestId: () => String(Date.now()),
+    initialized: false,
+    projectId: null,
+    data: null,
+    selectedOpportunityId: "",
+    selectedCycleId: "",
+    customOpportunity: null,
+    loading: false,
+    requestId: 0,
+    manualSourceDomainProjectId: null,
+    draftRestored: null,
+  };
+
+  const els = {};
+
+  function text(value, fallback = "") {
+    if (value === null || value === undefined || value === "") return fallback;
+    return String(value);
+  }
+
+  function el(tag, attrs = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === "class") node.className = value;
+      else if (key === "text") node.textContent = value;
+      else if (key.startsWith("on") && typeof value === "function") node.addEventListener(key.slice(2).toLowerCase(), value);
+      else node.setAttribute(key, String(value));
+    }
+    const list = Array.isArray(children) ? children : [children];
+    for (const child of list) {
+      if (child === null || child === undefined) continue;
+      node.append(child.nodeType ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  function field(selector) {
+    return document.querySelector(selector);
+  }
+
+  function setError(message) {
+    if (!els.error) return;
+    els.error.hidden = !message;
+    els.error.textContent = message || "";
+  }
+
+  function setStatus(message, tone = "neutral") {
+    if (!els.status) return;
+    els.status.hidden = !message;
+    els.status.dataset.tone = tone;
+    els.status.textContent = message || "";
+  }
+
+  function activeProject() {
+    return state.getActiveProject() || null;
+  }
+
+  function normalizeHost(value) {
+    const raw = text(value).trim().toLowerCase();
+    if (!raw) return "";
+    try {
+      return new URL(raw.includes("://") ? raw : `https://${raw}`).hostname.replace(/^www\./, "");
+    } catch {
+      return raw.replace(/^https?:\/\//, "").replace(/^www\./, "").split("/")[0];
+    }
+  }
+
+  function domainMatchesProject(sourceDomain, project) {
+    const source = normalizeHost(sourceDomain);
+    const target = normalizeHost(project && project.domain);
+    return Boolean(source && target && source === target);
+  }
+
+  function csvStats(csv) {
+    const bytes = new TextEncoder().encode(csv).length;
+    const rows = csv.split(/\r?\n/).filter((line) => line.trim()).length;
+    return { bytes, rows };
+  }
+
+  function formatDate(value) {
+    if (!value) return "unknown date";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return text(value, "unknown date");
+    return date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  }
+
+  function metricText(metrics) {
+    if (!metrics || typeof metrics !== "object") return "Metrics unknown";
+    const entries = Object.entries(metrics).filter(([, value]) => value !== null && value !== undefined && value !== "");
+    if (!entries.length) return "Metrics unknown";
+    return entries.slice(0, 5).map(([key, value]) => `${key.replace(/_/g, " ")}: ${value}`).join(" · ");
+  }
+
+  function currentMode() {
+    const checked = document.querySelector('input[name="growth-draft-mode"]:checked');
+    return checked ? checked.value : "manual";
+  }
+
+  function nvidiaReady() {
+    const caps = state.getCapabilities() || {};
+    return Boolean(caps.nvidia_configured && caps.nvidia_available);
+  }
+
+  function selectedOpportunity() {
+    if (state.customOpportunity && state.customOpportunity.id === state.selectedOpportunityId) return state.customOpportunity;
+    const opportunities = (state.data && state.data.opportunities) || [];
+    return opportunities.find((item) => item.id === state.selectedOpportunityId) || opportunities[0] || null;
+  }
+
+  function selectedCycle() {
+    const cycles = (state.data && state.data.cycles) || [];
+    return cycles.find((item) => item.id === state.selectedCycleId) || cycles[0] || null;
+  }
+
+  function latestVersion(cycle) {
+    const versions = Array.isArray(cycle && cycle.versions) ? cycle.versions : [];
+    return versions[versions.length - 1] || null;
+  }
+
+  function expectedHash(cycle) {
+    const latest = latestVersion(cycle);
+    return text(latest && latest.hash, text(cycle && (cycle.expected_hash || cycle.hash), ""));
+  }
+
+  function expectedVersion(cycle) {
+    const latest = latestVersion(cycle);
+    return text(latest && latest.version, text(cycle && (cycle.expected_version || cycle.version), ""));
+  }
+
+  function canMutateCycle(cycle) {
+    return Boolean(expectedHash(cycle) && expectedVersion(cycle));
+  }
+
+  function canApproveCycle(cycle) {
+    return canMutateCycle(cycle) && !["draft_held", "held", "drafting", "approved", "published", "evaluated"].includes(text(cycle && cycle.status));
+  }
+
+  function isApproved(cycle) {
+    return Boolean(cycle && (cycle.status === "approved" || (Array.isArray(cycle.approvals) && cycle.approvals.length)));
+  }
+
+  function isPublicationReported(cycle) {
+    return Boolean(cycle && (cycle.status === "published" || cycle.status === "evaluated" || (cycle.publication && Object.keys(cycle.publication).length)));
+  }
+
+  function cycleTitle(cycle) {
+    return text(cycle && (cycle.title || cycle.opportunity_title || cycle.target_url), "Page improvement draft");
+  }
+
+  function sourceKind() {
+    return field('input[name="growth-import-kind"]:checked')?.value || "gsc";
+  }
+
+  function templateHeaders(kind = sourceKind()) {
+    return kind === "posthog" ? "Path,Sessions,Conversions\n" : "Top pages,Clicks,Impressions,CTR,Position\n";
+  }
+
+  function updateTemplateLink() {
+    if (!els.templateLink) return;
+    const kind = sourceKind();
+    els.templateLink.href = `data:text/csv;charset=utf-8,${encodeURIComponent(templateHeaders(kind))}`;
+    els.templateLink.download = kind === "posthog" ? "orrery-posthog-template.csv" : "orrery-gsc-template.csv";
+    els.templateLink.textContent = kind === "posthog" ? "Download PostHog CSV template" : "Download GSC CSV template";
+  }
+
+  function updateImportFieldVisibility() {
+    const posthog = sourceKind() === "posthog";
+    els.conversionGoal?.closest("label")?.classList.toggle("is-muted", !posthog);
+    els.trafficSegment?.closest("label")?.classList.toggle("is-muted", !posthog);
+    if (!posthog) {
+      if (els.conversionGoal) els.conversionGoal.value = "";
+      if (els.trafficSegment) els.trafficSegment.value = "unknown";
+    }
+    updateTemplateLink();
+  }
+
+  function resetProjectScopedState(project) {
+    state.data = null;
+    state.selectedOpportunityId = "";
+    state.selectedCycleId = "";
+    state.customOpportunity = null;
+    sessionStorage.removeItem("orrery.growthDraft");
+    if (els.sourceDomain) {
+      els.sourceDomain.value = text(project && project.domain, "");
+      state.manualSourceDomainProjectId = project && project.id;
+    }
+  }
+
+  function api(path, options) {
+    if (!state.api) return Promise.reject(new Error("Growth API is unavailable."));
+    return state.api(path, options);
+  }
+
+  function renderProjectSelect() {
+    if (!els.projectSelect) return;
+    const projects = state.getProjects() || [];
+    const active = activeProject();
+    els.projectSelect.replaceChildren();
+    if (!projects.length) {
+      els.projectSelect.append(el("option", { value: "", text: "No saved brands" }));
+      els.projectSelect.disabled = true;
+      return;
+    }
+    els.projectSelect.disabled = false;
+    for (const project of projects) {
+      els.projectSelect.append(el("option", { value: project.id, text: `${text(project.brand, project.name || "Brand")} · ${text(project.domain, "domain unknown")}` }));
+    }
+    if (active) {
+      els.projectSelect.value = active.id;
+      if (els.sourceDomain && (!els.sourceDomain.value || state.manualSourceDomainProjectId !== active.id)) {
+        els.sourceDomain.value = text(active.domain, "");
+        state.manualSourceDomainProjectId = active.id;
+      }
+    }
+  }
+
+  function renderLimits() {
+    if (!els.limits) return;
+    const limits = (state.data && state.data.limits) || {};
+    els.limits.textContent = `CSV imports are limited to ${text(limits.max_csv_kb, "50")}KB and ${text(limits.max_rows, "500")} rows. Orrery stores the import as read-only evidence; it does not connect to Google, PostHog, a CMS, or your website.`;
+  }
+
+  function renderImports() {
+    if (!els.importList) return;
+    const imports = (state.data && state.data.imports) || [];
+    if (!imports.length) {
+      els.importList.className = "growth-list empty";
+      els.importList.textContent = "No read-only analytics imports yet.";
+      renderEvaluateSelectors();
+      return;
+    }
+    els.importList.className = "growth-list";
+    els.importList.replaceChildren(...imports.map((item) => el("article", { class: "growth-row" }, [
+      el("div", {}, [
+        el("h4", { text: `${text(item.source_kind || item.kind, "import").toUpperCase()} · ${text(item.source_domain, "domain unknown")}` }),
+        el("p", { class: "help-text", text: `${text(item.start_date, "start unknown")} to ${text(item.end_date, "end unknown")} · ${text(item.row_count, "unknown")} rows` }),
+      ]),
+      el("span", { class: "mini-pill muted", text: text(item.status, "read-only") }),
+    ])));
+    renderEvaluateSelectors();
+  }
+
+  function capturedPageDetails() {
+    const overviewPages = (state.data && (state.data.pages || ((state.data.overview || {}).pages))) || [];
+    if (!overviewPages.length) return null;
+    return el("details", { class: "scan-details" }, [
+      el("summary", { text: `Captured pages (${overviewPages.length})` }),
+      el("p", { class: "help-text", text: "Choose a captured page to prepare a manual draft even if it is not in the top opportunities." }),
+      ...overviewPages.slice(0, 80).map((page) => el("button", { class: "growth-cycle", type: "button", onClick: () => selectCapturedPage(page) }, [
+        el("span", { class: "item-title", text: text(page.title || page.url, "Captured page") }),
+        el("span", { class: "item-meta", text: text(page.url, "URL unknown") }),
+      ])),
+    ]);
+  }
+
+  function renderOpportunity(item, selected) {
+    const metrics = { ...(item.gsc_baseline || {}), ...(item.posthog_baseline || {}), ...(item.source_metrics || item.metrics || {}) };
+    const missing = item.missing_data || item.unknowns || [];
+    return el("button", { class: `growth-opportunity${selected ? " selected" : ""}`, type: "button", onClick: () => selectOpportunity(item.id) }, [
+      el("span", { class: "item-title", text: text(item.title || item.page_url, "Untitled page") }),
+      el("span", { class: "item-meta", text: text(item.page_url || item.url, "Existing page URL unknown") }),
+      el("span", { class: "help-text", text: text(item.why || item.reason, "Opportunity reason unknown.") }),
+      el("small", { text: `${text(item.action_type, "page update")} · ${metricText(metrics)}` }),
+      missing.length ? el("small", { text: `Missing data: ${missing.map((value) => text(value)).join(", ")}` }) : el("small", { text: "Missing data: unknown" }),
+    ]);
+  }
+
+  function renderOpportunities() {
+    if (!els.opportunities) return;
+    const opportunities = (state.data && state.data.opportunities) || [];
+    if (!opportunities.length) {
+      const pages = capturedPageDetails();
+      if (pages) {
+        els.opportunities.className = "growth-list";
+        els.opportunities.replaceChildren(
+          el("p", { class: "help-text", text: "No ranked opportunities yet. You can choose a captured existing page manually." }),
+          pages,
+        );
+      } else {
+        els.opportunities.className = "growth-list empty";
+        els.opportunities.textContent = "Import GSC or PostHog CSV data to see existing-page opportunities.";
+        state.selectedOpportunityId = "";
+      }
+      renderDraftPanel();
+      return;
+    }
+    const hasCustomSelection = state.customOpportunity && state.customOpportunity.id === state.selectedOpportunityId;
+    if (!state.selectedOpportunityId || (!hasCustomSelection && !opportunities.some((item) => item.id === state.selectedOpportunityId))) {
+      state.selectedOpportunityId = opportunities[0].id;
+      state.customOpportunity = null;
+    }
+    els.opportunities.className = "growth-list";
+    const pageDetails = capturedPageDetails();
+    els.opportunities.replaceChildren(...[
+      hasCustomSelection ? renderOpportunity(state.customOpportunity, true) : null,
+      ...opportunities.map((item) => renderOpportunity(item, item.id === state.selectedOpportunityId)),
+      pageDetails,
+    ].filter(Boolean));
+    renderDraftPanel();
+  }
+
+  function selectCapturedPage(page) {
+    state.customOpportunity = {
+      id: `captured:${text(page.url, "unknown")}`,
+      page_url: page.url,
+      title: page.title || page.url,
+      why: "Captured page selected manually from the latest website scan.",
+      action_type: "manual_page_revision",
+      scan_id: page.scan_id,
+      evidence: [{ field: "captured_page", observed: text(page.title || page.url, "Captured page"), url: page.url }],
+      source_import_ids: [],
+    };
+    state.selectedOpportunityId = state.customOpportunity.id;
+    renderOpportunities();
+  }
+
+  function renderDraftPanel() {
+    if (!els.draftPanel) return;
+    const opportunity = selectedOpportunity();
+    if (!opportunity) {
+      els.draftPanel.hidden = true;
+      return;
+    }
+    els.draftPanel.hidden = false;
+    const nvidiaInput = field("#growth-mode-nvidia");
+    if (nvidiaInput) {
+      nvidiaInput.disabled = !nvidiaReady();
+      nvidiaInput.closest(".mode-option")?.classList.toggle("disabled", !nvidiaReady());
+      if (nvidiaInput.disabled && nvidiaInput.checked) field("#growth-mode-manual").checked = true;
+    }
+    const source = text(opportunity.page_url || opportunity.url, "Existing page URL unknown");
+    els.draftPanel.querySelector("#growth-selected-page").textContent = source;
+    els.draftPanel.querySelector("#growth-selected-why").textContent = text(opportunity.why || opportunity.reason, "Opportunity reason unknown.");
+    const note = els.draftPanel.querySelector("#growth-draft-mode-note");
+    if (note) note.textContent = nvidiaReady()
+      ? "Manual draft is the default. Choose NVIDIA only when you explicitly want a model draft from the imported evidence."
+      : "Manual draft is available now. Connect NVIDIA in AI answers before choosing NVIDIA draft mode.";
+  }
+
+  function renderCycles() {
+    if (!els.cycleList) return;
+    const cycles = (state.data && state.data.cycles) || [];
+    if (!cycles.length) {
+      els.cycleList.className = "growth-list empty";
+      els.cycleList.textContent = "No improvement cycles yet.";
+      renderCycle(null);
+      return;
+    }
+    if (!state.selectedCycleId || !cycles.some((item) => item.id === state.selectedCycleId)) state.selectedCycleId = cycles[0].id;
+    els.cycleList.className = "growth-list";
+    els.cycleList.replaceChildren(...cycles.map((cycle) => el("button", { class: `growth-cycle${cycle.id === state.selectedCycleId ? " selected" : ""}`, type: "button", onClick: () => selectCycle(cycle.id) }, [
+      el("span", { class: "item-title", text: text(cycle.title || cycle.opportunity_title, "Improvement cycle") }),
+      el("span", { class: "item-meta", text: `${statusLabel(cycle.status)} · ${formatDate(cycle.updated_at || cycle.created_at)}` }),
+    ])));
+    renderCycle(selectedCycle());
+  }
+
+  function evidenceItems(items) {
+    if (!Array.isArray(items) || !items.length) return [el("p", { class: "empty", text: "Supporting evidence unknown." })];
+    return items.map((item) => {
+      const url = text(item.url || item.source_url || item.page_url, "");
+      const label = text(item.title || item.field || url, "Evidence source");
+      return el("div", { class: "citation-row" }, [
+        url ? el("a", { href: url, target: "_blank", rel: "noreferrer", text: label }) : el("strong", { text: label }),
+        el("p", { text: text(item.observed || item.quote || item.summary || item.text, "No excerpt recorded.") }),
+      ]);
+    });
+  }
+
+  function baselineEvidenceItems(cycle) {
+    const frozen = cycle.frozen_evidence || {};
+    if (Array.isArray(frozen.evidence)) return frozen.evidence;
+    if (Array.isArray(cycle.supporting_evidence)) return cycle.supporting_evidence;
+    if (Array.isArray(cycle.evidence)) return cycle.evidence;
+    return [];
+  }
+
+  function baselineText(cycle) {
+    const frozen = cycle.frozen_evidence || {};
+    if (typeof frozen === "string") return frozen;
+    const evidence = baselineEvidenceItems(cycle);
+    if (evidence.length) return evidence.map((item) => `${text(item.field, "evidence")}: ${text(item.observed || item.quote || item.text, "unknown")}`).join("\n\n");
+    return text(cycle.baseline_text || cycle.frozen_baseline || frozen.excerpt || frozen.text || cycle.baseline, "Frozen metadata/excerpt unavailable.");
+  }
+
+  function workerSteps(cycle) {
+    const steps = cycle.timeline || cycle.worker_steps || cycle.steps || [];
+    if (!Array.isArray(steps) || !steps.length) return [el("li", { text: "Draft steps unknown." })];
+    return steps.map((step) => el("li", { text: `${text(step.step || step.role || step.status || step.title, "Step")} · ${text(step.summary || step.message || step.status || step, "unknown")}` }));
+  }
+
+  function versionProvenance(cycle) {
+    const latest = latestVersion(cycle) || {};
+    return text(latest.provenance_status || latest.provenance || cycle.provenance_status || cycle.provenance || cycle.draft_provenance, "unknown");
+  }
+
+  function rollbackScope(cycle) {
+    const latest = latestVersion(cycle) || {};
+    return text(latest.rollback_scope || cycle.rollback_scope, "captured metadata and excerpts only");
+  }
+
+  function statusLabel(status) {
+    const labels = {
+      draft: "Draft ready",
+      drafting: "Drafting",
+      draft_held: "Held for review",
+      approved: "Approved",
+      published: "Publication reported",
+      evaluated: "Evaluated",
+    };
+    return labels[status] || text(status, "Draft").replace(/_/g, " ");
+  }
+
+  function sourceKindLabel(kind) {
+    return kind === "posthog" ? "PostHog" : kind === "gsc" ? "GSC" : text(kind, "Source");
+  }
+
+  function renderTechnicalCycleDetails(cycle) {
+    return el("details", { class: "scan-details" }, [
+      el("summary", { text: "Version details" }),
+      el("p", { class: "help-text", text: `Version ${text(expectedVersion(cycle), "unknown")} · hash ${text(expectedHash(cycle), "unknown")}` }),
+    ]);
+  }
+
+  function renderCycle(cycle) {
+    if (!els.cyclePanel) return;
+    if (!cycle) {
+      els.cyclePanel.className = "growth-cycle-panel empty";
+      delete els.cyclePanel.dataset.growthCycleId;
+      els.cyclePanel.replaceChildren(document.createTextNode("Select an opportunity and prepare a draft."));
+      return;
+    }
+    els.cyclePanel.className = "growth-cycle-panel";
+    els.cyclePanel.dataset.growthCycleId = text(cycle.id, "");
+    const latest = latestVersion(cycle);
+    const baseline = baselineText(cycle);
+    const proposed = text(cycle.revised_text || (latest && latest.text) || cycle.proposed_text || cycle.draft_text, "");
+    els.cyclePanel.replaceChildren(
+      el("div", { class: "report-heading" }, [
+        el("div", {}, [
+          el("h3", { text: cycleTitle(cycle) }),
+          el("p", { class: "help-text", text: `${text(cycle.mode, "manual").replace(/_/g, " ")} · ${statusLabel(cycle.status)}` }),
+        ]),
+        el("div", { class: "export-actions" }, [
+          el("a", { class: "button button-secondary", href: `/api/projects/${encodeURIComponent(state.projectId)}/growth/cycles/${encodeURIComponent(cycle.id)}/export?format=markdown`, text: "Markdown" }),
+          el("a", { class: "button button-secondary", href: `/api/projects/${encodeURIComponent(state.projectId)}/growth/cycles/${encodeURIComponent(cycle.id)}/export?format=json`, text: "JSON" }),
+        ]),
+      ]),
+      cycle.safe_error_reason ? el("p", { class: "inline-alert", text: text(cycle.safe_error_reason, "Draft was held for review.") }) : null,
+      cycle.status === "drafting" ? el("p", { class: "help-text", text: "Draft is still being prepared. Orrery will refresh this cycle shortly." }) : null,
+      !canMutateCycle(cycle) ? el("p", { class: "help-text", text: "Approval and publication are disabled until the backend returns a version and hash." }) : null,
+      ["draft_held", "held"].includes(cycle.status) ? el("p", { class: "help-text", text: "This held draft cannot be approved or recorded as published." }) : null,
+      el("div", { class: "growth-two-column" }, [
+        el("section", {}, [el("h4", { text: "Frozen baseline" }), el("p", { text: baseline })]),
+        el("section", {}, [
+          el("label", { for: "growth-revised-text" }, [el("span", { text: "Proposed revision" })]),
+          el("textarea", { id: "growth-revised-text", rows: "9" }, proposed),
+        ]),
+      ]),
+      el("details", { class: "scan-details" }, [
+        el("summary", { text: "Supporting evidence and provenance" }),
+        el("p", { class: "help-text", text: "These checks explain controlled source-based draft provenance. They are not fact validation, SEO proof, ranking measurement, or AI-citation measurement." }),
+        el("div", { class: "citation-list" }, evidenceItems(baselineEvidenceItems(cycle))),
+        cycle.frozen_baseline_imports && cycle.frozen_baseline_imports.length ? el("p", { class: "help-text", text: `Frozen imports: ${cycle.frozen_baseline_imports.map((item) => text(item.id || item.source_kind || item)).join(", ")}` }) : null,
+        el("h4", { text: "Worker steps" }),
+        el("ol", {}, workerSteps(cycle)),
+        el("p", { class: "help-text", text: `Provenance: ${versionProvenance(cycle)}. Rollback scope: ${rollbackScope(cycle)}.` }),
+      ]),
+      el("div", { class: "form-actions" }, [
+        el("button", { id: "growth-approve", class: "button button-primary", type: "button", text: "Approve reviewed revision", disabled: !canApproveCycle(cycle), onClick: approveCycle }),
+      ]),
+      renderTechnicalCycleDetails(cycle),
+      renderPublicationPanel(cycle),
+      renderEvaluationPanel(cycle),
+    );
+    restoreCycleDraft(cycle.id);
+    renderEvaluateSelectors();
+  }
+
+  function renderPublicationPanel(cycle) {
+    return el("details", { class: "scan-details" }, [
+      el("summary", { text: "Record publication" }),
+      el("p", { class: "help-text", text: "This is a user-reported journal entry. Orrery does not publish to or change the customer website." }),
+      el("form", { id: "growth-publication-form", class: "growth-inline-form", onSubmit: recordPublication }, [
+        el("label", {}, [el("span", { text: "Published URL" }), el("input", { id: "growth-publication-url", name: "url", type: "url", placeholder: text(cycle.target_url || cycle.url || cycle.page_url, "https://example.com/page") })]),
+        el("label", {}, [el("span", { text: "Published date" }), el("input", { id: "growth-published-date", name: "published_date", type: "date" })]),
+        !isApproved(cycle) ? el("p", { class: "help-text", text: "Approve the reviewed revision before recording publication." }) : null,
+        el("button", { class: "button button-secondary", type: "submit", disabled: !canMutateCycle(cycle) || !isApproved(cycle) || isPublicationReported(cycle), text: "Record publication" }),
+      ]),
+    ]);
+  }
+
+  function renderEvaluationPanel(cycle) {
+    return el("details", { class: "scan-details" }, [
+      el("summary", { text: "Evaluate observed changes" }),
+      el("p", { class: "help-text", text: "Import follow-up GSC or PostHog data first, then compare observed changes. Missing data remains unknown." }),
+      renderEvaluationResult(cycle),
+      el("form", { id: "growth-evaluate-form", class: "growth-inline-form", onSubmit: evaluateCycle }, [
+        el("label", {}, [el("span", { text: "GSC follow-up import" }), el("select", { id: "growth-evaluate-gsc", name: "gsc_import_id" })]),
+        el("label", {}, [el("span", { text: "PostHog follow-up import" }), el("select", { id: "growth-evaluate-posthog", name: "posthog_import_id" })]),
+        !isPublicationReported(cycle) ? el("p", { class: "help-text", text: "Record publication before evaluating follow-up imports." }) : null,
+        el("button", { class: "button button-secondary", type: "submit", disabled: !isPublicationReported(cycle), text: "Evaluate observed changes" }),
+      ]),
+    ]);
+  }
+
+  function renderEvaluationResult(cycle) {
+    const result = cycle && cycle.evaluation && (cycle.evaluation.result || cycle.evaluation);
+    if (!result) return null;
+    const deltas = Array.isArray(result.deltas) ? result.deltas : [];
+    const needsMoreData = result.status === "needs_more_data" || Boolean(result.needs_more_data);
+    const reason = text(result.reason || (result.needs_more_data && result.needs_more_data.reason), "reason unknown");
+    const recommendation = needsMoreData ? "Wait" : text(result.recommendation, "Investigate");
+    return el("div", { class: "growth-evaluation-result" }, [
+      el("h4", { text: `Recommendation: ${recommendation}` }),
+      needsMoreData ? el("p", { class: "help-text", text: `Needs more data: ${reason}` }) : null,
+      deltas.length ? el("div", { class: "citation-list" }, deltas.map((delta) => el("div", { class: "citation-row" }, [
+        el("strong", { text: sourceKindLabel(delta.source_kind || delta.metric || delta.name) }),
+        el("p", { text: metricText(delta.observed_deltas || delta) }),
+      ]))) : el("p", { class: "help-text", text: "No observed deltas recorded yet." }),
+    ]);
+  }
+
+  function renderEvaluateSelectors() {
+    for (const [selector, kind] of [["#growth-evaluate-gsc", "gsc"], ["#growth-evaluate-posthog", "posthog"]]) {
+      const select = field(selector);
+      if (!select) continue;
+      const imports = ((state.data && state.data.imports) || []).filter((item) => (item.source_kind || item.kind) === kind);
+      select.replaceChildren(el("option", { value: "", text: `No ${kind.toUpperCase()} import selected` }), ...imports.map((item) => el("option", { value: item.id, text: `${text(item.source_domain, "domain")} · ${text(item.start_date, "?")} to ${text(item.end_date, "?")}` })));
+    }
+  }
+
+  function restoreCycleDraft(cycleId) {
+    let saved = null;
+    try { saved = JSON.parse(sessionStorage.getItem("orrery.growthDraft") || "null"); } catch { return; }
+    if (!saved || saved.cycleId !== cycleId || typeof saved.revisedText !== "string") return;
+    const textarea = field("#growth-revised-text");
+    if (textarea && !textarea.dataset.restored) {
+      textarea.value = saved.revisedText;
+      textarea.dataset.restored = "true";
+    }
+  }
+
+  function saveCycleDraft() {
+    const cycle = selectedCycle();
+    const textarea = field("#growth-revised-text");
+    if (!cycle || !textarea) return;
+    try { sessionStorage.setItem("orrery.growthDraft", JSON.stringify({ cycleId: cycle.id, revisedText: textarea.value })); } catch { /* storage optional */ }
+  }
+
+  async function loadGrowth(options = {}) {
+    const project = activeProject();
+    state.projectId = project && project.id;
+    renderProjectSelect();
+    if (!project) {
+      state.data = null;
+      renderAll();
+      return null;
+    }
+    if (state.loading && !options.force) return state.data;
+    state.loading = true;
+    const requestId = ++state.requestId;
+    setStatus("Loading Improve pages data…");
+    try {
+      const data = await api(`/api/projects/${encodeURIComponent(project.id)}/growth`);
+      if (requestId !== state.requestId || state.projectId !== project.id) return null;
+      state.data = data || { imports: [], opportunities: [], cycles: [], limits: {} };
+      setStatus("", "neutral");
+      renderAll();
+      return state.data;
+    } catch (error) {
+      if (requestId === state.requestId && state.projectId === project.id) {
+        state.data = { imports: [], opportunities: [], cycles: [], limits: {}, error: error.message };
+        setStatus("Improve pages data unavailable: " + error.message, "bad");
+        renderAll();
+      }
+      return null;
+    } finally {
+      state.loading = false;
+    }
+  }
+
+  function renderAll() {
+    renderProjectSelect();
+    renderLimits();
+    renderImports();
+    renderOpportunities();
+    renderCycles();
+  }
+
+  function selectOpportunity(id) {
+    state.selectedOpportunityId = id;
+    renderOpportunities();
+  }
+
+  async function pollCycleOnce(projectId, cycleId) {
+    let current = await api(`/api/projects/${encodeURIComponent(projectId)}/growth/cycles/${encodeURIComponent(cycleId)}`);
+    if (current && current.status === "drafting") {
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      current = await api(`/api/projects/${encodeURIComponent(projectId)}/growth/cycles/${encodeURIComponent(cycleId)}`);
+    }
+    return current;
+  }
+
+  async function selectCycle(id) {
+    state.selectedCycleId = id;
+    const project = activeProject();
+    if (!project || !id) return;
+    const requestId = ++state.requestId;
+    try {
+      const cycle = await api(`/api/projects/${encodeURIComponent(project.id)}/growth/cycles/${encodeURIComponent(id)}`);
+      if (requestId !== state.requestId || state.projectId !== project.id) return;
+      const cycles = (state.data && state.data.cycles) || [];
+      const nextCycles = [cycle, ...cycles.filter((item) => item.id !== cycle.id)];
+      state.data = { ...(state.data || {}), cycles: nextCycles };
+      state.selectedCycleId = cycle.id;
+      renderCycles();
+    } catch (error) {
+      setStatus(error.message, "bad");
+    }
+  }
+
+  async function handleImport(event) {
+    event.preventDefault();
+    const project = activeProject();
+    if (!project) { setError("Choose a saved brand before importing data."); return; }
+    const csv = els.csv.value || "";
+    const stats = csvStats(csv);
+    if (!csv.trim()) { setError("Paste a CSV export before importing."); return; }
+    if (stats.bytes > MAX_CSV_BYTES) { setError("CSV is over 50KB. Export a smaller page-level file."); return; }
+    if (stats.rows > MAX_CSV_ROWS + 1) { setError("CSV has more than 500 rows. Import a smaller page-level file."); return; }
+    if (!domainMatchesProject(els.sourceDomain.value, project)) { setError("Source domain must match the selected brand domain."); return; }
+    setError("");
+    const sourceKind = field('input[name="growth-import-kind"]:checked')?.value || "gsc";
+    if (sourceKind === "posthog" && !els.conversionGoal.value.trim()) { setError("PostHog imports require the user-reported conversion goal name."); return; }
+    const body = {
+      source_kind: sourceKind,
+      csv_text: csv,
+      start_date: els.startDate.value,
+      end_date: els.endDate.value,
+      source_domain: els.sourceDomain.value.trim(),
+      conversion_goal: els.conversionGoal.value.trim(),
+      traffic_segment: els.trafficSegment.value.trim() || "unknown",
+      client_request_id: state.clientRequestId(),
+    };
+    els.importButton.disabled = true;
+    try {
+      await api(`/api/projects/${encodeURIComponent(project.id)}/growth/import`, { method: "POST", body });
+      els.csv.value = "";
+      setStatus("Import saved as read-only evidence. No model or website change was started.", "good");
+      await loadGrowth({ force: true });
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      els.importButton.disabled = false;
+    }
+  }
+
+  async function prepareDraft(event) {
+    event.preventDefault();
+    const project = activeProject();
+    const opportunity = selectedOpportunity();
+    if (!project || !opportunity) { setError("Select an opportunity first."); return; }
+    const mode = currentMode();
+    if (mode === "nvidia" && !nvidiaReady()) { setError("NVIDIA draft mode requires a configured NVIDIA key. Choose manual draft or connect NVIDIA in AI answers."); return; }
+    setError("");
+    els.draftButton.disabled = true;
+    try {
+      let cycle = await api(`/api/projects/${encodeURIComponent(project.id)}/growth/drafts`, {
+        method: "POST",
+        body: { opportunity_id: opportunity.id && !opportunity.id.startsWith("captured:") ? opportunity.id : undefined, page_url: opportunity.page_url || opportunity.url, mode, client_request_id: state.clientRequestId() },
+      });
+      if (cycle && cycle.status === "drafting" && cycle.id) {
+        setStatus("Draft is already being prepared. Refreshing once for the latest saved cycle…", "neutral");
+        cycle = await pollCycleOnce(project.id, cycle.id);
+      }
+      const cycles = (state.data && state.data.cycles) || [];
+      state.data = { ...(state.data || {}), cycles: [cycle, ...cycles.filter((item) => item.id !== cycle.id)] };
+      state.selectedCycleId = cycle.id;
+      renderCycles();
+      if (["draft_held", "held"].includes(cycle.status)) setStatus(text(cycle.safe_error_reason, "Draft held for review."), "bad");
+      else if (cycle.status === "drafting") setStatus("Draft is still being prepared. Refresh the cycle before approval.", "neutral");
+      else setStatus(mode === "nvidia" ? "NVIDIA draft prepared from imported evidence. Review before approval." : "Manual draft workspace prepared.", "good");
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      els.draftButton.disabled = false;
+    }
+  }
+
+  async function approveCycle() {
+    const project = activeProject();
+    const cycle = selectedCycle();
+    const textarea = field("#growth-revised-text");
+    if (!project || !cycle || !textarea) return;
+    if (!canApproveCycle(cycle)) { setStatus("Approval requires a current draft version/hash and cannot run for held or already approved cycles.", "bad"); return; }
+    try {
+      const next = await api(`/api/projects/${encodeURIComponent(project.id)}/growth/cycles/${encodeURIComponent(cycle.id)}/approve`, {
+        method: "POST",
+        body: { revised_text: textarea.value, expected_hash: expectedHash(cycle), expected_version: expectedVersion(cycle) },
+      });
+      sessionStorage.removeItem("orrery.growthDraft");
+      replaceCycle(next);
+      setStatus("Reviewed revision approved for human publishing.", "good");
+    } catch (error) {
+      setStatus(error.message, "bad");
+    }
+  }
+
+  async function recordPublication(event) {
+    event.preventDefault();
+    const project = activeProject();
+    const cycle = selectedCycle();
+    if (!project || !cycle) return;
+    if (!canMutateCycle(cycle) || !isApproved(cycle) || isPublicationReported(cycle)) { setStatus("Publication journal requires an approved, unpublished cycle with a current version and hash.", "bad"); return; }
+    const url = field("#growth-publication-url")?.value || "";
+    const publishedDate = field("#growth-published-date")?.value || "";
+    try {
+      const next = await api(`/api/projects/${encodeURIComponent(project.id)}/growth/cycles/${encodeURIComponent(cycle.id)}/publication`, {
+        method: "POST",
+        body: { published_date: publishedDate, url, expected_hash: expectedHash(cycle), expected_version: expectedVersion(cycle) },
+      });
+      replaceCycle(next);
+      setStatus("User-reported publication journal entry recorded. Orrery did not change the website.", "good");
+    } catch (error) {
+      setStatus(error.message, "bad");
+    }
+  }
+
+  async function evaluateCycle(event) {
+    event.preventDefault();
+    const project = activeProject();
+    const cycle = selectedCycle();
+    if (!project || !cycle) return;
+    if (!isPublicationReported(cycle)) { setStatus("Record publication before evaluating observed changes.", "bad"); return; }
+    try {
+      const next = await api(`/api/projects/${encodeURIComponent(project.id)}/growth/cycles/${encodeURIComponent(cycle.id)}/evaluate`, {
+        method: "POST",
+        body: {
+          followup_import_ids: [field("#growth-evaluate-gsc")?.value, field("#growth-evaluate-posthog")?.value].filter(Boolean),
+        },
+      });
+      replaceCycle(next);
+      setStatus("Observed-change journal updated. Unknown metrics remain unknown.", "good");
+    } catch (error) {
+      setStatus(error.message, "bad");
+    }
+  }
+
+  function replaceCycle(cycle) {
+    const cycles = (state.data && state.data.cycles) || [];
+    state.data = { ...(state.data || {}), cycles: [cycle, ...cycles.filter((item) => item.id !== cycle.id)] };
+    state.selectedCycleId = cycle.id;
+    renderCycles();
+  }
+
+  function getDraft() {
+    const cycle = selectedCycle();
+    const textarea = field("#growth-revised-text");
+    return {
+      cycleId: cycle && cycle.id,
+      revisedText: textarea ? textarea.value : "",
+      selectedOpportunityId: state.selectedOpportunityId,
+      selectedCycleId: state.selectedCycleId,
+      sourceKind: field('input[name="growth-import-kind"]:checked')?.value || "gsc",
+      startDate: els.startDate?.value || "",
+      endDate: els.endDate?.value || "",
+      sourceDomain: els.sourceDomain?.value || "",
+      conversionGoal: els.conversionGoal?.value || "",
+      trafficSegment: els.trafficSegment?.value || "",
+    };
+  }
+
+  function restoreDraft(draft) {
+    if (!draft || typeof draft !== "object") return;
+    state.draftRestored = draft;
+    state.selectedOpportunityId = draft.selectedOpportunityId || state.selectedOpportunityId;
+    state.selectedCycleId = draft.selectedCycleId || state.selectedCycleId;
+    if (els.startDate) els.startDate.value = text(draft.startDate);
+    if (els.endDate) els.endDate.value = text(draft.endDate);
+    if (els.sourceDomain) els.sourceDomain.value = text(draft.sourceDomain);
+    if (els.conversionGoal) els.conversionGoal.value = text(draft.conversionGoal);
+    if (els.trafficSegment) els.trafficSegment.value = text(draft.trafficSegment);
+    const mode = field(`input[name="growth-import-kind"][value="${draft.sourceKind || "gsc"}"]`);
+    if (mode) mode.checked = true;
+    if (draft.cycleId && typeof draft.revisedText === "string") {
+      try { sessionStorage.setItem("orrery.growthDraft", JSON.stringify({ cycleId: draft.cycleId, revisedText: draft.revisedText })); } catch { /* storage optional */ }
+    }
+  }
+
+  function cacheDom() {
+    Object.assign(els, {
+      view: field("#view-improve"),
+      projectSelect: field("#growth-project-select"),
+      importForm: field("#growth-import-form"),
+      csv: field("#growth-csv"),
+      startDate: field("#growth-start-date"),
+      endDate: field("#growth-end-date"),
+      sourceDomain: field("#growth-source-domain"),
+      conversionGoal: field("#growth-conversion-goal"),
+      trafficSegment: field("#growth-traffic-segment"),
+      templateLink: field("#growth-template-link"),
+      importButton: field("#growth-import-button"),
+      refreshButton: field("#growth-refresh"),
+      error: field("#growth-error"),
+      status: field("#growth-status"),
+      limits: field("#growth-limits"),
+      importList: field("#growth-import-list"),
+      opportunities: field("#growth-opportunity-list"),
+      draftPanel: field("#growth-draft-panel"),
+      draftForm: field("#growth-draft-form"),
+      draftButton: field("#growth-draft-button"),
+      cycleList: field("#growth-cycle-list"),
+      cyclePanel: field("#growth-cycle-panel"),
+    });
+  }
+
+  function bindEvents() {
+    els.projectSelect?.addEventListener("change", () => {
+      if (els.projectSelect.value && state.setActiveProject) state.setActiveProject(els.projectSelect.value);
+    });
+    els.importForm?.addEventListener("submit", handleImport);
+    els.draftForm?.addEventListener("submit", prepareDraft);
+    els.refreshButton?.addEventListener("click", () => loadGrowth({ force: true }));
+    document.querySelectorAll('input[name="growth-import-kind"]').forEach((input) => input.addEventListener("change", updateImportFieldVisibility));
+    els.sourceDomain?.addEventListener("input", () => { state.manualSourceDomainProjectId = state.projectId; });
+    els.cyclePanel?.addEventListener("input", (event) => {
+      if (event.target && event.target.id === "growth-revised-text") saveCycleDraft();
+    });
+  }
+
+  function init(options = {}) {
+    if (state.initialized) return;
+    state.initialized = true;
+    Object.assign(state, options);
+    cacheDom();
+    bindEvents();
+    renderProjectSelect();
+    updateImportFieldVisibility();
+    renderAll();
+  }
+
+  function onBootstrap(payload = {}) {
+    if (payload.capabilities && !state.getCapabilities) state.capabilities = payload.capabilities;
+    renderProjectSelect();
+    const project = activeProject();
+    state.projectId = project && project.id;
+    if (project) loadGrowth({ force: true });
+    else renderAll();
+  }
+
+  function onProjectChange(project) {
+    if ((project && project.id) !== state.projectId) resetProjectScopedState(project);
+    state.projectId = project && project.id;
+    renderProjectSelect();
+    updateImportFieldVisibility();
+    if (project) loadGrowth({ force: true });
+    else renderAll();
+  }
+
+  function onViewShown() {
+    const project = activeProject();
+    renderProjectSelect();
+    if (project && !state.data) loadGrowth({ force: true });
+  }
+
+  window.OrreryGrowth = { init, onBootstrap, onProjectChange, onViewShown, getDraft, restoreDraft };
+})();
