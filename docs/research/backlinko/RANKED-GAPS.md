@@ -1,5 +1,10 @@
 # Ranked Orrery gaps from Backlinko research
 
+**Implementation update:** The reviewed catalog is now used by the application.
+See [runtime coverage](../../backlinko-runtime.md) for the implemented guards,
+link graph and passage/draft guidance, plus the remaining roadmap. This report
+preserves the original pre-implementation audit and its code snapshot.
+
 Audited code: `61b7391a088918887f2eb5231fad5261ed6d5a1f`. Research date: 2026-10-10. Snapshot: 475 unique retrieved sources; 21 complete extracted-main-text reviews; 16 grounded findings. First batch is ten ranked items, not authorization to implement a third party's fifty fixes.
 
 ## What is already present

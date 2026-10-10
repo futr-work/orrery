@@ -144,6 +144,11 @@ Exports preserve evidence mode and source identity.
 
 ## Verify
 
+Reviewed Backlinko principles now guide scan recommendations and the existing-page
+draft workflow. See [the runtime integration](docs/backlinko-runtime.md) for the
+active behavior, source boundaries and remaining roadmap. Inspect the loaded
+catalog with `GET /api/knowledge`; open **Improve pages** for **Why this draft**.
+
 ```sh
 python3 -m unittest discover -s tests -v
 python3 -m py_compile orrery.py swarm.py providers.py sitescan.py
@@ -153,6 +158,7 @@ node tests/test_dashboard_ui.mjs
 node tests/e2e_dashboard.mjs
 node tests/e2e_full_scan.mjs
 node tests/e2e_recommendations.mjs
+node tests/e2e_knowledge.mjs
 node tests/e2e_nvidia.mjs
 ```
 
