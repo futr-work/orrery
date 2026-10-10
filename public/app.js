@@ -770,7 +770,7 @@ function setGeneratedQuestion(question) {
 function sourceLink(url, label = "") {
   const href = safeUrl(url);
   if (!href) return el("span", { text: text(url, "No source URL") });
-  return el("a", { href, target: "_blank", rel: "noreferrer", text: label || href });
+  return el("a", { class: "source-link", href, target: "_blank", rel: "noreferrer", text: label || href });
 }
 
 function evidenceSummary(evidence = []) {
@@ -804,9 +804,136 @@ function actionSourceUrl(action) {
   return text(action.target_url || action.url || (evidence[0] && evidence[0].url) || affected[0], "");
 }
 
+function normalizeUrlForMatch(value) {
+  const href = safeUrl(value);
+  return href ? href.replace(/\/$/, "") : "";
+}
+
+function guidanceValue(value) {
+  if (typeof value === "string") return text(value);
+  if (!value || typeof value !== "object") return "";
+  return text(value.summary || value.title || value.question || value.label || value.id, "");
+}
+
+function valueList(value) {
+  if (Array.isArray(value)) return value.map(guidanceValue).filter(Boolean);
+  const item = guidanceValue(value);
+  return item ? [item] : [];
+}
+
+function actionPrinciples(action) {
+  return Array.isArray(action && action.principles) ? action.principles : [];
+}
+
+function principleKey(item) {
+  if (!item || typeof item !== "object") return text(item, "");
+  return text(item.id || item.source_url || item.url || item.title || item.principle, "").trim().toLowerCase();
+}
+
+function uniquePrinciples(items) {
+  const seen = new Set();
+  const unique = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    const key = principleKey(item);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push(item);
+  }
+  return unique;
+}
+
+function goodReviewStatus(status) {
+  const value = text(status, "").toLowerCase();
+  return value === "adequate" || value === "complete" || value.startsWith("sufficient") || value.startsWith("complete");
+}
+
+function plainLabel(value) {
+  const raw = text(value, "");
+  const known = {
+    inspect_delivery: "Inspect delivery evidence",
+    preserve_existing_answers: "Preserve existing answers",
+    product_or_service: "Product or service page",
+    service_page: "Service page",
+    buyer_question: "Buyer question",
+    editorial_review: "Editorial review",
+  };
+  return known[raw] || raw.replace(/_/g, " ").replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+function evidenceStatusLabel(status) {
+  const raw = text(status, "");
+  const known = {
+    complete_raw_samples: "raw samples complete",
+    sampled: "sampled pages only",
+    unknown: "unknown; needs review",
+    limited: "limited; enough for structural review only",
+    sufficient_for_structural_review: "sufficient for structural review",
+    adequate: "adequate for this review",
+    complete: "complete",
+  };
+  return known[raw] || raw.replace(/_/g, " ");
+}
+
+function knowledgeStatusLine(knowledge) {
+  if (!knowledge || typeof knowledge !== "object" || knowledge.status !== "active") return "";
+  const count = Number(knowledge.reviewed_sources || 0);
+  const parts = ["Reviewed guidance active"];
+  if (count) parts.push(`${count} source${count === 1 ? "" : "s"}`);
+  if (knowledge.scope) parts.push(plainLabel(knowledge.scope));
+  return parts.join(" · ");
+}
+
+function principleContext(principles, knowledge) {
+  const unique = uniquePrinciples(principles);
+  if (!unique.length && !knowledgeStatusLine(knowledge)) return null;
+  return el("details", { class: "recommendation-details compact rationale-details" }, [
+    el("summary", { text: "Why this recommendation" }),
+    knowledgeStatusLine(knowledge) ? el("p", { class: "item-meta", text: `${knowledgeStatusLine(knowledge)}. Guidance explains rationale; page evidence still controls whether this applies here.` }) : null,
+    unique.length ? el("ul", { class: "principle-list" }, unique.slice(0, 4).map((item) => el("li", {}, [
+      el("strong", {}, [item.source_url ? sourceLink(item.source_url, text(item.title, "Reviewed source")) : text(item.title, "Reviewed source")]),
+      el("p", { text: text(item.principle, "No principle summary recorded.") }),
+      valueList(item.acceptance_criteria).length ? el("p", { class: "item-meta", text: `Acceptance: ${valueList(item.acceptance_criteria).join("; ")}` }) : null,
+      valueList(item.caveats).length ? el("p", { class: "item-meta", text: `Caveat: ${valueList(item.caveats).join("; ")}` }) : null,
+    ]))) : null,
+  ]);
+}
+
+function reviewForAction(action, pageReviews = []) {
+  if (!Array.isArray(pageReviews) || !pageReviews.length) return null;
+  const candidates = [actionSourceUrl(action), ...(Array.isArray(action.affected_urls) ? action.affected_urls : [])]
+    .map(normalizeUrlForMatch)
+    .filter(Boolean);
+  if (!candidates.length) return null;
+  return pageReviews.find((review) => candidates.includes(normalizeUrlForMatch(review && review.url))) || null;
+}
+
+function reviewSignals(review) {
+  if (!review || typeof review !== "object") return null;
+  const adequacy = review.evidence_adequacy && typeof review.evidence_adequacy === "object" ? review.evidence_adequacy : {};
+  const completeness = review.evidence_completeness && typeof review.evidence_completeness === "object" ? review.evidence_completeness : {};
+  const questions = Array.isArray(review.questions) ? review.questions : [];
+  const checks = Array.isArray(review.checks) ? review.checks : [];
+  const unknowns = questions.filter((item) => item && item.answer_status !== "observed");
+  const openChecks = checks.filter((item) => item && item.status !== "observed" && item.status !== "pass" && item.status !== "passed");
+  const signals = [];
+  if (review.intent && review.intent.label) signals.push(el("span", { class: "review-signal", text: `Intent: ${plainLabel(review.intent.label)}` }));
+  if (adequacy.status) signals.push(el("span", { class: `review-signal ${goodReviewStatus(adequacy.status) ? "good" : "warn"}`, text: `Evidence adequacy: ${evidenceStatusLabel(adequacy.status)}` }));
+  if (completeness.status) signals.push(el("span", { class: `review-signal ${goodReviewStatus(completeness.status) ? "good" : "warn"}`, text: `Completeness: ${evidenceStatusLabel(completeness.status)}` }));
+  if (unknowns.length) signals.push(el("span", { class: "review-signal warn", text: `${unknowns.length} check${unknowns.length === 1 ? "" : "s"} unknown or not observed` }));
+  if (openChecks.length) signals.push(el("span", { class: "review-signal warn", text: `${openChecks.length} reviewer check${openChecks.length === 1 ? "" : "s"} still open` }));
+  if (!signals.length && !review.recommended_action) return null;
+  return el("div", { class: "review-signals" }, [
+    ...signals,
+    review.recommended_action ? el("p", { class: "help-text", text: `Reviewer action: ${plainLabel(review.recommended_action)}` }) : null,
+    adequacy.reason ? el("p", { class: "help-text", text: text(adequacy.reason) }) : null,
+  ]);
+}
+
 function renderActionCard(action, options = {}) {
   const evidence = actionEvidenceItems(action);
   const sourceUrl = actionSourceUrl(action);
+  const review = reviewForAction(action, options.pageReviews);
+  const principles = uniquePrinciples([...actionPrinciples(action), ...(Array.isArray(review && review.principles) ? review.principles : [])]);
   const tag = options.tag || "article";
   const cardClass = options.className || `recommendation-card action-card${options.primary ? " primary" : ""}`;
   return el(tag, { class: cardClass }, [
@@ -822,6 +949,8 @@ function renderActionCard(action, options = {}) {
         el("dt", { text: "Evidence page" }),
         el("dd", {}, [sourceUrl ? sourceLink(sourceUrl) : text("unknown")]),
       ]),
+      principleContext(principles, options.knowledge),
+      reviewSignals(review),
       evidence.length || Array.isArray(action.affected_urls) && action.affected_urls.length > 1 || Array.isArray(action.suggested_titles) && action.suggested_titles.length
         ? el("details", { class: "recommendation-details compact" }, [
           el("summary", { text: "More evidence" }),
@@ -926,6 +1055,7 @@ function recommendationCard(item, data, primary = false) {
         el("span", { text: `Source: ${recommendationSourceLabel(data)}${sourceUrl ? " · " : ""}` }),
         sourceUrl ? sourceLink(sourceUrl) : null,
       ]),
+      principleContext(actionPrinciples(item), data && data.knowledge),
       recommendationEvidenceDetails(item),
     ]),
     primary && els.missionIntent.value.trim() === item.question ? null
@@ -933,10 +1063,10 @@ function recommendationCard(item, data, primary = false) {
   ]);
 }
 
-function actionDetails(action) {
+function actionDetails(action, data) {
   return el("details", { class: "recommendation-details" }, [
     el("summary", { text: text(action.title, "Suggested fix") }),
-    renderActionCard(action, { className: "recommendation-card action-card nested" }),
+    renderActionCard(action, { className: "recommendation-card action-card nested", knowledge: data && data.knowledge, pageReviews: data && data.page_reviews }),
   ]);
 }
 
@@ -996,13 +1126,13 @@ function renderRecommendations(data) {
   const primaryAction = actions[0];
   const children = [];
   const strengths = observedStrengthDetails(data);
-  if (strengths) children.push(strengths);
-  if (primaryAction) children.push(renderActionCard(primaryAction, { primary: true }));
+  if (primaryAction) children.push(renderActionCard(primaryAction, { primary: true, knowledge: data.knowledge, pageReviews: data.page_reviews }));
   else children.push(noObservedGapsPanel(data, project));
+  if (strengths) children.push(strengths);
   if (actions.length > 1) {
     children.push(el("details", { class: "recommendation-details" }, [
       el("summary", { text: "Additional scan-based fixes" }),
-      ...actions.slice(1).map(actionDetails),
+      ...actions.slice(1).map((action) => actionDetails(action, data)),
     ]));
   }
   if (investigations.length) {
@@ -1388,7 +1518,7 @@ function scanInvestigations(scan, questions) {
 }
 
 function renderScanAction(action, options = {}) {
-  return renderActionCard(action, { primary: options.primary, className: `scan-card action-card${options.primary ? " primary" : ""}` });
+  return renderActionCard(action, { primary: options.primary, className: `scan-card action-card${options.primary ? " primary" : ""}`, knowledge: options.knowledge, pageReviews: options.pageReviews });
 }
 
 function renderScanActions(scan, actions) {
@@ -1397,9 +1527,10 @@ function renderScanActions(scan, actions) {
     return [hasBodyEvidence(scan) ? el("p", { class: "empty", text: noFindingsMessage(scan) }) : noObservedGapsPanel(scanRecommendationData(scan), projectForScan(scan) || activeProject())];
   }
   const [primary, ...rest] = actions;
+  const recommendations = scanRecommendationData(scan);
   return [
-    renderScanAction(primary, { primary: true }),
-    rest.length ? scanDetails("Additional scan-based fixes", rest.map((action) => renderScanAction(action))) : null,
+    renderScanAction(primary, { primary: true, knowledge: recommendations.knowledge, pageReviews: recommendations.page_reviews }),
+    rest.length ? scanDetails("Additional scan-based fixes", rest.map((action) => renderScanAction(action, { knowledge: recommendations.knowledge, pageReviews: recommendations.page_reviews }))) : null,
   ].filter(Boolean);
 }
 

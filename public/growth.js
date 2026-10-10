@@ -112,6 +112,22 @@
     }).join(" · ");
   }
 
+  function safeUrl(value) {
+    try {
+      const url = new URL(value);
+      if (url.protocol === "http:" || url.protocol === "https:") return url.href;
+    } catch {
+      return "";
+    }
+    return "";
+  }
+
+  function sourceLink(url, label = "") {
+    const href = safeUrl(url);
+    if (!href) return el("span", { text: text(url, "Source URL unknown") });
+    return el("a", { class: "source-link", href, target: "_blank", rel: "noreferrer", text: label || href });
+  }
+
   function currentMode() {
     const checked = document.querySelector('input[name="growth-draft-mode"]:checked');
     return checked ? checked.value : "manual";
@@ -436,6 +452,151 @@
     return kind === "posthog" ? "PostHog" : kind === "gsc" ? "GSC" : text(kind, "Source");
   }
 
+  function guidanceValue(value) {
+    if (typeof value === "string") return text(value);
+    if (!value || typeof value !== "object") return "";
+    return text(value.summary || value.title || value.question || value.label || value.id, "");
+  }
+
+  function valueList(value) {
+    if (Array.isArray(value)) return value.map(guidanceValue).filter(Boolean);
+    const item = guidanceValue(value);
+    return item ? [item] : [];
+  }
+
+  function principleKey(item) {
+    if (!item || typeof item !== "object") return text(item, "");
+    return text(item.id || item.source_url || item.url || item.title || item.principle, "").trim().toLowerCase();
+  }
+
+  function uniquePrinciples(items) {
+    const seen = new Set();
+    const unique = [];
+    for (const item of Array.isArray(items) ? items : []) {
+      const key = principleKey(item);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      unique.push(item);
+    }
+    return unique;
+  }
+
+  function goodReviewStatus(status) {
+    const value = text(status, "").toLowerCase();
+    return value === "adequate" || value === "complete" || value.startsWith("sufficient") || value.startsWith("complete");
+  }
+
+  function plainLabel(value) {
+    const raw = text(value, "");
+    const known = {
+      inspect_delivery: "Inspect delivery evidence",
+      preserve_existing_answers: "Preserve existing answers",
+      product_or_service: "Product or service page",
+      service_page: "Service page",
+      buyer_question: "Buyer question",
+      editorial_review: "Editorial review",
+    };
+    return known[raw] || raw.replace(/_/g, " ").replace(/\b\w/g, (char) => char.toUpperCase());
+  }
+
+  function evidenceStatusLabel(status) {
+    const raw = text(status, "");
+    const known = {
+      complete_raw_samples: "raw samples complete",
+      sampled: "sampled pages only",
+      unknown: "unknown; needs review",
+      limited: "limited; more evidence needed",
+      sufficient_for_structural_review: "sufficient for structural review",
+      adequate: "adequate for this review",
+      complete: "complete",
+    };
+    return known[raw] || raw.replace(/_/g, " ");
+  }
+
+  function cycleEditorialGuidance(cycle) {
+    const latest = latestVersion(cycle) || {};
+    const items = Array.isArray(cycle && cycle.editorial_guidance) ? cycle.editorial_guidance : latest.editorial_guidance;
+    return Array.isArray(items) ? items : [];
+  }
+
+  function cycleEditorialReview(cycle) {
+    const latest = latestVersion(cycle) || {};
+    const review = (cycle && cycle.editorial_review) || latest.editorial_review;
+    return review && typeof review === "object" ? review : {};
+  }
+
+  function cycleRevisionDelta(cycle) {
+    const latest = latestVersion(cycle) || {};
+    const delta = (cycle && cycle.revision_delta) || latest.revision_delta;
+    return delta && typeof delta === "object" ? delta : {};
+  }
+
+  function reviewQuestionItems(review) {
+    const direct = Array.isArray(review.questions) ? review.questions : [];
+    const pageReviews = Array.isArray(review.page_reviews) ? review.page_reviews : [];
+    return [
+      ...direct,
+      ...pageReviews.flatMap((page) => Array.isArray(page.questions) ? page.questions : []),
+    ];
+  }
+
+  function renderEditorialGuidance(cycle) {
+    const items = uniquePrinciples(cycleEditorialGuidance(cycle));
+    if (!items.length) return null;
+    return el("details", { class: "scan-details growth-guidance" }, [
+      el("summary", { text: `Why this draft · ${items.length} reviewed principle${items.length === 1 ? "" : "s"}` }),
+      el("p", { class: "help-text", text: "Reviewed guidance explains draft rationale. It is not evidence that this page already creates new reader value." }),
+      el("ul", { class: "principle-list" }, items.slice(0, 6).map((item) => el("li", {}, [
+        el("strong", {}, [item.source_url ? sourceLink(item.source_url, text(item.title, "Reviewed source")) : text(item.title, "Reviewed source")]),
+        el("p", { text: text(item.principle, "No principle summary recorded.") }),
+        valueList(item.acceptance_criteria).length ? el("p", { class: "item-meta", text: `Acceptance: ${valueList(item.acceptance_criteria).join("; ")}` }) : null,
+        valueList(item.caveats).length ? el("p", { class: "item-meta", text: `Caveat: ${valueList(item.caveats).join("; ")}` }) : null,
+      ]))),
+    ]);
+  }
+
+  function renderReviewerSignals(cycle) {
+    const review = cycleEditorialReview(cycle);
+    const delta = cycleRevisionDelta(cycle);
+    const adequacy = review.evidence_adequacy && typeof review.evidence_adequacy === "object" ? review.evidence_adequacy : {};
+    const completeness = review.evidence_completeness && typeof review.evidence_completeness === "object" ? review.evidence_completeness : {};
+    const adequacyStatus = text(adequacy.status || review.evidence_adequacy_status, "");
+    const completenessStatus = text(completeness.status || review.evidence_completeness_status, "");
+    const questions = reviewQuestionItems(review);
+    const checks = Array.isArray(review.checks) ? review.checks : [];
+    const unknowns = questions.filter((item) => item && item.answer_status !== "observed");
+    const openChecks = checks.filter((item) => item && item.status !== "observed" && item.status !== "pass" && item.status !== "passed");
+    const status = text(delta.status, "");
+    const signals = [];
+
+    if (adequacyStatus) {
+      signals.push(el("span", { class: `review-signal ${goodReviewStatus(adequacyStatus) ? "good" : "warn"}`, text: `Evidence adequacy: ${evidenceStatusLabel(adequacyStatus)}` }));
+    }
+    if (completenessStatus) {
+      signals.push(el("span", { class: `review-signal ${goodReviewStatus(completenessStatus) ? "good" : "warn"}`, text: `Completeness: ${evidenceStatusLabel(completenessStatus)}` }));
+    }
+    if (unknowns.length) {
+      signals.push(el("span", { class: "review-signal warn", text: `${unknowns.length} review check${unknowns.length === 1 ? "" : "s"} unknown or not observed` }));
+    }
+    if (openChecks.length) {
+      signals.push(el("span", { class: "review-signal warn", text: `${openChecks.length} reviewer check${openChecks.length === 1 ? "" : "s"} still open` }));
+    }
+    if (status) {
+      signals.push(el("span", { class: `review-signal ${status === "changed" ? "good" : "warn"}`, text: `Revision delta: ${status.replace(/_/g, " ")}` }));
+    }
+
+    if (!signals.length && !review.recommended_action && !delta.summary && !adequacy.reason) return null;
+    return el("div", { class: "growth-review-signals" }, [
+      ...signals,
+      status === "unchanged" ? el("p", { class: "inline-alert", text: "The latest draft is reported unchanged. Do not approve it as new reader value without an actual revision." }) : null,
+      status === "unknown" ? el("p", { class: "inline-alert", text: "The backend could not confirm whether this draft changed the baseline. Review the text before approval." }) : null,
+      review.recommended_action ? el("p", { class: "help-text", text: `Reviewer action: ${plainLabel(review.recommended_action)}` }) : null,
+      delta.summary ? el("p", { class: "help-text", text: `Revision check: ${text(delta.summary)}` }) : null,
+      adequacy.reason ? el("p", { class: "help-text", text: text(adequacy.reason) }) : null,
+      el("p", { class: "help-text", text: "Human edits and provenance show review control only; follow-up imports are still needed to observe reader or search impact." }),
+    ]);
+  }
+
   function renderTechnicalCycleDetails(cycle) {
     return el("details", { class: "scan-details" }, [
       el("summary", { text: "Version details" }),
@@ -490,6 +651,8 @@
         el("ol", {}, workerSteps(cycle)),
         el("p", { class: "help-text", text: `Provenance: ${versionProvenance(cycle)}. Rollback scope: ${rollbackScope(cycle)}.` }),
       ]),
+      renderEditorialGuidance(cycle),
+      renderReviewerSignals(cycle),
       el("div", { class: "form-actions" }, [
         el("button", { id: "growth-approve", class: "button button-primary", type: "button", text: "Approve reviewed revision", disabled: !canApproveCycle(cycle), onClick: approveCycle }),
       ]),

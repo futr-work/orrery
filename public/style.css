@@ -1096,6 +1096,71 @@ button.list-item,
   min-height: 44px;
 }
 
+.rationale-details {
+  margin-top: 8px;
+}
+
+.principle-list {
+  display: grid;
+  gap: 10px;
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--secondary);
+}
+
+.principle-list p {
+  margin: 3px 0 0;
+}
+
+.principle-list strong,
+.principle-list a {
+  color: var(--text);
+}
+
+.review-signals,
+.growth-review-signals {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  min-width: 0;
+}
+
+.review-signals .help-text,
+.growth-review-signals .help-text,
+.growth-review-signals .inline-alert {
+  flex: 1 0 100%;
+  margin: 0;
+}
+
+.review-signal {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: #f8fafc;
+  color: var(--secondary);
+  font-size: 12px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.review-signal.good {
+  border-color: rgba(22, 163, 74, 0.35);
+  background: #ecfdf5;
+  color: var(--success);
+}
+
+.review-signal.warn {
+  border-color: rgba(217, 119, 6, 0.35);
+  background: var(--warning-bg);
+  color: #92400e;
+}
+
 .evidence-mini-list {
   display: grid;
   gap: 6px;
@@ -1575,6 +1640,19 @@ dialog::backdrop {
 
 .growth-cycle-panel {
   min-width: 0;
+}
+
+.growth-guidance {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  padding: 0 12px;
+}
+
+.growth-review-signals {
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 
 .growth-two-column {
