@@ -352,6 +352,44 @@ def analysis_summary(pages: list[dict[str, Any]]) -> dict[str, int]:
     return {"pages_evaluated": len(pages), "body_available": sum(1 for body in bodies if body["available"]), "body_unknown": sum(1 for body in bodies if body["unknown"]), "content_evidence_pages": sum(1 for page in pages if isinstance(page.get("content_evidence"), dict))}
 
 
+def internal_link_actions(scan: dict[str, Any], pages: list[dict[str, Any]], brand: str, domain: str) -> list[dict[str, Any]]:
+    graph = scan.get("link_graph") or {}
+    candidates = graph.get("orphan_candidates") or {}
+    if not graph.get("complete") or candidates.get("status") != "known_within_complete_graph":
+        return []
+    eligible = {str(page.get("url") or ""): page for page in pages if investigation_candidate_page(page) and not excluded_route(str(page.get("url") or ""))}
+    stop = BUYER_ROUTE_STOPWORDS | {"compare", "comparison", "best", "quote", "quotes", "the", "with", "from", "your", "our", "and", "for", "what", "how", "example"}
+
+    def topics(page: dict[str, Any]) -> set[str]:
+        text = " ".join(path_tokens(str(page.get("url") or ""))) + " " + remove_brand(str(page.get("title") or ""), brand, domain)
+        return {x for x in re.findall(r"[a-z]+", text.lower()) if len(x) > 2 and x not in stop}
+
+    actions = []
+    for url in sorted(candidates.get("urls") or []):
+        target = eligible.get(url)
+        if not target:
+            continue
+        target_topics = topics(target)
+        matches = [(len(target_topics & topics(page)), source_url, page) for source_url, page in eligible.items() if source_url != url]
+        matches.sort(key=lambda x: (-x[0], x[1]))
+        if not matches or matches[0][0] < 2:
+            continue
+        _overlap, source_url, source = matches[0]
+        shared = sorted(target_topics & topics(source))
+        anchor = clean_text(target.get("title") or " ".join(path_tokens(url)), 100)
+        placement = {"source_url": source_url, "destination_url": url, "suggested_anchor": anchor, "topic_basis": shared, "basis": "shared_captured_path_and_title_terms", "status": "placement_proposal"}
+        actions.append(action_record(stable_id("action", "internal-link", source_url, url),
+            "Connect an isolated page from a relevant existing page",
+            f"{url} has no incoming links within this complete captured graph. The proposed source page shares the captured topic terms {', '.join(shared)}.",
+            f"Review a link from {source_url} to {url}, using an appropriate descriptive anchor such as '{anchor}' in the relevant section. Confirm the reader fit and destination before editing.",
+            "Re-scan and confirm the source anchor, destination response and target inlink. A link observation does not establish ranking or AI citation impact.",
+            [source_url, url], [evidence(source, "internal_link_absent", url), evidence(target, "inlinks", 0)],
+            kind="internal_link", observation_status="supported_graph_observation", placements=[placement]))
+        if len(actions) >= 5:
+            break
+    return actions
+
+
 def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, Any] | None = None) -> dict[str, Any]:
     from knowledge import MAX_PAGE_REVIEWS, knowledge_summary, page_review
 
@@ -378,8 +416,11 @@ def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, A
     actions.extend(raw_content_actions(trusted_pages))
     actions.extend(missing_h1_actions(trusted_pages))
     actions.extend(content_gap_actions(trusted_pages))
+    actions.extend(internal_link_actions(scan, trusted_pages, brand, domain))
     actions.extend(finding_actions(scan, trusted_pages))
     base["analysis"] = analysis_summary(trusted_pages)
+    graph = scan.get("link_graph") or {}
+    base["link_graph"] = {key: graph.get(key) for key in ("status", "complete", "truncated", "orphan_candidates", "stats")} if graph else {"status": "unknown", "complete": False, "reason": "legacy_scan_needs_fresh_link_capture"}
     base["strengths"] = build_strengths(trusted_pages)
     base["investigations"] = build_investigations(trusted_pages, brand, domain)
     base["actions"] = actions[:10]

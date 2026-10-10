@@ -586,6 +586,27 @@ class SiteScannerRegressionTests(unittest.TestCase):
         self.assertTrue(sitescan.path_disallowed("/private/secret", robots.disallow))
         self.assertFalse(sitescan.path_disallowed("/anything-else", robots.disallow))
 
+    def test_repeated_equally_specific_robots_groups_are_merged(self):
+        robots = sitescan.parse_robots(
+            """
+            User-agent: OrreryMVP
+            Disallow: /private
+
+            User-agent: *
+            Disallow: /
+
+            User-agent: OrreryMVP
+            Allow: /private/public
+            Disallow: /tmp
+            """,
+            "https://example.com/robots.txt",
+        )
+
+        self.assertTrue(sitescan.path_disallowed("/private/secret", robots.disallow))
+        self.assertFalse(sitescan.path_disallowed("/private/public", robots.disallow))
+        self.assertTrue(sitescan.path_disallowed("/tmp/file", robots.disallow))
+        self.assertFalse(sitescan.path_disallowed("/wildcard-should-not-win", robots.disallow))
+
 
 class SiteScanFinalRegressionTests(unittest.TestCase):
     def test_compare_scans_skips_fields_absent_from_either_record(self):
@@ -881,3 +902,109 @@ class SiteScannerFullCrawlTests(unittest.TestCase):
         self.assertNotIn("https://example.com/search?trap", urls)
         self.assertNotIn("https://example.com/search?q=trap", [page["url"] for page in result["pages"]])
         self.assertIn("https://example.com/search?q=trap", result["coverage"]["skipped_urls"])
+
+    def test_full_crawl_persists_bounded_link_graph_with_sitemap_orphan_candidate(self):
+        root = "https://example.com/"
+        linked = root + "linked"
+        sitemap_only = root + "sitemap-only"
+        docs = {
+            "https://example.com/robots.txt": html_doc("https://example.com/robots.txt", "Sitemap: https://example.com/sitemap.xml", content_type="text/plain"),
+            "https://example.com/sitemap.xml": html_doc(
+                "https://example.com/sitemap.xml",
+                f"<urlset><url><loc>{root}</loc></url><url><loc>{linked}</loc></url><url><loc>{sitemap_only}</loc></url></urlset>",
+                content_type="application/xml",
+            ),
+            root: html_doc(root, '<title>Home</title><h1>Home</h1><a href="/linked">Helpful linked page</a>'),
+            linked: html_doc(linked, "<title>Linked</title><h1>Linked</h1>"),
+            sitemap_only: html_doc(sitemap_only, "<title>Sitemap only</title><h1>Sitemap only</h1>"),
+        }
+
+        result = sitescan.SiteScanner(fetcher=FakeFetcher(docs)).scan(root, {})
+        graph = result["link_graph"]
+        by_url = {page["url"]: page for page in graph["pages"]}
+
+        self.assertEqual(graph["status"], "complete")
+        self.assertTrue(graph["complete"])
+        self.assertFalse(graph["truncated"])
+        self.assertIn(
+            {"source_url": root, "destination_url": linked, "anchor_text": "Helpful linked page"},
+            graph["edges"],
+        )
+        self.assertEqual(by_url[root]["click_depth"], 0)
+        self.assertEqual(by_url[linked]["inlink_count"], 1)
+        self.assertEqual(by_url[linked]["click_depth"], 1)
+        self.assertEqual(by_url[sitemap_only]["inlink_count"], 0)
+        self.assertTrue(by_url[sitemap_only]["sitemap_discovered"])
+        self.assertEqual(graph["orphan_candidates"]["status"], "known_within_complete_graph")
+        self.assertEqual(graph["orphan_candidates"]["urls"], [sitemap_only])
+
+    def test_progress_updates_keep_link_graph_lightweight_until_terminal_publication(self):
+        root = "https://example.com/"
+        linked = root + "linked"
+        docs = {
+            "https://example.com/robots.txt": html_doc("https://example.com/robots.txt", "Sitemap: https://example.com/sitemap.xml", content_type="text/plain"),
+            "https://example.com/sitemap.xml": html_doc(
+                "https://example.com/sitemap.xml",
+                f"<urlset><url><loc>{root}</loc></url><url><loc>{linked}</loc></url></urlset>",
+                content_type="application/xml",
+            ),
+            root: html_doc(root, '<title>Home</title><h1>Home</h1><a href="/linked">Helpful linked page</a>'),
+            linked: html_doc(linked, "<title>Linked</title><h1>Linked</h1>"),
+        }
+        updates = []
+
+        result = sitescan.SiteScanner(fetcher=FakeFetcher(docs)).scan(root, {}, update=updates.append)
+
+        nonterminal_updates = [item for item in updates if item.get("completed_at") is None]
+        self.assertTrue(nonterminal_updates)
+        self.assertTrue(all(item["link_graph"]["status"] == "unknown" for item in nonterminal_updates))
+        self.assertTrue(all(item["link_graph"]["edge_count"] == 0 for item in nonterminal_updates))
+        self.assertEqual(result["link_graph"]["status"], "complete")
+        self.assertIn(
+            {"source_url": root, "destination_url": linked, "anchor_text": "Helpful linked page"},
+            updates[-1]["link_graph"]["edges"],
+        )
+
+    def test_incomplete_graph_does_not_claim_absolute_orphans(self):
+        root = "https://example.com/"
+        orphan = root + "maybe-orphan"
+        docs = {
+            "https://example.com/robots.txt": html_doc("https://example.com/robots.txt", "Sitemap: https://example.com/sitemap.xml", content_type="text/plain"),
+            "https://example.com/sitemap.xml": html_doc(
+                "https://example.com/sitemap.xml",
+                f"<urlset><url><loc>{root}</loc></url><url><loc>{orphan}</loc></url></urlset>",
+                content_type="application/xml",
+            ),
+            root: html_doc(root, "<title>Home</title><h1>Home</h1>"),
+            orphan: html_doc(orphan, "<title>Maybe orphan</title><h1>Maybe orphan</h1>"),
+        }
+
+        result = sitescan.SiteScanner(fetcher=FakeFetcher(docs)).scan(root, {"crawl_mode": "full", "max_pages": 1})
+        graph = result["link_graph"]
+
+        self.assertEqual(graph["status"], "incomplete")
+        self.assertFalse(graph["complete"])
+        self.assertEqual(graph["orphan_candidates"]["status"], "unknown_due_to_incomplete_graph")
+        self.assertEqual(graph["orphan_candidates"]["urls"], [])
+
+    def test_legacy_public_page_records_do_not_claim_complete_zero_edge_graph(self):
+        root = "https://example.com/"
+        linked = root + "linked"
+        public_pages = [
+            {"url": root, "internal_links": [linked], "internal_link_count": 1, "internal_links_truncated": False},
+            {"url": linked, "internal_links": [], "internal_link_count": 0, "internal_links_truncated": False},
+        ]
+
+        graph = sitescan.build_link_graph(
+            public_pages,
+            root,
+            {"complete": True},
+            {sitescan.url_key(root), sitescan.url_key(linked)},
+        )
+
+        self.assertEqual(graph["status"], "unknown")
+        self.assertFalse(graph["complete"])
+        self.assertEqual(graph["reason"], "link_edges_unavailable")
+        self.assertEqual(graph["edge_count"], 0)
+        self.assertEqual(graph["orphan_candidates"]["status"], "unknown")
+        self.assertEqual(graph["orphan_candidates"]["urls"], [])

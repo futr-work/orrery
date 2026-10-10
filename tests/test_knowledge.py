@@ -77,6 +77,23 @@ class ReviewedKnowledgeTests(unittest.TestCase):
         self.assertTrue(report['page_reviews'])
         self.assertEqual(report['knowledge']['status'], 'active')
 
+    def test_known_isolated_page_gets_a_relevant_source_and_link_placement(self):
+        root = captured('<main><h1>Example</h1><a href="/home-insurance-guide/">Home insurance guide</a></main>', 'https://example.com/')
+        guide = captured('<main><h1>Home insurance guide</h1><p>Compare coverage limits and deductibles using each policy document. Consider the terms and exclusions before making a decision. Keep the documents available so the comparison can be checked.</p></main>', 'https://example.com/home-insurance-guide/')
+        target = captured('<main><h1>Home insurance deductibles</h1><p>Compare deductibles and coverage using verified policy information. The information for each policy needs to be checked independently. Use the documentation to review the terms with an appropriate professional.</p></main>', 'https://example.com/home-insurance-deductibles/')
+        pages = [root, guide, target]
+        graph = sitescan.build_link_graph(pages, root['url'], {'complete': True}, {sitescan.url_key(target['url'])})
+        report = recommendations.build_scan_recommendations({'id': 'graph_scan', 'url': root['url'], 'pages': pages, 'link_graph': graph}, {'domain': 'example.com'})
+        action = next(x for x in report['actions'] if x.get('kind') == 'internal_link')
+        self.assertEqual(action['placements'][0]['source_url'], guide['url'])
+        self.assertEqual(action['placements'][0]['destination_url'], target['url'])
+        self.assertIn('TECH-04', [x['id'] for x in action['principles']])
+
+    def test_incomplete_link_graph_does_not_claim_a_page_is_an_orphan(self):
+        page = captured('<main><h1>Home insurance guide</h1><p>Compare coverage and deductibles.</p></main>')
+        report = recommendations.build_scan_recommendations({'id': 'incomplete', 'url': 'https://example.com/', 'pages': [page], 'link_graph': {'complete': False, 'orphan_candidates': {'status': 'unknown_due_to_incomplete_graph', 'urls': [page['url']]}}}, {'domain': 'example.com'})
+        self.assertFalse(any(x.get('kind') == 'internal_link' for x in report['actions']))
+
 
 if __name__ == '__main__':
     unittest.main()

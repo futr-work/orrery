@@ -25,6 +25,7 @@ HARD_MAX_REQUESTS = 200_000
 HARD_MAX_SECONDS = 86_400
 MAX_FRONTIER_URLS = 250_000
 MAX_LINKS_PER_PAGE = 5_000
+MAX_LINK_GRAPH_EDGES = 20_000
 MAX_XML_CHARS = 50 * 1024 * 1024
 MAX_HTML_CHARS = 2 * 1024 * 1024
 HTML_FETCH_MAX_BYTES = 2 * 1024 * 1024
@@ -468,16 +469,22 @@ class PageHTMLParser(HTMLParser):
         self.meta: dict[str, str] = {}
         self.links: list[dict[str, str]] = []
         self.anchors: list[str] = []
+        self.anchor_records: list[dict[str, str]] = []
         self.h1: list[str] = []
         self.h2: list[str] = []
         self.scripts: list[str] = []
         self._capture: str | None = None
         self._script_type = ""
         self._buffer: list[str] = []
+        self._anchor_href = ""
+        self._anchor_depth = 0
+        self._anchor_buffer: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr = {key.lower(): (value or "") for key, value in attrs}
         lower = tag.lower()
+        if self._anchor_href and lower not in CONTENT_VOID_TAGS:
+            self._anchor_depth += 1
         if lower == "title":
             self._capture = "title"
             self._buffer = []
@@ -497,14 +504,34 @@ class PageHTMLParser(HTMLParser):
         elif lower == "link":
             self.links.append({"rel": attr.get("rel", ""), "href": attr.get("href", "")})
         elif lower == "a" and attr.get("href"):
-            self.anchors.append(attr["href"])
+            href = attr["href"]
+            self.anchors.append(href)
+            if not self._anchor_href:
+                self._anchor_href = href
+                self._anchor_depth = 1
+                self._anchor_buffer = []
 
     def handle_data(self, data: str) -> None:
+        if self._anchor_href:
+            self._anchor_buffer.append(data)
         if self._capture:
             self._buffer.append(data)
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
+        if self._anchor_href and lower not in CONTENT_VOID_TAGS:
+            if lower == "a" and self._anchor_depth <= 1:
+                self.anchor_records.append(
+                    {
+                        "href": self._anchor_href,
+                        "anchor_text": short_words(" ".join(self._anchor_buffer), 12),
+                    }
+                )
+                self._anchor_href = ""
+                self._anchor_depth = 0
+                self._anchor_buffer = []
+            else:
+                self._anchor_depth = max(1, self._anchor_depth - 1)
         if not self._capture:
             return
         if lower == self._capture or (lower == "script" and self._capture == "script"):
@@ -628,16 +655,35 @@ def extract_link_data(
     allowed_ports: set[int],
     anchors: list[str] | None = None,
 ) -> tuple[list[str], list[str], bool]:
+    links, excluded, truncated, _edges = extract_link_evidence(
+        raw_html,
+        base_url,
+        allowed_hosts,
+        allowed_ports,
+        [{"href": href, "anchor_text": ""} for href in anchors] if anchors is not None else None,
+    )
+    return links, excluded, truncated
+
+
+def extract_link_evidence(
+    raw_html: str,
+    base_url: str,
+    allowed_hosts: set[str],
+    allowed_ports: set[int],
+    anchors: list[dict[str, str]] | None = None,
+) -> tuple[list[str], list[str], bool, list[dict[str, str]]]:
     links: list[str] = []
     excluded: list[str] = []
+    edges: list[dict[str, str]] = []
     seen: set[str] = set()
     seen_excluded: set[str] = set()
     truncated = False
-    hrefs = anchors if anchors is not None else [
-        html.unescape(match.group(1)).strip()
-        for match in re.finditer(r"""(?is)<a\b[^>]*\bhref=["']([^"']+)["']""", raw_html[:MAX_HTML_CHARS])
+    link_records = anchors if anchors is not None else [
+        {"href": html.unescape(match.group(1)).strip(), "anchor_text": short_words(strip_html(match.group(2)), 12)}
+        for match in re.finditer(r"""(?is)<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>(.*?)</a>""", raw_html[:MAX_HTML_CHARS])
     ]
-    for href in hrefs:
+    for record in link_records:
+        href = record.get("href", "")
         normalized = normalize_candidate_url(href, base_url, allowed_hosts, allowed_ports)
         if normalized:
             original_url = normalize_excluded_url(href, base_url, allowed_hosts, allowed_ports)
@@ -650,13 +696,20 @@ def extract_link_data(
                     truncated = True
                     continue
                 links.append(normalized)
+                edges.append(
+                    {
+                        "source_url": base_url,
+                        "destination_url": normalized,
+                        "anchor_text": short_words(record.get("anchor_text", ""), 12),
+                    }
+                )
                 seen.add(normalized)
             continue
         excluded_url = normalize_excluded_url(href, base_url, allowed_hosts, allowed_ports)
         if excluded_url and excluded_url not in seen_excluded:
             excluded.append(excluded_url)
             seen_excluded.add(excluded_url)
-    return links, excluded, truncated
+    return links, excluded, truncated, edges
 
 
 def extract_links(
@@ -812,6 +865,8 @@ def select_robots_rules(groups: list[RobotsGroup], user_agent: str) -> list[tupl
         if specificity > best_specificity:
             best_specificity = specificity
             selected = list(group.rules)
+        elif specificity == best_specificity and specificity >= 0:
+            selected.extend(group.rules)
     return selected if best_specificity >= 0 else []
 
 
@@ -879,6 +934,7 @@ class SiteScanner:
         blocked_urls: list[str] = []
         skipped_urls: list[str] = []
         sitemap_seen: set[str] = set()
+        sitemap_discovered_keys: set[str] = set()
         discovery_limited = False
         sitemap_parse_failed = False
         stopping_reason: str | None = None
@@ -895,9 +951,11 @@ class SiteScanner:
             if value and value not in items:
                 items.append(value)
 
-        def add_frontier(candidate: str) -> bool:
+        def add_frontier(candidate: str, source: str = "link") -> bool:
             nonlocal discovery_limited
             key = url_key(candidate)
+            if key and source == "sitemap":
+                sitemap_discovered_keys.add(key)
             if not key or key in discovered_keys:
                 return False
             if len(discovered_keys) >= MAX_FRONTIER_URLS:
@@ -957,6 +1015,7 @@ class SiteScanner:
                 if len(pages) != 1 and len(pages) - last_publish_pages < 25 and current_elapsed - last_publish_elapsed < 2.0:
                     return
             public_pages = public_page_records(pages)
+            current_coverage = coverage()
             result.update(
                 {
                     "status": status,
@@ -965,7 +1024,8 @@ class SiteScanner:
                     "pages": public_pages,
                     "resources": list(resources),
                     "warnings": list(warnings),
-                    "coverage": coverage(),
+                    "coverage": current_coverage,
+                    "link_graph": unknown_link_graph("scan_in_progress"),
                     "project_hint": infer_project_hint(start_url, pages),
                     "roles": roles_for_scan(status, pages),
                 }
@@ -1016,7 +1076,7 @@ class SiteScanner:
                     lambda request_url: admit_request(request_url, robots),
                     allowed_hosts,
                     allowed_ports,
-                    add_frontier,
+                    lambda candidate: add_frontier(candidate, "sitemap"),
                     resources,
                     warnings,
                     sitemap_seen,
@@ -1140,6 +1200,7 @@ class SiteScanner:
         findings = build_findings(pages, warnings)
         buyer_questions = build_buyer_questions(pages, result["url"])
         public_pages = public_page_records(pages)
+        final_coverage = coverage()
         result.update(
             {
                 "status": status,
@@ -1152,12 +1213,14 @@ class SiteScanner:
                 "resources": resources,
                 "roles": roles_for_scan(status, pages),
                 "warnings": warnings,
-                "coverage": coverage(),
+                "coverage": final_coverage,
+                "link_graph": build_link_graph(pages, start_url, final_coverage, sitemap_discovered_keys),
                 "stopping_reason": stopping_reason,
                 "project_hint": infer_project_hint(start_url, pages),
             }
         )
-        publish(force=True)
+        if update is not None:
+            update(dict(result))
         return result
 
     def empty_result(self, url: str, crawl_mode: str, max_pages: int | None, max_requests: int, max_seconds: int) -> dict[str, Any]:
@@ -1195,6 +1258,7 @@ class SiteScanner:
             "resources": [],
             "roles": roles_for_scan("queued"),
             "warnings": [],
+            "link_graph": unknown_link_graph(),
             "stopping_reason": None,
             "error": None,
             "changes": None,
@@ -1317,7 +1381,10 @@ def page_from_document(
             break
     canonical = canonical_observation(canonical_raw, final_url) if canonical_raw else ""
     types, jsonld_errors = schema_types_from_scripts(parsed.scripts)
-    links, excluded_links, links_truncated = extract_link_data(raw_html, final_url, allowed_hosts, allowed_ports or {80, 443}, parsed.anchors)
+    anchor_records = list(parsed.anchor_records)
+    recorded_hrefs = {record.get("href", "") for record in anchor_records}
+    anchor_records.extend({"href": href, "anchor_text": ""} for href in parsed.anchors if href not in recorded_hrefs)
+    links, excluded_links, links_truncated, link_edges = extract_link_evidence(raw_html, final_url, allowed_hosts, allowed_ports or {80, 443}, anchor_records)
     return {
         "id": f"page_{index:03d}",
         "url": final_url,
@@ -1338,6 +1405,7 @@ def page_from_document(
         "internal_links": links,
         "internal_link_count": len(links),
         "internal_links_truncated": links_truncated,
+        "_internal_link_edges": link_edges,
         "_excluded_links": excluded_links,
         "content_type": str(document.get("content_type") or ""),
         "raw_html_only": True,
@@ -1348,13 +1416,150 @@ def page_from_document(
 def public_page_records(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     public_pages: list[dict[str, Any]] = []
     for page in pages:
-        record = {key: value for key, value in page.items() if key not in {"_raw_html", "_excluded_links"}}
+        record = {key: value for key, value in page.items() if key not in {"_raw_html", "_excluded_links", "_internal_link_edges"}}
         links = list(record.get("internal_links") or [])
         record["internal_link_count"] = int(record.get("internal_link_count") or len(links))
         record["internal_links_truncated"] = bool(record.get("internal_links_truncated") or len(links) > 100)
         record["internal_links"] = links[:100]
         public_pages.append(record)
     return public_pages
+
+
+def unknown_link_graph(reason: str = "legacy_or_not_built") -> dict[str, Any]:
+    return {
+        "status": "unknown",
+        "complete": False,
+        "truncated": False,
+        "reason": reason,
+        "edge_limit": MAX_LINK_GRAPH_EDGES,
+        "edge_count": 0,
+        "edge_total_count": 0,
+        "edges": [],
+        "pages": [],
+        "orphan_candidates": {"status": "unknown", "urls": []},
+        "stats": {
+            "page_count": 0,
+            "crawled_page_count": 0,
+            "edge_count": 0,
+            "edge_total_count": 0,
+            "sitemap_discovered_count": 0,
+            "orphan_candidate_count": 0,
+            "unreachable_count": 0,
+            "max_click_depth": None,
+        },
+    }
+
+
+def build_link_graph(
+    pages: list[dict[str, Any]],
+    start_url: str,
+    coverage: dict[str, Any],
+    sitemap_discovered_keys: set[str],
+) -> dict[str, Any]:
+    if not pages:
+        return unknown_link_graph("no_crawled_pages")
+    if not all("_internal_link_edges" in page for page in pages):
+        return unknown_link_graph("link_edges_unavailable")
+
+    page_keys = {url_key(str(page.get("url") or "")): str(page.get("url") or "") for page in pages}
+    page_keys = {key: value for key, value in page_keys.items() if key and value}
+    inlinks: dict[str, set[str]] = {key: set() for key in page_keys}
+    adjacency: dict[str, set[str]] = {key: set() for key in page_keys}
+    retained_edges: list[dict[str, str]] = []
+    total_edges = 0
+    edges_truncated = False
+    link_discovery_truncated = any(bool(page.get("internal_links_truncated")) for page in pages)
+
+    for page in pages:
+        source_url = str(page.get("url") or "")
+        source_key = url_key(source_url)
+        if not source_key:
+            continue
+        for edge in page.get("_internal_link_edges") or []:
+            destination_url = str(edge.get("destination_url") or "")
+            destination_key = url_key(destination_url)
+            if not destination_key:
+                continue
+            total_edges += 1
+            if len(retained_edges) < MAX_LINK_GRAPH_EDGES:
+                retained_edges.append(
+                    {
+                        "source_url": source_url,
+                        "destination_url": destination_url,
+                        "anchor_text": short_words(str(edge.get("anchor_text") or ""), 12),
+                    }
+                )
+            else:
+                edges_truncated = True
+            if destination_key in page_keys:
+                inlinks[destination_key].add(source_key)
+                adjacency.setdefault(source_key, set()).add(destination_key)
+
+    depths: dict[str, int] = {}
+    start_key = url_key(start_url)
+    if start_key in page_keys:
+        queue: deque[str] = deque([start_key])
+        depths[start_key] = 0
+        while queue:
+            current = queue.popleft()
+            for destination in sorted(adjacency.get(current, set()), key=lambda key: page_keys.get(key, key)):
+                if destination not in depths:
+                    depths[destination] = depths[current] + 1
+                    queue.append(destination)
+
+    graph_complete = bool(coverage.get("complete")) and not link_discovery_truncated and not edges_truncated
+    graph_status = "complete" if graph_complete else "incomplete"
+    inlinks_truncated = link_discovery_truncated
+    graph_pages: list[dict[str, Any]] = []
+    orphan_urls: list[str] = []
+
+    for page in pages:
+        page_url = str(page.get("url") or "")
+        key = url_key(page_url)
+        sitemap_discovered = key in sitemap_discovered_keys
+        inlink_count = len(inlinks.get(key, set()))
+        click_depth = depths.get(key)
+        page_summary = {
+            "url": page_url,
+            "crawled": True,
+            "sitemap_discovered": sitemap_discovered,
+            "inlink_count": inlink_count,
+            "outlink_count": int(page.get("internal_link_count") or 0),
+            "click_depth": click_depth,
+            "inlinks_truncated": inlinks_truncated,
+            "outlinks_truncated": bool(page.get("internal_links_truncated")),
+        }
+        graph_pages.append(page_summary)
+        if graph_complete and sitemap_discovered and page_url != start_url and inlink_count == 0:
+            orphan_urls.append(page_url)
+
+    reachable_depths = [page["click_depth"] for page in graph_pages if page["click_depth"] is not None]
+    orphan_status = "known_within_complete_graph" if graph_complete else "unknown_due_to_incomplete_graph"
+    return {
+        "status": graph_status,
+        "complete": graph_complete,
+        "truncated": link_discovery_truncated or edges_truncated,
+        "reason": None if graph_complete else "coverage_or_link_discovery_incomplete",
+        "edge_limit": MAX_LINK_GRAPH_EDGES,
+        "edge_count": len(retained_edges),
+        "edge_total_count": total_edges,
+        "edges": retained_edges,
+        "pages": graph_pages,
+        "orphan_candidates": {
+            "status": orphan_status,
+            "urls": orphan_urls if graph_complete else [],
+        },
+        "stats": {
+            "page_count": len(graph_pages),
+            "crawled_page_count": len(graph_pages),
+            "edge_count": len(retained_edges),
+            "edge_total_count": total_edges,
+            "sitemap_discovered_count": sum(1 for page in graph_pages if page["sitemap_discovered"]),
+            "orphan_candidate_count": len(orphan_urls) if graph_complete else 0,
+            "unreachable_count": sum(1 for page in graph_pages if page["click_depth"] is None),
+            "max_click_depth": max(reachable_depths) if reachable_depths else None,
+        },
+    }
 
 
 def clean_token(value: str) -> str:
@@ -1647,6 +1852,7 @@ def build_buyer_questions(pages: list[dict[str, Any]], start_url: str) -> list[d
         "created_at": "",
         "pages": public_page_records(pages),
         "findings": [],
+        "link_graph": unknown_link_graph("not_available_during_question_generation"),
     }
     hint = infer_project_hint(start_url, pages)
     project = {"domain": hint.get("domain", ""), "brand": hint.get("brand", "")}
