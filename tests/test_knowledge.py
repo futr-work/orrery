@@ -35,6 +35,10 @@ class ReviewedKnowledgeTests(unittest.TestCase):
         cards[0]['acceptance_criteria'].clear()
         self.assertTrue(knowledge.principles_for('TECH-02')[0]['acceptance_criteria'])
 
+    def test_metadata_only_revision_uses_technical_guidance_instead_of_blog_creation(self):
+        cards = knowledge.guidance_for_action({'kind': 'metadata_review', 'suggested_guidance_ids': ['CONTENT-03', 'AEO-07']})
+        self.assertEqual([x['id'] for x in cards], ['TECH-02', 'TECH-03'])
+
     def test_missing_catalog_is_unknown_and_does_not_invent_guidance(self):
         knowledge._load_catalog.cache_clear()
         try:

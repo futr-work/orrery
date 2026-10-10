@@ -278,6 +278,168 @@ class GrowthTests(unittest.TestCase):
         self.assertEqual(cycle["versions"][-1]["model_refs"][0]["id"], "e1")
         self.assertIn("\n\n", cycle["versions"][-1]["text"])
 
+    def test_nvidia_numeric_claims_are_unit_scoped_to_cited_evidence(self):
+        scan, created = self.store.create_site_scan({"url": f"https://{QUOTE_DOMAIN}/", "client_request_id": "numeric-claims", "crawl_mode": "full"})
+        self.assertTrue(created)
+        numeric_page = page(
+            f"https://{QUOTE_DOMAIN}/deductibles/",
+            "Deductible guide",
+            body="Quoted deductible examples include $1,000 and a 10% deposit for comparison only.",
+        )
+        self.store.update_site_scan(scan["id"], {"status": "completed", "pages": [numeric_page], "progress": {"pages_scanned": 1, "requests": 1, "elapsed_seconds": 1}})
+
+        supported = growth.GrowthService(
+            self.store,
+            FakeNvidia(json.dumps({
+                "revised_text": "Compare deductibles using the cited $1000 example and 10% deposit.",
+                "evidence_refs": [{"id": "e5", "supporting_quote": "Quoted deductible examples include $1,000 and a 10% deposit for comparison only."}],
+            })),
+        ).create_draft(self.project["id"], {"mode": "nvidia", "page_url": numeric_page["url"], "client_request_id": "numeric-supported"})
+        self.assertEqual(supported["status"], "draft_requires_human_review")
+
+        unsupported_substring = growth.GrowthService(
+            self.store,
+            FakeNvidia(json.dumps({
+                "revised_text": "Compare a 10 dollar deductible before choosing.",
+                "evidence_refs": [{"id": "e5", "supporting_quote": "Quoted deductible examples include $1,000 and a 10% deposit for comparison only."}],
+            })),
+        ).create_draft(self.project["id"], {"mode": "nvidia", "page_url": numeric_page["url"], "client_request_id": "numeric-substring"})
+        self.assertEqual(unsupported_substring["status"], "draft_held")
+        self.assertIn("unsupported numerical", unsupported_substring["safe_error_reason"])
+
+    def test_nvidia_numeric_claims_preserve_sign_and_large_integer_integrity(self):
+        scan, created = self.store.create_site_scan({"url": f"https://{QUOTE_DOMAIN}/", "client_request_id": "numeric-integrity", "crawl_mode": "full"})
+        self.assertTrue(created)
+        signed_page = page(
+            f"https://{QUOTE_DOMAIN}/signed-adjustments/",
+            "Signed adjustments",
+            body="Adjustment evidence includes -$10.00 for a signed credit example.",
+        )
+        unsigned_page = page(
+            f"https://{QUOTE_DOMAIN}/unsigned-adjustments/",
+            "Unsigned adjustments",
+            body="Adjustment evidence includes $10.00 for an unsigned fee example.",
+        )
+        large_page = page(
+            f"https://{QUOTE_DOMAIN}/large-numbers/",
+            "Large numbers",
+            body="Large control number 123456789012345678901234567890123456 is cited only for token checks.",
+        )
+        self.store.update_site_scan(scan["id"], {"status": "completed", "pages": [signed_page, unsigned_page, large_page], "progress": {"pages_scanned": 3, "requests": 3, "elapsed_seconds": 1}})
+
+        supported_signed = growth.GrowthService(
+            self.store,
+            FakeNvidia(json.dumps({
+                "revised_text": "Use the cited $-10 adjustment only as an example.",
+                "evidence_refs": [{"id": "e5", "supporting_quote": "Adjustment evidence includes -$10.00 for a signed credit example."}],
+            })),
+        ).create_draft(self.project["id"], {"mode": "nvidia", "page_url": signed_page["url"], "client_request_id": "signed-supported"})
+        self.assertEqual(supported_signed["status"], "draft_requires_human_review")
+
+        sign_mismatch = growth.GrowthService(
+            self.store,
+            FakeNvidia(json.dumps({
+                "revised_text": "Use -$10.00 as the adjustment.",
+                "evidence_refs": [{"id": "e5", "supporting_quote": "Adjustment evidence includes $10.00 for an unsigned fee example."}],
+            })),
+        ).create_draft(self.project["id"], {"mode": "nvidia", "page_url": unsigned_page["url"], "client_request_id": "signed-mismatch"})
+        self.assertEqual(sign_mismatch["status"], "draft_held")
+        self.assertIn("unsupported numerical", sign_mismatch["safe_error_reason"])
+
+        large_mismatch = growth.GrowthService(
+            self.store,
+            FakeNvidia(json.dumps({
+                "revised_text": "Large control number 123456789012345678901234567890123457 should be checked.",
+                "evidence_refs": [{"id": "e5", "supporting_quote": "Large control number 123456789012345678901234567890123456 is cited only for token checks."}],
+            })),
+        ).create_draft(self.project["id"], {"mode": "nvidia", "page_url": large_page["url"], "client_request_id": "large-mismatch"})
+        self.assertEqual(large_mismatch["status"], "draft_held")
+        self.assertIn("unsupported numerical", large_mismatch["safe_error_reason"])
+
+    def test_nvidia_unchanged_reader_facing_draft_is_held_and_manual_packet_is_not_delta_gain(self):
+        scan, created = self.store.create_site_scan({"url": f"https://{QUOTE_DOMAIN}/", "client_request_id": "unchanged-delta", "crawl_mode": "full"})
+        self.assertTrue(created)
+        unchanged_page = page(
+            f"https://{QUOTE_DOMAIN}/guide/",
+            "Comparison guide",
+            body="Match policy forms and deductible terms before comparing premiums from different providers.",
+        )
+        self.store.update_site_scan(scan["id"], {"status": "completed", "pages": [unchanged_page], "progress": {"pages_scanned": 1, "requests": 1, "elapsed_seconds": 1}})
+
+        unchanged_model = growth.GrowthService(
+            self.store,
+            FakeNvidia(json.dumps({
+                "revised_text": "Match policy forms and deductible terms before comparing premiums from different providers.",
+                "evidence_refs": [{"id": "e5", "supporting_quote": "Match policy forms and deductible terms before comparing premiums from different providers."}],
+            })),
+        ).create_draft(self.project["id"], {"mode": "nvidia", "page_url": unchanged_page["url"], "client_request_id": "unchanged-model"})
+        self.assertEqual(unchanged_model["status"], "draft_held")
+        self.assertIn("did not change", unchanged_model["safe_error_reason"])
+
+        manual = self.service.create_draft(self.project["id"], {"mode": "manual", "page_url": unchanged_page["url"], "client_request_id": "manual-delta"})
+        version = manual["versions"][-1]
+        self.assertEqual(version["provenance_status"], "provenance_checked")
+        self.assertEqual(version["revision_delta"]["status"], "unknown")
+        self.assertIn("packet", version["revision_delta"]["summary"])
+        self.assertEqual(manual["writer_response"]["claims_status"], "manual_packet_not_reader_facing")
+        approved = self.service.approve(self.project["id"], manual["id"], {"expected_hash": version["hash"], "expected_version": version["version"], "reviewer": "tester"})
+        approved_delta = approved["versions"][-1]["revision_delta"]
+        self.assertEqual(approved_delta["status"], "unknown")
+        self.assertTrue(approved_delta["reviewed_by_human"])
+        self.assertIn("does not prove", approved_delta["summary"])
+
+    def test_editorial_guidance_is_wired_into_opportunity_cycle_prompt_and_export(self):
+        card = {
+            "id": "CONTENT-02",
+            "title": "Avoid no-op rewrites",
+            "source_url": "https://example.test/backlinko",
+            "principle": "Change only when the reader-facing page improves.",
+            "acceptance_criteria": ["Draft includes a specific reader benefit."],
+            "caveats": ["Do not dress source excerpts as improvements."],
+            "authors": ["Backlinko"],
+            "updated_at": "2026-10-10T00:00:00Z",
+        }
+
+        def guidance_for_action(action):
+            self.assertIn("suggested_guidance_ids", action)
+            return [card]
+
+        def page_review(page_data, action=None):
+            return {
+                "evidence_adequacy": "partial",
+                "editable_questions": ["What intent does this page satisfy?"],
+                "intent_hypotheses": ["The reader wants comparison criteria."],
+            }
+
+        previous_guidance = growth.guidance_for_action
+        previous_review = growth.page_review
+        growth.guidance_for_action = guidance_for_action
+        growth.page_review = page_review
+        try:
+            scan, created = self.store.create_site_scan({"url": f"https://{QUOTE_DOMAIN}/", "client_request_id": "guidance-scan", "crawl_mode": "full"})
+            self.assertTrue(created)
+            guided_page = page(f"https://{QUOTE_DOMAIN}/guide/", "Comparison guide")
+            self.store.update_site_scan(scan["id"], {"status": "completed", "pages": [guided_page], "progress": {"pages_scanned": 1, "requests": 1, "elapsed_seconds": 1}})
+            overview = self.service.overview(self.project["id"])
+            opportunity = next(item for item in overview["opportunities"] if item["page_url"] == guided_page["url"])
+            self.assertEqual(opportunity["editorial_guidance"][0]["id"], "CONTENT-02")
+            self.assertEqual(opportunity["editorial_review"]["evidence_adequacy"], "partial")
+
+            provider = FakeNvidia(json.dumps({
+                "revised_text": "Use comparison criteria that help readers verify providers before requesting quotes.",
+                "evidence_refs": [{"id": "e5", "supporting_quote": "Compare options before requesting quotes."}],
+            }))
+            guided = growth.GrowthService(self.store, provider).create_draft(
+                self.project["id"],
+                {"mode": "nvidia", "page_url": guided_page["url"], "client_request_id": "guided-native"},
+            )
+            self.assertEqual(guided["frozen_evidence"]["editorial_guidance"][0]["id"], "CONTENT-02")
+            self.assertIn("CONTENT-02", provider.calls[0]["evidence"])
+            self.assertIn("CONTENT-02", self.service.export_markdown(guided))
+        finally:
+            growth.guidance_for_action = previous_guidance
+            growth.page_review = previous_review
+
 
     def test_version_sequence_retains_original_and_marks_human_revisions(self):
         self.seed_scan()

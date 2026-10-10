@@ -69,6 +69,8 @@ def principles_for(*ids: str) -> list[dict[str, Any]]:
 
 
 def guidance_for_action(action: dict[str, Any]) -> list[dict[str, Any]]:
+    if action.get('kind') == 'metadata_review' or action.get('action_type') == 'metadata_review':
+        return principles_for('TECH-02', 'TECH-03')
     requested = action.get('suggested_guidance_ids')
     if isinstance(requested, list):
         selected = principles_for(*(x for x in requested[:6] if isinstance(x, str)))
