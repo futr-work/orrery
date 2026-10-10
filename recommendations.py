@@ -136,8 +136,11 @@ def stable_id(prefix: str, *parts: str) -> str:
 
 
 def action_record(action_id: str, title: str, reason: str, proposed_action: str, verification_plan: str, affected_urls: list[str], evidence_items: list[dict[str, str]], **extra: Any) -> dict[str, Any]:
+    from knowledge import guidance_for_action
+
     record: dict[str, Any] = {"id": action_id, "title": title, "reason": reason, "proposed_action": proposed_action, "verification_plan": verification_plan, "affected_urls": affected_urls, "evidence": evidence_items[:8], "impact_status": "unmeasured", "observation_status": "verified_observation"}
     record.update(extra)
+    record["principles"] = guidance_for_action(record)
     return record
 
 
@@ -324,6 +327,8 @@ def build_strengths(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def build_investigations(pages: list[dict[str, Any]], brand: str, domain: str) -> list[dict[str, Any]]:
+    from knowledge import principles_for
+
     seen_questions: set[str] = set()
     scored: list[tuple[int, dict[str, Any]]] = []
     for page in sorted(pages, key=lambda page: (url_path(str(page.get("url") or "")).startswith(("/blog/", "/read/")), buyer_route_priority(page))):
@@ -335,6 +340,7 @@ def build_investigations(pages: list[dict[str, Any]], brand: str, domain: str) -
         if not question or question.lower() in seen_questions or CLAIM_RE.search(question):
             continue
         item = {"id": stable_id("investigation", question, str(page.get("url") or "")), "question": question, "title": title_from_topic(topic), "reason": "Untested visibility investigation inferred from the saved route/category path, not from measured AI visibility or copied page headings.", "target_url": str(page.get("url") or ""), "topic_basis": basis, "impact_status": "unmeasured", "observation_status": "untested_visibility_test", "evidence": [evidence(page, "url", page.get("url"))]}
+        item["principles"] = principles_for("AEO-05", "AEO-01")
         scored.append((10 + (20 if COMPARISON_RE.search(topic) else 0), item))
         seen_questions.add(question.lower())
     scored.sort(key=lambda pair: pair[1]["title"].lower())
@@ -347,6 +353,8 @@ def analysis_summary(pages: list[dict[str, Any]]) -> dict[str, int]:
 
 
 def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, Any] | None = None) -> dict[str, Any]:
+    from knowledge import MAX_PAGE_REVIEWS, knowledge_summary, page_review
+
     scan = scan or {}
     project = project or {}
     scan_url = str(scan.get("url") or project.get("domain") or "")
@@ -357,6 +365,7 @@ def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, A
     raw_pages = [page for page in (scan.get("pages") or []) if isinstance(page, dict)]
     trusted_pages = [page for page in raw_pages if same_project_page(page, domain)] if domain else raw_pages
     base: dict[str, Any] = {"project_id": str(project.get("id") or scan.get("project_id") or ""), "domain": domain, "status": "scan_needed", "source_scan_id": source_scan_id, "source_scan_at": source_scan_at, "evidence_mode": "public-html", "analysis": {"pages_evaluated": 0, "body_available": 0, "body_unknown": 0, "content_evidence_pages": 0}, "strengths": [], "investigations": [], "actions": []}
+    base.update({"knowledge": knowledge_summary(), "page_reviews": [], "page_review_scope": {"limit": MAX_PAGE_REVIEWS, "total": len(trusted_pages), "truncated": len(trusted_pages) > MAX_PAGE_REVIEWS}})
     if not raw_pages:
         base["status"] = "no_evidence" if source_scan_id else "scan_needed"
         return base
@@ -374,5 +383,8 @@ def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, A
     base["strengths"] = build_strengths(trusted_pages)
     base["investigations"] = build_investigations(trusted_pages, brand, domain)
     base["actions"] = actions[:10]
+    relevant = {url for action in base["actions"] for url in action.get("affected_urls", [])}
+    ordered = sorted(trusted_pages, key=lambda page: (str(page.get("url") or "") not in relevant, buyer_route_priority(page)))
+    base["page_reviews"] = [page_review(page, next((item for item in base["actions"] if page.get("url") in item.get("affected_urls", [])), None)) for page in ordered[:MAX_PAGE_REVIEWS]]
     base["status"] = "ready" if base["investigations"] or base["actions"] or base["strengths"] else "no_evidence"
     return base

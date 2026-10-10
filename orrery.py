@@ -977,6 +977,11 @@ class Handler(BaseHTTPRequestHandler):
         return payload
 
     def route_get(self, path: str, parsed: urllib.parse.ParseResult) -> None:
+        if path == "/api/knowledge":
+            from knowledge import knowledge_summary, principles_for
+
+            self.json_response({**knowledge_summary(), "principles": principles_for()})
+            return
         if path == "/api/ui-version":
             self.json_response({"version": ui_version()})
             return
@@ -984,6 +989,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response({"ok": True})
             return
         if path == "/api/bootstrap":
+            from knowledge import knowledge_summary
+
             self.json_response(
                 {
                     "csrf_token": self.server.csrf_token,
@@ -997,6 +1004,7 @@ class Handler(BaseHTTPRequestHandler):
                         "site_scan_available": True,
                         "recommendations_available": True,
                         "growth_available": True,
+                        "reviewed_guidance_available": knowledge_summary()["status"] == "active",
                         "live_unavailable_reason": None if self.server.config.openai_configured() else "openai_key_missing",
                         "nvidia_configured": self.server.config.nvidia_configured(),
                         "nvidia_available": self.server.config.nvidia_configured(),
@@ -1302,10 +1310,18 @@ def render_site_scan_markdown(scan: dict[str, Any]) -> str:
             lines.append("- Evidence: " + evidence["url"] + "; " + evidence["field"] + " = " + str(evidence.get("observed", "")))
     advice = scan.get("recommendations") or scan_with_recommendations(scan)["recommendations"]
     lines.extend(["", "## Recommended changes", "", "Proposals from captured public HTML; effect on indexing and AI citations is unmeasured."])
+    if advice.get("knowledge", {}).get("status") == "active":
+        lines.append("Reviewed editorial guidance: " + str(advice["knowledge"]["reviewed_sources"]) + " source principles; version " + advice["knowledge"]["version"] + ". These principles are rationale, not customer-page evidence.")
     for action in advice.get("actions", []):
         lines.extend(["", "### " + action["title"], "- Observation: " + action.get("reason", ""), "- Change: " + action.get("proposed_action", ""), "- Verify: " + action.get("verification_plan", "")])
         for item in action.get("evidence", []):
             lines.append("- Evidence: " + item.get("url", "") + "; " + item.get("field", "") + " = " + str(item.get("observed", "")))
+        for principle in action.get("principles", []):
+            lines.append("- Guidance: [" + principle["title"] + "](" + principle["source_url"] + ") (" + principle["id"] + ")")
+    if advice.get("page_reviews"):
+        lines.extend(["", "## Buyer passage review", ""])
+        for review in advice["page_reviews"]:
+            lines.extend(["- Page: " + review["url"], "  Evidence completeness: " + review["evidence_completeness"]["status"], "  Evidence adequacy: " + review["evidence_adequacy"]["status"] + "; " + review["evidence_adequacy"]["reason"]])
     lines.extend(["", "## Untested buyer visibility questions"])
     for item in advice.get("investigations", []):
         lines.append("- " + item["question"])
