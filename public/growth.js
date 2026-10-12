@@ -1279,10 +1279,22 @@
   }
 
   function replaceWorkerBrief(brief) {
+    const focused = document.activeElement;
+    let focusTarget = null;
+    if (els.workerBriefPanel?.contains(focused)) {
+      const form = focused.closest("form");
+      if (focused.id) focusTarget = `#${focused.id}`;
+      else if (form?.id) focusTarget = `#${form.id} button[type='submit']`;
+    }
     const briefs = workerBriefs();
     state.workerData = { ...(state.workerData || {}), briefs: [brief, ...briefs.filter((item) => item.id !== brief.id)] };
     state.selectedWorkerBriefId = brief.id;
     renderWorkerHandoff();
+    if (focusTarget) {
+      const target = field(focusTarget);
+      const next = target && !target.disabled ? target : field("#worker-publication-url");
+      next?.focus({ preventScroll: true });
+    }
   }
 
   function getDraft() {
