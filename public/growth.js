@@ -69,6 +69,11 @@
     els.status.textContent = message || "";
   }
 
+  function setWorkerStatus(message, tone = "neutral") {
+    setStatus(message, tone);
+    if (message && state.toast) state.toast(message, tone);
+  }
+
   function activeProject() {
     return state.getActiveProject() || null;
   }
@@ -1147,9 +1152,9 @@
       if (els.workerFactClaim) els.workerFactClaim.value = "";
       if (els.workerFactQuote) els.workerFactQuote.value = "";
       await refreshWorkers(project);
-      setStatus("Brand fact saved for worker briefs.", "good");
+      setWorkerStatus("Brand fact saved for worker briefs.", "good");
     } catch (error) {
-      setStatus(error.message, "bad");
+      setWorkerStatus(error.message, "bad");
     }
   }
 
@@ -1169,9 +1174,9 @@
       await refreshWorkers(project);
       state.selectedWorkerBriefId = brief.id;
       renderWorkerHandoff();
-      setStatus("Worker brief created. Export it to Grok or a site worker, then paste the draft back here.", "good");
+      setWorkerStatus("Worker brief created. Export it to Grok or a site worker, then paste the draft back here.", "good");
     } catch (error) {
-      setStatus(error.message, "bad");
+      setWorkerStatus(error.message, "bad");
     }
   }
 
@@ -1200,9 +1205,9 @@
       });
       clearWorkerEdit(brief, "worker-draft-text");
       replaceWorkerBrief(next);
-      setStatus(next.draft && next.draft.status === "held" ? "Draft held. Fix unsupported claims before rendering." : "Draft passed source checks and now needs rendered proof.", next.draft && next.draft.status === "held" ? "bad" : "good");
+      setWorkerStatus(next.draft && next.draft.status === "held" ? "Draft held. Fix unsupported claims before rendering." : "Draft passed source checks and now needs rendered proof.", next.draft && next.draft.status === "held" ? "bad" : "good");
     } catch (error) {
-      setStatus(error.message, "bad");
+      setWorkerStatus(error.message, "bad");
     }
   }
 
@@ -1224,9 +1229,9 @@
       });
       clearWorkerEdit(brief, "worker-render-json");
       replaceWorkerBrief(next);
-      setStatus((next.render_checks || []).slice(-1)[0]?.status === "pass" ? "Rendered proof passed. Approval is now available." : "Rendered proof is partial. Fix the preview and capture again.", (next.render_checks || []).slice(-1)[0]?.status === "pass" ? "good" : "bad");
+      setWorkerStatus((next.render_checks || []).slice(-1)[0]?.status === "pass" ? "Rendered proof passed. Approval is now available." : "Rendered proof is partial. Fix the preview and capture again.", (next.render_checks || []).slice(-1)[0]?.status === "pass" ? "good" : "bad");
     } catch (error) {
-      setStatus("Render packet rejected: " + error.message, "bad");
+      setWorkerStatus("Render packet rejected: " + error.message, "bad");
     }
   }
 
@@ -1241,9 +1246,9 @@
         body: { expected_source_hash: brief.source_hash, expected_hash: draft.hash, expected_version: draft.version, reviewer: "operator" },
       });
       replaceWorkerBrief(next);
-      setStatus("Brief approved for the site worker. Orrery has not published anything.", "good");
+      setWorkerStatus("Brief approved for the site worker. Orrery has not published anything.", "good");
     } catch (error) {
-      setStatus(error.message, "bad");
+      setWorkerStatus(error.message, "bad");
     }
   }
 
@@ -1261,9 +1266,9 @@
       });
       replaceWorkerBrief(next);
       const dateNote = next.measurement && next.measurement.publication_date_basis && next.measurement.publication_date_basis.includes("operator-reported") ? " Measurement journal is ready for traffic and conversion review." : " Add the published date when you want the measurement journal to evaluate impact.";
-      setStatus(next.publication && next.publication.status === "verified" ? `Publication verified by public readback.${dateNote}` : "Publication readback is partial. The approved draft or components were not fully found.", next.publication && next.publication.status === "verified" ? "good" : "bad");
+      setWorkerStatus(next.publication && next.publication.status === "verified" ? `Publication verified by public readback.${dateNote}` : "Publication readback is partial. The approved draft or components were not fully found.", next.publication && next.publication.status === "verified" ? "good" : "bad");
     } catch (error) {
-      setStatus(error.message, "bad");
+      setWorkerStatus(error.message, "bad");
     }
   }
 
@@ -1275,7 +1280,7 @@
     if (!data) return;
     await selectCycle(measurement.cycle_id);
     field("#growth-cycles-title")?.scrollIntoView({ behavior: "smooth", block: "start" });
-    setStatus("Opened the linked measurement cycle for traffic and conversion review.", "good");
+    setWorkerStatus("Opened the linked measurement cycle for traffic and conversion review.", "good");
   }
 
   function replaceWorkerBrief(brief) {
