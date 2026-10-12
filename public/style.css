@@ -1356,7 +1356,9 @@ dialog::backdrop {
     flex: 1 1 0;
     width: auto;
     min-width: 0;
-    white-space: nowrap;
+    white-space: normal;
+    padding-left: 6px;
+    padding-right: 6px;
     text-align: center;
     font-size: 13px;
     padding: 10px 6px;
@@ -1386,7 +1388,13 @@ dialog::backdrop {
 @media (max-width: 650px) {
   .report-heading {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 10px;
+  }
+
+  .report-heading > * {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .report-heading .export-actions {
