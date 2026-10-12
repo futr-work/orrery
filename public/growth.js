@@ -17,6 +17,7 @@
     projectId: null,
     data: null,
     workerData: null,
+    workerEdits: {},
     selectedOpportunityId: "",
     selectedCycleId: "",
     selectedWorkerBriefId: "",
@@ -737,6 +738,34 @@
     return `/api/projects/${encodeURIComponent(project.id)}/workers${path}`;
   }
 
+  function workerEditKey(projectId, briefId) {
+    return `${projectId}:${briefId}`;
+  }
+
+  function workerFieldValue(brief, id, fallback = "") {
+    const edits = state.workerEdits[workerEditKey(brief.project_id, brief.id)] || {};
+    return Object.prototype.hasOwnProperty.call(edits, id) ? edits[id] : fallback;
+  }
+
+  function rememberWorkerEdit(event) {
+    const panel = els.workerBriefPanel;
+    if (!panel?.dataset.briefId || !panel.dataset.projectId) return;
+    const id = event.target.id;
+    if (!["worker-draft-text", "worker-render-json", "worker-publication-url", "worker-published-date"].includes(id)) return;
+    const key = workerEditKey(panel.dataset.projectId, panel.dataset.briefId);
+    state.workerEdits[key] = { ...(state.workerEdits[key] || {}), [id]: event.target.value };
+    if (id === "worker-draft-text") {
+      const brief = selectedWorkerBrief();
+      const button = field("#worker-approve");
+      if (button && event.target.value !== (brief?.draft?.text || "")) button.disabled = true;
+    }
+  }
+
+  function clearWorkerEdit(brief, id) {
+    const edits = state.workerEdits[workerEditKey(brief.project_id, brief.id)];
+    if (edits) delete edits[id];
+  }
+
   function workerCliText(project, brief) {
     if (!project || !brief) return "";
     const projectArg = project.id;
@@ -800,10 +829,13 @@
     const measurement = brief.measurement || {};
     const latestRender = (brief.render_checks || []).slice(-1)[0] || null;
     const canReview = Boolean(brief.source_hash);
-    const canApprove = draft.hash && draft.version && latestRender && latestRender.status === "pass" && draft.status !== "held" && !brief.approval;
+    const unreviewedText = workerFieldValue(brief, "worker-draft-text", draft.text || "") !== (draft.text || "");
+    const canApprove = draft.hash && draft.version && latestRender && latestRender.status === "pass" && draft.status !== "held" && !brief.approval && !unreviewedText;
     const measurementNeedsDate = measurement.cycle_id && measurement.status === "approved" && !String(measurement.publication_date_basis || "").includes("operator-reported");
     const canVerify = draft.hash && draft.version && brief.approval && (brief.status !== "publication_verified" || measurementNeedsDate);
     els.workerBriefPanel.className = "growth-cycle-panel";
+    els.workerBriefPanel.dataset.projectId = brief.project_id;
+    els.workerBriefPanel.dataset.briefId = brief.id;
     els.workerBriefPanel.replaceChildren(...[
       el("div", { class: "report-heading" }, [
         el("div", {}, [
@@ -829,14 +861,14 @@
       el("form", { id: "worker-draft-form", class: "worker-card", onSubmit: reviewWorkerDraft }, [
         el("h4", { id: "worker-draft-label", text: "Worker draft" }),
         el("p", { class: "help-text", text: "Paste plain draft text, or JSON with text and evidence_refs from the worker. Orrery does not auto-attach citations." }),
-        el("textarea", { id: "worker-draft-text", rows: "7", "aria-labelledby": "worker-draft-label", placeholder: "{\"text\":\"Draft copy\",\"evidence_refs\":[{\"id\":\"e1\",\"supporting_quote\":\"Exact quote\"}]}" }, text(draft.text, "")),
+        el("textarea", { id: "worker-draft-text", rows: "7", "aria-labelledby": "worker-draft-label", placeholder: "{\"text\":\"Draft copy\",\"evidence_refs\":[{\"id\":\"e1\",\"supporting_quote\":\"Exact quote\"}]}" }, workerFieldValue(brief, "worker-draft-text", text(draft.text, ""))),
         draft.status ? el("p", { class: draft.status === "held" ? "inline-alert" : "help-text", text: `Draft status: ${statusLabel(draft.status)}` }) : null,
         draft.checks && draft.checks.length ? el("ul", { class: "worker-checks" }, draft.checks.map((check) => el("li", { class: check.status === "fail" ? "bad" : check.status === "warn" ? "warn" : "good", text: `${plainLabel(check.id)}: ${text(check.message || check.summary, check.status)}` }))) : null,
         el("button", { class: "button button-secondary", type: "submit", disabled: !canReview, text: "Review draft against sources" }),
       ]),
       el("form", { id: "worker-render-form", class: "worker-card", onSubmit: recordWorkerRender }, [
         el("h4", { id: "worker-render-label", text: "Rendered proof packet" }),
-        el("textarea", { id: "worker-render-json", rows: "6", "aria-labelledby": "worker-render-label", spellcheck: "false", placeholder: "Paste capture.json from scripts/capture_page.mjs" }),
+        el("textarea", { id: "worker-render-json", rows: "6", "aria-labelledby": "worker-render-label", spellcheck: "false", placeholder: "Paste capture.json from scripts/capture_page.mjs" }, workerFieldValue(brief, "worker-render-json")),
         latestRender ? el("p", { class: latestRender.status === "pass" ? "help-text" : "inline-alert", text: `Render status: ${latestRender.status}. Interaction checks are unknown unless the capture packet supplies them.` }) : null,
         el("button", { class: "button button-secondary", type: "submit", disabled: !draft.hash, text: "Import render proof" }),
       ]),
@@ -845,8 +877,8 @@
         measurement.cycle_id ? el("button", { id: "worker-open-measurement", class: "button button-secondary", type: "button", text: "Review traffic and conversions", onClick: openWorkerMeasurement }) : null,
       ]),
       el("form", { id: "worker-publication-form", class: "growth-inline-form", onSubmit: verifyWorkerPublication }, [
-        el("label", {}, [el("span", { text: "Published URL" }), el("input", { id: "worker-publication-url", name: "url", type: "url", value: text(brief.target_url, "") })]),
-        el("label", {}, [el("span", { text: "Published date" }), el("input", { id: "worker-published-date", name: "published_date", type: "date" })]),
+        el("label", {}, [el("span", { text: "Published URL" }), el("input", { id: "worker-publication-url", name: "url", type: "url", value: workerFieldValue(brief, "worker-publication-url", text(brief.target_url, "")) })]),
+        el("label", {}, [el("span", { text: "Published date" }), el("input", { id: "worker-published-date", name: "published_date", type: "date", value: workerFieldValue(brief, "worker-published-date") })]),
         brief.publication ? el("p", { class: brief.publication.status === "verified" ? "help-text" : "inline-alert", text: `Publication: ${text(brief.publication.status)}. ${text(brief.publication.basis)}` }) : el("p", { class: "help-text", text: "This fetches the public page and checks the approved draft and expected components. It does not publish anything." }),
         measurement.cycle_id ? el("p", { class: measurementNeedsDate ? "inline-alert" : "help-text", text: `Measurement: ${statusLabel(measurement.status)}. ${text(measurement.publication_date_basis, "Publication date not recorded.")}` }) : null,
         el("button", { class: "button button-secondary", type: "submit", disabled: !canVerify, text: "Verify publication" }),
@@ -1166,6 +1198,7 @@
         method: "POST",
         body,
       });
+      clearWorkerEdit(brief, "worker-draft-text");
       replaceWorkerBrief(next);
       setStatus(next.draft && next.draft.status === "held" ? "Draft held. Fix unsupported claims before rendering." : "Draft passed source checks and now needs rendered proof.", next.draft && next.draft.status === "held" ? "bad" : "good");
     } catch (error) {
@@ -1189,6 +1222,7 @@
         method: "POST",
         body: packet,
       });
+      clearWorkerEdit(brief, "worker-render-json");
       replaceWorkerBrief(next);
       setStatus((next.render_checks || []).slice(-1)[0]?.status === "pass" ? "Rendered proof passed. Approval is now available." : "Rendered proof is partial. Fix the preview and capture again.", (next.render_checks || []).slice(-1)[0]?.status === "pass" ? "good" : "bad");
     } catch (error) {
@@ -1259,6 +1293,8 @@
       revisedText: textarea ? textarea.value : "",
       selectedOpportunityId: state.selectedOpportunityId,
       selectedCycleId: state.selectedCycleId,
+      selectedWorkerBriefId: state.selectedWorkerBriefId,
+      workerEdits: state.workerEdits,
       sourceKind: field('input[name="growth-import-kind"]:checked')?.value || "gsc",
       startDate: els.startDate?.value || "",
       endDate: els.endDate?.value || "",
@@ -1273,6 +1309,8 @@
     state.draftRestored = draft;
     state.selectedOpportunityId = draft.selectedOpportunityId || state.selectedOpportunityId;
     state.selectedCycleId = draft.selectedCycleId || state.selectedCycleId;
+    state.selectedWorkerBriefId = draft.selectedWorkerBriefId || state.selectedWorkerBriefId;
+    state.workerEdits = draft.workerEdits || state.workerEdits;
     if (els.startDate) els.startDate.value = text(draft.startDate);
     if (els.endDate) els.endDate.value = text(draft.endDate);
     if (els.sourceDomain) els.sourceDomain.value = text(draft.sourceDomain);
@@ -1333,6 +1371,7 @@
     els.draftForm?.addEventListener("submit", prepareDraft);
     els.workerFactForm?.addEventListener("submit", saveWorkerFact);
     els.workerBriefForm?.addEventListener("submit", createWorkerBrief);
+    els.workerBriefPanel?.addEventListener("input", rememberWorkerEdit);
     els.workerBriefSelect?.addEventListener("change", () => {
       state.selectedWorkerBriefId = els.workerBriefSelect.value;
       renderWorkerHandoff();
