@@ -16,8 +16,10 @@
     initialized: false,
     projectId: null,
     data: null,
+    workerData: null,
     selectedOpportunityId: "",
     selectedCycleId: "",
+    selectedWorkerBriefId: "",
     customOpportunity: null,
     loading: false,
     requestId: 0,
@@ -215,7 +217,9 @@
     state.data = null;
     state.selectedOpportunityId = "";
     state.selectedCycleId = "";
+    state.selectedWorkerBriefId = "";
     state.customOpportunity = null;
+    state.workerData = null;
     sessionStorage.removeItem("orrery.growthDraft");
     if (els.sourceDomain) {
       els.sourceDomain.value = text(project && project.domain, "");
@@ -717,6 +721,139 @@
     }
   }
 
+  function workerBriefs() {
+    return (state.workerData && state.workerData.briefs) || [];
+  }
+
+  function selectedWorkerBrief() {
+    const briefs = workerBriefs();
+    if (!state.selectedWorkerBriefId || !briefs.some((item) => item.id === state.selectedWorkerBriefId)) {
+      state.selectedWorkerBriefId = briefs[0] && briefs[0].id || "";
+    }
+    return briefs.find((item) => item.id === state.selectedWorkerBriefId) || null;
+  }
+
+  function workerEndpoint(project, path = "") {
+    return `/api/projects/${encodeURIComponent(project.id)}/workers${path}`;
+  }
+
+  function workerCliText(project, brief) {
+    if (!project || !brief) return "";
+    const projectArg = project.id;
+    return [
+      `python3 scripts/orrery_worker.py --base-url http://127.0.0.1:8787 --project ${projectArg} show --brief ${brief.id} > brief.json`,
+      `node scripts/capture_page.mjs --url ${brief.target_url} --brief-file brief.json --output capture.json`,
+      `python3 scripts/orrery_worker.py --base-url http://127.0.0.1:8787 --project ${projectArg} render --brief ${brief.id} --file capture.json`,
+    ].join("\n");
+  }
+
+  function renderWorkerHandoff() {
+    if (!els.workerPanel) return;
+    const project = activeProject();
+    const workerData = state.workerData || {};
+    const topics = workerData.topic_decisions || [];
+    const facts = workerData.facts || [];
+    const briefs = workerBriefs();
+    const brief = selectedWorkerBrief();
+
+    if (els.workerTopicList) {
+      if (!topics.length) {
+        els.workerTopicList.className = "growth-list empty";
+        els.workerTopicList.textContent = "Create a brief or run a scan to see worker topic decisions.";
+      } else {
+        els.workerTopicList.className = "growth-list";
+        els.workerTopicList.replaceChildren(...topics.slice(0, 6).map((item) => el("article", { class: "growth-row" }, [
+          el("strong", { text: `${plainLabel(item.decision)} · ${text(item.target_url, "target unknown")}` }),
+          el("p", { class: "help-text", text: text(item.reason, "Reason unknown.") }),
+          item.evidence_status ? el("small", { text: `Evidence: ${plainLabel(item.evidence_status)}` }) : null,
+        ])));
+      }
+    }
+
+    if (els.workerBriefSelect) {
+      els.workerBriefSelect.replaceChildren();
+      if (!briefs.length) {
+        els.workerBriefSelect.append(el("option", { value: "", text: "No worker briefs yet" }));
+        els.workerBriefSelect.disabled = true;
+      } else {
+        els.workerBriefSelect.disabled = false;
+        for (const item of briefs) {
+          els.workerBriefSelect.append(el("option", { value: item.id, text: `${statusLabel(item.status)} · ${text(item.target_url, "target")}` }));
+        }
+        els.workerBriefSelect.value = state.selectedWorkerBriefId;
+      }
+    }
+
+    if (!els.workerBriefPanel) return;
+    if (!project) {
+      els.workerBriefPanel.className = "growth-cycle-panel empty";
+      els.workerBriefPanel.textContent = "Choose a brand before creating a worker brief.";
+      return;
+    }
+    if (!brief) {
+      els.workerBriefPanel.className = "growth-cycle-panel empty";
+      els.workerBriefPanel.textContent = facts.length ? "Create a worker brief for the page you want Grok or site workers to improve." : "Save approved brand facts first if the worker needs claims beyond captured page evidence.";
+      return;
+    }
+
+    const draft = brief.draft || {};
+    const measurement = brief.measurement || {};
+    const latestRender = (brief.render_checks || []).slice(-1)[0] || null;
+    const canReview = Boolean(brief.source_hash);
+    const canApprove = draft.hash && draft.version && latestRender && latestRender.status === "pass" && draft.status !== "held" && !brief.approval;
+    const measurementNeedsDate = measurement.cycle_id && measurement.status === "approved" && !String(measurement.publication_date_basis || "").includes("operator-reported");
+    const canVerify = draft.hash && draft.version && brief.approval && (brief.status !== "publication_verified" || measurementNeedsDate);
+    els.workerBriefPanel.className = "growth-cycle-panel";
+    els.workerBriefPanel.replaceChildren(...[
+      el("div", { class: "report-heading" }, [
+        el("div", {}, [
+          el("h3", { text: text(brief.target_url, "Worker brief") }),
+          el("p", { class: "help-text", text: `${statusLabel(brief.status)} · source hash ${text(brief.source_hash, "unknown")}` }),
+        ]),
+        el("a", { class: "button button-secondary", href: workerEndpoint(project, `/briefs/${encodeURIComponent(brief.id)}`), text: "Brief JSON" }),
+      ]),
+      el("details", { class: "scan-details" }, [
+        el("summary", { text: "Component plan, evidence, and CLI" }),
+        el("div", { class: "citation-list" }, [
+          ...((brief.component_plan || []).map((item) => el("div", { class: "citation-row" }, [
+            el("strong", { text: `${plainLabel(item.type)} · ${text(item.title, "component")}` }),
+            el("p", { text: text(item.purpose, "Purpose unknown.") }),
+          ]))),
+          ...((brief.evidence || []).slice(0, 5).map((item) => el("div", { class: "citation-row" }, [
+            el("strong", { text: `${text(item.id, "evidence")} · ${text(item.field, "source")}` }),
+            el("p", { text: text(item.quote, "No quote recorded.") }),
+          ]))),
+        ]),
+        el("pre", { class: "worker-cli", text: workerCliText(project, brief) }),
+      ]),
+      el("form", { id: "worker-draft-form", class: "worker-card", onSubmit: reviewWorkerDraft }, [
+        el("h4", { text: "Worker draft" }),
+        el("p", { class: "help-text", text: "Paste plain draft text, or JSON with text and evidence_refs from the worker. Orrery does not auto-attach citations." }),
+        el("textarea", { id: "worker-draft-text", rows: "7", placeholder: "{\"text\":\"Draft copy\",\"evidence_refs\":[{\"id\":\"e1\",\"supporting_quote\":\"Exact quote\"}]}" }, text(draft.text, "")),
+        draft.status ? el("p", { class: draft.status === "held" ? "inline-alert" : "help-text", text: `Draft status: ${statusLabel(draft.status)}` }) : null,
+        draft.checks && draft.checks.length ? el("ul", { class: "worker-checks" }, draft.checks.map((check) => el("li", { class: check.status === "fail" ? "bad" : check.status === "warn" ? "warn" : "good", text: `${plainLabel(check.id)}: ${text(check.message || check.summary, check.status)}` }))) : null,
+        el("button", { class: "button button-secondary", type: "submit", disabled: !canReview, text: "Review draft against sources" }),
+      ]),
+      el("form", { id: "worker-render-form", class: "worker-card", onSubmit: recordWorkerRender }, [
+        el("h4", { text: "Rendered proof packet" }),
+        el("textarea", { id: "worker-render-json", rows: "6", spellcheck: "false", placeholder: "Paste capture.json from scripts/capture_page.mjs" }),
+        latestRender ? el("p", { class: latestRender.status === "pass" ? "help-text" : "inline-alert", text: `Render status: ${latestRender.status}. Interaction checks are unknown unless the capture packet supplies them.` }) : null,
+        el("button", { class: "button button-secondary", type: "submit", disabled: !draft.hash, text: "Import render proof" }),
+      ]),
+      el("div", { class: "form-actions" }, [
+        el("button", { id: "worker-approve", class: "button button-primary", type: "button", disabled: !canApprove, text: "Approve for site worker", onClick: approveWorkerBrief }),
+        measurement.cycle_id ? el("button", { id: "worker-open-measurement", class: "button button-secondary", type: "button", text: "Review traffic and conversions", onClick: openWorkerMeasurement }) : null,
+      ]),
+      el("form", { id: "worker-publication-form", class: "growth-inline-form", onSubmit: verifyWorkerPublication }, [
+        el("label", {}, [el("span", { text: "Published URL" }), el("input", { id: "worker-publication-url", name: "url", type: "url", value: text(brief.target_url, "") })]),
+        el("label", {}, [el("span", { text: "Published date" }), el("input", { id: "worker-published-date", name: "published_date", type: "date" })]),
+        brief.publication ? el("p", { class: brief.publication.status === "verified" ? "help-text" : "inline-alert", text: `Publication: ${text(brief.publication.status)}. ${text(brief.publication.basis)}` }) : el("p", { class: "help-text", text: "This fetches the public page and checks the approved draft and expected components. It does not publish anything." }),
+        measurement.cycle_id ? el("p", { class: measurementNeedsDate ? "inline-alert" : "help-text", text: `Measurement: ${statusLabel(measurement.status)}. ${text(measurement.publication_date_basis, "Publication date not recorded.")}` }) : null,
+        el("button", { class: "button button-secondary", type: "submit", disabled: !canVerify, text: "Verify publication" }),
+      ]),
+    ].filter(Boolean));
+  }
+
   function restoreCycleDraft(cycleId) {
     let saved = null;
     try { saved = JSON.parse(sessionStorage.getItem("orrery.growthDraft") || "null"); } catch { return; }
@@ -749,15 +886,20 @@
     const requestId = ++state.requestId;
     setStatus("Loading Improve pages data…");
     try {
-      const data = await api(`/api/projects/${encodeURIComponent(project.id)}/growth`);
+      const [data, workerData] = await Promise.all([
+        api(`/api/projects/${encodeURIComponent(project.id)}/growth`),
+        api(`/api/projects/${encodeURIComponent(project.id)}/workers`),
+      ]);
       if (requestId !== state.requestId || state.projectId !== project.id) return null;
       state.data = data || { imports: [], opportunities: [], cycles: [], limits: {} };
+      state.workerData = workerData || { facts: [], briefs: [], topic_decisions: [], limits: {} };
       setStatus("", "neutral");
       renderAll();
       return state.data;
     } catch (error) {
       if (requestId === state.requestId && state.projectId === project.id) {
         state.data = { imports: [], opportunities: [], cycles: [], limits: {}, error: error.message };
+        state.workerData = { facts: [], briefs: [], topic_decisions: [], limits: {}, error: error.message };
         setStatus("Improve pages data unavailable: " + error.message, "bad");
         renderAll();
       }
@@ -772,6 +914,7 @@
     renderLimits();
     renderImports();
     renderOpportunities();
+    renderWorkerHandoff();
     renderCycles();
   }
 
@@ -941,6 +1084,167 @@
     renderCycles();
   }
 
+  async function refreshWorkers(project) {
+    if (!project) return null;
+    state.workerData = await api(workerEndpoint(project));
+    renderWorkerHandoff();
+    return state.workerData;
+  }
+
+  async function saveWorkerFact(event) {
+    event.preventDefault();
+    const project = activeProject();
+    if (!project) { setError("Choose a saved brand before saving facts."); return; }
+    try {
+      await api(workerEndpoint(project, "/facts"), {
+        method: "POST",
+        body: {
+          claim: els.workerFactClaim?.value || "",
+          source_url: els.workerFactSource?.value || "",
+          supporting_quote: els.workerFactQuote?.value || "",
+          availability: els.workerFactAvailability?.value || "released",
+          reviewer: els.workerFactReviewer?.value || "operator",
+        },
+      });
+      if (els.workerFactClaim) els.workerFactClaim.value = "";
+      if (els.workerFactQuote) els.workerFactQuote.value = "";
+      await refreshWorkers(project);
+      setStatus("Brand fact saved for worker briefs.", "good");
+    } catch (error) {
+      setStatus(error.message, "bad");
+    }
+  }
+
+  async function createWorkerBrief(event) {
+    event.preventDefault();
+    const project = activeProject();
+    if (!project) { setError("Choose a saved brand before creating a worker brief."); return; }
+    try {
+      const brief = await api(workerEndpoint(project, "/briefs"), {
+        method: "POST",
+        body: {
+          target_url: els.workerTargetUrl?.value || "",
+          buyer_intent: els.workerBuyerIntent?.value || "",
+          client_request_id: state.clientRequestId(),
+        },
+      });
+      await refreshWorkers(project);
+      state.selectedWorkerBriefId = brief.id;
+      renderWorkerHandoff();
+      setStatus("Worker brief created. Export it to Grok or a site worker, then paste the draft back here.", "good");
+    } catch (error) {
+      setStatus(error.message, "bad");
+    }
+  }
+
+  async function reviewWorkerDraft(event) {
+    event.preventDefault();
+    const project = activeProject();
+    const brief = selectedWorkerBrief();
+    const textarea = field("#worker-draft-text");
+    if (!project || !brief || !textarea) return;
+    try {
+      const rawText = textarea.value.trim();
+      let body;
+      if (rawText.startsWith("{")) {
+        const parsed = JSON.parse(rawText);
+        body = {
+          expected_source_hash: brief.source_hash,
+          text: parsed.text || parsed.draft_text || "",
+          evidence_refs: Array.isArray(parsed.evidence_refs) ? parsed.evidence_refs : [],
+        };
+      } else {
+        body = { expected_source_hash: brief.source_hash, text: textarea.value, evidence_refs: [] };
+      }
+      const next = await api(workerEndpoint(project, `/briefs/${encodeURIComponent(brief.id)}/draft`), {
+        method: "POST",
+        body,
+      });
+      replaceWorkerBrief(next);
+      setStatus(next.draft && next.draft.status === "held" ? "Draft held. Fix unsupported claims before rendering." : "Draft passed source checks and now needs rendered proof.", next.draft && next.draft.status === "held" ? "bad" : "good");
+    } catch (error) {
+      setStatus(error.message, "bad");
+    }
+  }
+
+  async function recordWorkerRender(event) {
+    event.preventDefault();
+    const project = activeProject();
+    const brief = selectedWorkerBrief();
+    const draft = brief && brief.draft;
+    if (!project || !brief || !draft) return;
+    try {
+      const raw = field("#worker-render-json")?.value || "";
+      const packet = JSON.parse(raw);
+      if (packet.expected_source_hash !== brief.source_hash || packet.expected_hash !== draft.hash || Number(packet.expected_version) !== Number(draft.version)) {
+        throw new Error("Capture packet does not match the current brief source hash, draft hash, and draft version.");
+      }
+      const next = await api(workerEndpoint(project, `/briefs/${encodeURIComponent(brief.id)}/render`), {
+        method: "POST",
+        body: packet,
+      });
+      replaceWorkerBrief(next);
+      setStatus((next.render_checks || []).slice(-1)[0]?.status === "pass" ? "Rendered proof passed. Approval is now available." : "Rendered proof is partial. Fix the preview and capture again.", (next.render_checks || []).slice(-1)[0]?.status === "pass" ? "good" : "bad");
+    } catch (error) {
+      setStatus("Render packet rejected: " + error.message, "bad");
+    }
+  }
+
+  async function approveWorkerBrief() {
+    const project = activeProject();
+    const brief = selectedWorkerBrief();
+    const draft = brief && brief.draft;
+    if (!project || !brief || !draft) return;
+    try {
+      const next = await api(workerEndpoint(project, `/briefs/${encodeURIComponent(brief.id)}/approve`), {
+        method: "POST",
+        body: { expected_source_hash: brief.source_hash, expected_hash: draft.hash, expected_version: draft.version, reviewer: "operator" },
+      });
+      replaceWorkerBrief(next);
+      setStatus("Brief approved for the site worker. Orrery has not published anything.", "good");
+    } catch (error) {
+      setStatus(error.message, "bad");
+    }
+  }
+
+  async function verifyWorkerPublication(event) {
+    event.preventDefault();
+    const project = activeProject();
+    const brief = selectedWorkerBrief();
+    const draft = brief && brief.draft;
+    if (!project || !brief || !draft) return;
+    try {
+      const publishedDate = field("#worker-published-date")?.value || "";
+      const next = await api(workerEndpoint(project, `/briefs/${encodeURIComponent(brief.id)}/verify-publication`), {
+        method: "POST",
+        body: { expected_source_hash: brief.source_hash, expected_hash: draft.hash, expected_version: draft.version, url: field("#worker-publication-url")?.value || brief.target_url, published_date: publishedDate || undefined },
+      });
+      replaceWorkerBrief(next);
+      const dateNote = next.measurement && next.measurement.publication_date_basis && next.measurement.publication_date_basis.includes("operator-reported") ? " Measurement journal is ready for traffic and conversion review." : " Add the published date when you want the measurement journal to evaluate impact.";
+      setStatus(next.publication && next.publication.status === "verified" ? `Publication verified by public readback.${dateNote}` : "Publication readback is partial. The approved draft or components were not fully found.", next.publication && next.publication.status === "verified" ? "good" : "bad");
+    } catch (error) {
+      setStatus(error.message, "bad");
+    }
+  }
+
+  async function openWorkerMeasurement() {
+    const brief = selectedWorkerBrief();
+    const measurement = brief && brief.measurement;
+    if (!measurement || !measurement.cycle_id) return;
+    const data = await loadGrowth({ force: true });
+    if (!data) return;
+    await selectCycle(measurement.cycle_id);
+    field("#growth-cycles-title")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    setStatus("Opened the linked measurement cycle for traffic and conversion review.", "good");
+  }
+
+  function replaceWorkerBrief(brief) {
+    const briefs = workerBriefs();
+    state.workerData = { ...(state.workerData || {}), briefs: [brief, ...briefs.filter((item) => item.id !== brief.id)] };
+    state.selectedWorkerBriefId = brief.id;
+    renderWorkerHandoff();
+  }
+
   function getDraft() {
     const cycle = selectedCycle();
     const textarea = field("#growth-revised-text");
@@ -999,6 +1303,19 @@
       draftButton: field("#growth-draft-button"),
       cycleList: field("#growth-cycle-list"),
       cyclePanel: field("#growth-cycle-panel"),
+      workerPanel: field("#worker-handoff-panel"),
+      workerFactForm: field("#worker-fact-form"),
+      workerFactClaim: field("#worker-fact-claim"),
+      workerFactSource: field("#worker-fact-source"),
+      workerFactQuote: field("#worker-fact-quote"),
+      workerFactAvailability: field("#worker-fact-availability"),
+      workerFactReviewer: field("#worker-fact-reviewer"),
+      workerBriefForm: field("#worker-brief-form"),
+      workerTargetUrl: field("#worker-target-url"),
+      workerBuyerIntent: field("#worker-buyer-intent"),
+      workerTopicList: field("#worker-topic-list"),
+      workerBriefSelect: field("#worker-brief-select"),
+      workerBriefPanel: field("#worker-brief-panel"),
     });
   }
 
@@ -1008,6 +1325,12 @@
     });
     els.importForm?.addEventListener("submit", handleImport);
     els.draftForm?.addEventListener("submit", prepareDraft);
+    els.workerFactForm?.addEventListener("submit", saveWorkerFact);
+    els.workerBriefForm?.addEventListener("submit", createWorkerBrief);
+    els.workerBriefSelect?.addEventListener("change", () => {
+      state.selectedWorkerBriefId = els.workerBriefSelect.value;
+      renderWorkerHandoff();
+    });
     els.refreshButton?.addEventListener("click", () => loadGrowth({ force: true }));
     document.querySelectorAll('input[name="growth-import-kind"]').forEach((input) => input.addEventListener("change", updateImportFieldVisibility));
     els.sourceDomain?.addEventListener("input", () => { state.manualSourceDomainProjectId = state.projectId; });

@@ -1562,10 +1562,48 @@ dialog::backdrop {
 }
 
 .growth-import-form,
-.growth-draft-panel {
+.growth-draft-panel,
+.worker-card,
+.worker-stack {
   display: grid;
   gap: 14px;
 }
+
+.worker-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.worker-card {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  padding: 14px;
+  min-width: 0;
+}
+
+.worker-cli {
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: var(--radius-control);
+  padding: 12px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.worker-checks {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--secondary);
+}
+
+.worker-checks .bad { color: var(--danger); }
+.worker-checks .warn { color: var(--warning); }
+.worker-checks .good { color: var(--success); }
 
 .growth-kind-grid {
   margin: 0;
@@ -1689,7 +1727,8 @@ dialog::backdrop {
 @media (max-width: 720px) {
   .growth-kind-grid,
   .growth-import-grid,
-  .growth-inline-form {
+  .growth-inline-form,
+  .worker-grid {
     grid-template-columns: 1fr;
   }
 

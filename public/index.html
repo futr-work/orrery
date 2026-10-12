@@ -477,7 +477,7 @@
               <button id="growth-import-button" class="button button-primary" type="submit">Import read-only data</button>
               <a id="growth-template-link" class="button button-secondary" download="orrery-gsc-template.csv" href="data:text/csv;charset=utf-8,Top%20pages%2CClicks%2CImpressions%2CCTR%2CPosition%0A">Download GSC CSV template</a>
             </div>
-            <p id="growth-limits" class="help-text">CSV imports are limited to 50KB and 500 rows. Source domain is user-declared and must match the selected brand; it is not property authentication proof.</p>
+            <p id="growth-limits" class="help-text">CSV imports are limited to 50KB and 500 rows. Source domain is user-declared and must match the selected brand; it is not property authentication proof. Search Console Web totals include AI Overviews and AI Mode; this import cannot isolate their impressions.</p>
             <div id="growth-error" class="inline-alert" role="alert" hidden></div>
             <p id="growth-status" class="help-text" aria-live="polite" hidden></p>
           </form>
@@ -518,6 +518,72 @@
               <button id="growth-draft-button" class="button button-primary" type="submit">Prepare draft workspace</button>
             </form>
           </div>
+        </section>
+
+        <section id="worker-handoff-panel" class="growth-panel worker-panel" aria-labelledby="worker-handoff-title">
+          <div class="section-head compact">
+            <div>
+              <h2 id="worker-handoff-title">Worker handoff</h2>
+              <p>Package a sourced page brief for Grok or site workers, then bring their draft and rendered proof back for review.</p>
+            </div>
+          </div>
+
+          <div class="worker-grid">
+            <details class="worker-card scan-details worker-fact-details">
+              <summary>Approved brand facts</summary>
+              <p class="help-text">Add released, source-backed claims only when the worker needs facts beyond the saved scan.</p>
+              <form id="worker-fact-form" class="worker-stack">
+                <label>
+                  <span>Claim</span>
+                  <input id="worker-fact-claim" name="claim" type="text" placeholder="Released capability or offer" />
+                </label>
+                <label>
+                  <span>Source URL</span>
+                  <input id="worker-fact-source" name="source_url" type="url" placeholder="https://example.com/source" />
+                </label>
+                <label>
+                  <span>Supporting quote</span>
+                  <textarea id="worker-fact-quote" name="supporting_quote" rows="3" placeholder="Paste the exact support for this fact"></textarea>
+                </label>
+                <div class="growth-inline-form compact">
+                  <label>
+                    <span>Availability</span>
+                    <select id="worker-fact-availability" name="availability">
+                      <option value="released">Released</option>
+                      <option value="planned">Planned</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span>Reviewer</span>
+                    <input id="worker-fact-reviewer" name="reviewer" type="text" value="operator" />
+                  </label>
+                  <button id="worker-save-fact" class="button button-secondary" type="submit">Save fact</button>
+                </div>
+              </form>
+            </details>
+
+            <form id="worker-brief-form" class="worker-card">
+              <h3>Page brief</h3>
+              <label>
+                <span>Target URL</span>
+                <input id="worker-target-url" name="target_url" type="url" placeholder="https://example.com/page" />
+              </label>
+              <label>
+                <span>Buyer intent</span>
+                <textarea id="worker-buyer-intent" name="buyer_intent" rows="3" placeholder="Example: Compare home insurance quotes apples to apples"></textarea>
+              </label>
+              <button id="worker-create-brief" class="button button-primary" type="submit">Create worker brief</button>
+            </form>
+          </div>
+
+          <div id="worker-topic-list" class="growth-list empty">No worker topic decisions yet.</div>
+
+          <label class="brand-select-label" for="worker-brief-select">
+            <span>Active brief</span>
+            <select id="worker-brief-select"></select>
+          </label>
+
+          <div id="worker-brief-panel" class="growth-cycle-panel empty">Create a worker brief to export a sourced package.</div>
         </section>
 
         <section class="growth-panel" aria-labelledby="growth-cycles-title">
