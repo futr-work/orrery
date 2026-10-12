@@ -61,13 +61,13 @@ This is a working integration, not completion of the entire 16-item roadmap.
 | G03 unchanged drafts | Native no-op hold, separate delta and human-review acknowledgement; semantic information gain remains a review |
 | G06 internal graph | Bounded crawl graph and evidence-based placement proposals |
 | G07 buyer passages | Captured heading/answer mapping with honest sample limits |
-| G04 rendered HTML | Still unmeasured; recommendations and review expose that limitation |
+| G04 rendered HTML | Worker handoffs now capture/check desktop/mobile DOM and supplied interactions; site scans remain raw HTML |
 | G05 query-level intake | Page-level CSV support remains; separate query intake is not implemented |
-| G08 entity relationships | Cross-source entity ledger is not implemented |
+| G08 entity relationships | Worker briefs freeze reviewed brand facts with released/planned status; cross-source entity relationship inference remains deferred |
 | G09 citation landscape | Existing per-mission observations remain; cross-mission aggregation is not implemented |
 | G10 repeated prompt panels | Existing bounded missions/Forge remain; versioned repeated panels are not implemented |
-| G11 consolidation planning | Existing-page review remains; cross-page consolidation planner is not implemented |
-| G12 live revision verification | Publication remains user-reported |
+| G11 consolidation planning | Worker briefs propose refresh/section/new-page decisions from inventory; cross-page merge planning remains deferred |
+| G12 live revision verification | Worker handoffs independently check public HTML against approved revisions; legacy manual journal entries remain user-reported |
 | G13 source freshness | Link/date observations remain; external source revalidation is not implemented |
 | G14 controls and uncertainty | Compatible observational pre/post imports remain; holdout controls are not implemented |
 | G15 authenticated analytics | CSV imports remain; no accounts were connected |

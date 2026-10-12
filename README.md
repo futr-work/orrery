@@ -144,6 +144,13 @@ Exports preserve evidence mode and source identity.
 
 ## Verify
 
+**Improve pages → Worker handoff** prepares component-aware briefs for Grok/site
+workers, preserves reviewed brand facts, checks external drafts and imported
+desktop/mobile previews, and independently checks public HTML after publication.
+The local client does not publish or start schedules. See
+[worker handoff](docs/worker-handoff.md) for API/CLI instructions and the hosted
+Grok connection boundary.
+
 Reviewed Backlinko principles now guide scan recommendations and the existing-page
 draft workflow. See [the runtime integration](docs/backlinko-runtime.md) for the
 active behavior, source boundaries and remaining roadmap. Inspect the loaded
@@ -160,6 +167,8 @@ node tests/e2e_full_scan.mjs
 node tests/e2e_recommendations.mjs
 node tests/e2e_knowledge.mjs
 node tests/e2e_nvidia.mjs
+node tests/e2e_workers.mjs
+node tests/e2e_worker_handoff.mjs
 ```
 
 Unit/client tests use temporary data and offline transports. The browser E2E
