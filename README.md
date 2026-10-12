@@ -169,6 +169,7 @@ node tests/e2e_knowledge.mjs
 node tests/e2e_nvidia.mjs
 node tests/e2e_workers.mjs
 node tests/e2e_worker_handoff.mjs
+node tests/e2e_user_experience.mjs
 ```
 
 Unit/client tests use temporary data and offline transports. The browser E2E
