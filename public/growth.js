@@ -920,6 +920,12 @@
 
   function selectOpportunity(id) {
     state.selectedOpportunityId = id;
+    const opportunity = selectedOpportunity();
+    const target = els.workerTargetUrl;
+    if (target && opportunity && (!target.value.trim() || target.value === target.dataset.fromOpportunity)) {
+      target.value = text(opportunity.page_url || opportunity.url);
+      target.dataset.fromOpportunity = target.value;
+    }
     renderOpportunities();
   }
 
