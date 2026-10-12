@@ -27,6 +27,7 @@ from nvidia import NVIDIA_MODEL_NAME, NvidiaChatProvider
 from swarm import MissionRunner, iso_now, new_id
 from sitescan import SiteScanner, compare_scans, normalize_scan_url, normalize_scan_limits
 from growth import GrowthService
+from worker_integration import WorkerIntegrationService
 
 
 MAX_JSON_BODY_BYTES = 65_536
@@ -878,13 +879,47 @@ class OrreryHTTPServer(ThreadingHTTPServer):
         self.config = config
         self.scan_runner = scan_runner or SiteScanManager(store)
         self.growth = GrowthService(store, getattr(runner, "nvidia", None))
+        self.workers = WorkerIntegrationService(store, self.growth)
         self.csrf_token = secrets.token_urlsafe(32)
         host, port = self.server_address
         self.allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
         self.allowed_origins = {f"http://{host}" for host in self.allowed_hosts}
 
+    def worker_measurement(self, brief: dict[str, Any], action: str = "read", payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Reuse the existing observational journal; never start a model or publisher."""
+        project_id = brief["project_id"]
+        version = (brief.get("draft") or {}).get("version") or 1
+        request_id = f"worker:{brief['id']}:{version}"
+        with closing(self.store._connect()) as conn:
+            row = conn.execute("SELECT data_json FROM growth_cycles WHERE project_id = ? AND client_request_id = ?", (project_id, request_id)).fetchone()
+        cycle = json.loads(row["data_json"]) if row else None
+        if not cycle and action != "read" and brief.get("evidence"):
+            cycle = self.growth.create_draft(project_id, {
+                "page_url": brief["target_url"], "mode": "manual", "client_request_id": request_id,
+            })
+        if not cycle:
+            return {**brief, "measurement": {"status": "unavailable", "reason": "An existing captured page is needed for the measurement journal."}}
+        if action == "approve" and brief.get("approval") and cycle.get("status") == "draft_requires_human_review":
+            current = cycle["versions"][-1]
+            cycle = self.growth.approve(project_id, cycle["id"], {
+                "expected_hash": current["hash"], "expected_version": current["version"],
+                "revised_text": brief["draft"]["text"], "reviewer": brief["approval"].get("reviewer") or "operator",
+            })
+        if action == "verify-publication" and (brief.get("publication") or {}).get("status") == "verified" and cycle.get("status") == "approved" and (payload or {}).get("published_date"):
+            current = cycle["versions"][-1]
+            cycle = self.growth.record_publication(project_id, cycle["id"], {
+                "expected_hash": current["hash"], "expected_version": current["version"],
+                "url": brief["target_url"], "published_date": payload["published_date"],
+            })
+        return {**brief, "measurement": {"cycle_id": cycle["id"], "status": cycle["status"],
+                "version": version, "publication_date_basis": "operator-reported release date" if cycle.get("publication") else "release date unknown; evaluation waits for a reported date",
+                "baseline_import_ids": cycle.get("source_import_ids", []),
+                "evaluation_url": f"/api/projects/{project_id}/growth/cycles/{cycle['id']}/evaluate"}}
+
     def server_close(self) -> None:
-        self.scan_runner.close()
+        scan_runner = getattr(self, "scan_runner", None)
+        if scan_runner is not None:
+            scan_runner.close()
         super().server_close()
 
 
@@ -1004,6 +1039,7 @@ class Handler(BaseHTTPRequestHandler):
                         "site_scan_available": True,
                         "recommendations_available": True,
                         "growth_available": True,
+                        "worker_handoff_available": True,
                         "reviewed_guidance_available": knowledge_summary()["status"] == "active",
                         "live_unavailable_reason": None if self.server.config.openai_configured() else "openai_key_missing",
                         "nvidia_configured": self.server.config.nvidia_configured(),
@@ -1015,6 +1051,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/projects":
             self.json_response(self.server.store.list_projects())
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/workers", path)
+        if match:
+            result = self.server.workers.overview(match.group(1))
+            result["briefs"] = [self.server.worker_measurement(brief) for brief in result["briefs"]]
+            self.json_response(result)
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/workers/briefs/([^/]+)", path)
+        if match:
+            self.json_response(self.server.worker_measurement(self.server.workers.get_brief(match.group(1), match.group(2))))
             return
         match = re.fullmatch(r"/api/projects/([^/]+)/growth", path)
         if match:
@@ -1089,6 +1135,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def route_post(self, path: str) -> None:
         payload = self.read_json_body()
+        match = re.fullmatch(r"/api/projects/([^/]+)/workers/(facts|briefs)", path)
+        if match:
+            action = self.server.workers.save_fact if match.group(2) == "facts" else self.server.workers.create_brief
+            result = action(match.group(1), payload)
+            self.json_response(self.server.worker_measurement(result, "brief") if match.group(2) == "briefs" else result)
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/workers/briefs/([^/]+)/(draft|render|approve|verify-publication)", path)
+        if match:
+            actions = {"draft": self.server.workers.review_draft, "render": self.server.workers.record_render,
+                       "approve": self.server.workers.approve, "verify-publication": self.server.workers.verify_publication}
+            result = actions[match.group(3)](match.group(1), match.group(2), payload)
+            self.json_response(self.server.worker_measurement(result, match.group(3), payload))
+            return
         if path == "/api/config":
             if "openai_api_key" in payload:
                 self.server.config.set_openai_api_key(clean_text(payload["openai_api_key"], 20_000))
