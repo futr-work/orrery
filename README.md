@@ -18,9 +18,15 @@ multi-tenant service.
 
 ## First run
 
-The dashboard has three views: **Website check** for a scan and its findings,
-**AI answers** for buyer-question research, and **Saved reports** for previous
-scans and research. It opens on Website check with one primary action.
+The dashboard has four views: **Website check** for a scan and its findings,
+**AI answers** for buyer-question research, **Improve pages** for revisions,
+worker handoff and measurement, and **Saved reports** for previous scans and
+research. It opens on Website check with one primary action.
+
+The [October 16 systems review](docs/systems-thinking-review-2026-10-16.md)
+documents current evidence boundaries, reproduced verification/lifecycle gaps
+and the recommended order of updates. Those recommendations are not yet
+implemented product behavior.
 
 Enter `quoteotter.com` or a full URL and click **Scan website**. Orrery collects
 public HTML, records page metadata, paragraph excerpts, table structure and source links, checks technical/content/
