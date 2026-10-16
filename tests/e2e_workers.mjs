@@ -58,7 +58,7 @@ try {
   await page.locator('#worker-handoff-panel').waitFor({ state: 'visible' });
   const targetUrl = 'https://quoteotter.example/read/home-insurance-quotes/';
   await page.locator('#worker-target-url').fill(targetUrl);
-  await page.locator('#worker-buyer-intent').fill('Compare home insurance coverage');
+  await page.locator('#worker-buyer-intent').fill('Compare home insurance quotes and coverage');
   const [created] = await Promise.all([
     page.waitForResponse(response => response.url().endsWith('/workers/briefs') && response.request().method() === 'POST'),
     page.locator('#worker-create-brief').click(),
@@ -84,7 +84,7 @@ try {
   assert.equal(brief.render_checks.at(-1).status, 'pass', JSON.stringify(brief.render_checks));
   passed++;
   console.log('PASS: external draft → actual desktop/mobile DOM and interaction capture → checked preview');
-  brief = await api(root + `/briefs/${brief.id}/approve`, { expected_source_hash: brief.source_hash, expected_hash: brief.draft.hash, expected_version: brief.draft.version, reviewer: 'Browser fixture reviewer' });
+  brief = await api(root + `/briefs/${brief.id}/approve`, { expected_source_hash: brief.source_hash, expected_hash: brief.draft.hash, expected_version: brief.draft.version, reviewer: 'Browser fixture reviewer', adequacy_review: { buyer_task_satisfied: true, evidence_matches_claims: true, cta_matches_goal: true } });
   assert.ok(brief.approval);
   brief = await api(root + `/briefs/${brief.id}/verify-publication`, { expected_source_hash: brief.source_hash, expected_hash: brief.draft.hash, expected_version: brief.draft.version, url: targetUrl, published_date: '2026-09-21' });
   assert.equal(brief.publication.status, 'verified', JSON.stringify(brief.publication));

@@ -160,6 +160,9 @@ try {
   await page.locator("#worker-render-form button[type='submit']").click();
   await waitFor(async () => /Rendered proof passed/i.test(await byId(page, "growth-status").textContent()), { label: "render proof status" });
 
+  for (const key of ["buyer_task_satisfied", "evidence_matches_claims", "cta_matches_goal"]) {
+    await byId(page, `worker-adequacy-${key}`).check();
+  }
   await click(page, "worker-approve", "Approve worker brief");
   await waitFor(async () => /approved/i.test(await byId(page, "growth-status").textContent()), { label: "worker approval status" });
   await fill(page, "worker-published-date", "2026-09-21", "published date");
