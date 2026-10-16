@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from unittest import mock
 
 import growth
 import orrery
@@ -155,6 +156,80 @@ class GrowthLearningTests(unittest.TestCase):
         earlier = self.save_cycle(evaluation={"status": "observed", "recommendation": "Keep", "evaluated_at": "2026-10-01T00:00:00Z"}, updated_at="2026-10-10T00:00:00Z")
         later = {**earlier, "id": "later-observation", "evaluation": {"status": "observed", "recommendation": "Investigate", "evaluated_at": "2026-10-02T00:00:00Z"}}
         self.assertEqual(self.service._outcome_context(URL, [earlier, later], [])["latest_evaluation"]["cycle_id"], "later-observation")
+
+    def worker_draft(self, request="worker:brief-recovery:1"):
+        self.seed_pages()
+        self.service.import_metrics(self.project["id"], {"source_kind": "gsc", "start_date": "2026-09-01", "end_date": "2026-09-07",
+            "csv": f"URL,Clicks,Impressions,CTR,Position\n{URL},10,100,10%,8\n", "client_request_id": "worker-baseline"})
+        return {"mode": "manual", "page_url": URL, "client_request_id": request}
+
+    def test_interrupted_worker_placeholder_recovers_same_identity_and_frozen_baseline_once(self):
+        payload = self.worker_draft()
+        with mock.patch.object(self.service, "_save_cycle", side_effect=RuntimeError("interrupted after placeholder")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.service.create_draft(self.project["id"], payload)
+        original = self.service._cycles(self.project["id"])[0]
+        self.assertEqual(original["status"], "drafting")
+        self.assertEqual(original["versions"], [])
+        self.service.import_metrics(self.project["id"], {"source_kind": "gsc", "start_date": "2026-09-09", "end_date": "2026-09-15",
+            "csv": f"URL,Clicks,Impressions,CTR,Position\n{URL},20,100,20%,8\n", "client_request_id": "newer-import"})
+        provider = mock.Mock()
+        self.service.nvidia_provider = provider
+        recovered = self.service.recover_worker_cycle(self.project["id"], original["id"])
+        self.assertEqual(recovered["id"], original["id"])
+        self.assertEqual(recovered["status"], "draft_requires_human_review")
+        self.assertEqual(len(recovered["versions"]), 1)
+        for key in ("frozen_baseline_imports", "frozen_evidence", "source_import_ids", "source_scan_id", "opportunity_id", "client_request_id"):
+            self.assertEqual(recovered[key], original[key])
+        self.assertEqual(self.service.recover_worker_cycle(self.project["id"], original["id"]), recovered)
+        self.assertEqual(len(self.service._cycles(self.project["id"])), 1)
+        self.assertEqual(provider.mock_calls, [])
+
+    def test_worker_recovery_held_only_and_does_not_overwrite_an_advanced_cycle(self):
+        payload = self.worker_draft()
+        cycle = self.service.create_draft(self.project["id"], payload)
+        cycle.update(status="draft_held", versions=[], safe_error="RuntimeError", safe_error_reason="interrupted")
+        self.service._save_cycle(cycle)
+        original_draft_text = self.service._draft_text
+
+        def advance_while_building(current, payload):
+            result = original_draft_text(current, payload)
+            changed = {**current, "status": "superseded"}
+            self.service._save_cycle(changed)
+            return result
+
+        with mock.patch.object(self.service, "_draft_text", side_effect=advance_while_building):
+            retained = self.service.recover_worker_cycle(self.project["id"], cycle["id"])
+        self.assertEqual(retained["status"], "superseded")
+        self.assertEqual(retained["versions"], [])
+        cycle["status"] = "draft_held"
+        self.service._save_cycle(cycle)
+        recovered = self.service.recover_worker_cycle(self.project["id"], cycle["id"])
+        self.assertEqual(recovered["status"], "draft_requires_human_review")
+        self.assertNotIn("safe_error", recovered)
+
+    def test_worker_recovery_leaves_nonworker_nonmanual_and_nonempty_cycles_untouched(self):
+        payload = self.worker_draft()
+        cycle = self.service.create_draft(self.project["id"], payload)
+        for changes in ({}, {"mode": "nvidia", "versions": [], "status": "draft_held"},
+                        {"client_request_id": "independent-manual", "versions": [], "status": "drafting"}):
+            stored = {**cycle, **changes}
+            self.service._save_cycle(stored)
+            with mock.patch.object(self.service, "_draft_text", side_effect=AssertionError("must not regenerate")):
+                self.assertEqual(self.service.recover_worker_cycle(self.project["id"], stored["id"]), stored)
+
+    def test_worker_owned_approval_requires_internal_reconciliation(self):
+        cycle = self.service.create_draft(self.project["id"], self.worker_draft())
+        payload = {"expected_hash": cycle["versions"][-1]["hash"], "expected_version": 1, "revised_text": "Canonical worker revision."}
+        for attempted in ({**payload}, {key: value for key, value in payload.items() if key != "revised_text"}):
+            with self.assertRaisesRegex(ValueError, "worker.*reconciliation"):
+                self.service.approve(self.project["id"], cycle["id"], attempted)
+        retained = self.service._cycles(self.project["id"])[0]
+        self.assertEqual(retained["versions"], cycle["versions"])
+        self.assertEqual(retained["approvals"], [])
+        approved = self.service.approve(self.project["id"], cycle["id"], payload, worker_reconciliation=True)
+        self.assertEqual(approved["status"], "approved")
+        self.assertEqual(approved["versions"][-1]["text"], payload["revised_text"])
 
 
 if __name__ == "__main__":

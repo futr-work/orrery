@@ -412,7 +412,32 @@ class GrowthService:
         cycle["updated_at"] = _now()
         return self._save_cycle(cycle)
 
-    def approve(self, project_id: str, cycle_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def recover_worker_cycle(self, project_id: str, cycle_id: str) -> dict[str, Any]:
+        """Finish an interrupted manual worker placeholder from its frozen inputs."""
+        with self.store._lock:
+            with closing(self.store._connect()) as conn:
+                cycle = self._cycle_from_row(conn, project_id, cycle_id)
+            if (cycle.get("mode") != "manual" or not (cycle.get("client_request_id") or "").startswith("worker:")
+                    or cycle.get("status") not in {"drafting", "draft_held"} or cycle.get("versions")):
+                return cycle
+            original = json.dumps(cycle, sort_keys=True)
+            text, model_raw = self._draft_text(cycle, {})
+            with closing(self.store._connect()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = self._cycle_from_row(conn, project_id, cycle_id)
+                if json.dumps(current, sort_keys=True) != original:
+                    return current
+                self._add_version(current, text, source="manual_guided", model_raw=model_raw)
+                current["status"] = "draft_requires_human_review"
+                current["timeline"] = self._timeline("draft_ready")
+                current.pop("safe_error", None)
+                current.pop("safe_error_reason", None)
+                self._journal(current, "worker_placeholder_recovered", {"source": "frozen_manual_evidence"})
+                current["updated_at"] = _now()
+                self._write_cycle(conn, current)
+            return current
+
+    def approve(self, project_id: str, cycle_id: str, payload: dict[str, Any], *, worker_reconciliation: bool = False) -> dict[str, Any]:
         expected = _clean(payload.get("expected_hash") or payload.get("hash"), 80)
         expected_version = payload.get("expected_version") or payload.get("local_version")
         if not expected or expected_version is None:
@@ -420,6 +445,8 @@ class GrowthService:
         with self.store._lock, closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             cycle = self._cycle_from_row(conn, project_id, cycle_id)
+            if (cycle.get("client_request_id") or "").startswith("worker:") and not worker_reconciliation:
+                raise ValueError("worker-owned cycles require worker reconciliation for approval")
             if cycle["status"] not in {"draft_requires_human_review", "approved"}:
                 raise ValueError("cycle is not ready for approval")
             current = cycle["versions"][-1]
