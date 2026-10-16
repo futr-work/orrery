@@ -114,11 +114,11 @@ class SandboxMissionBehaviorTests(OrreryIntegrationCase):
 class ForgeBehaviorTests(OrreryIntegrationCase):
     def completed_mission_with_finding(self):
         mission = self.completed_sandbox_mission("forge-source-mission")
-        supported = [
-            finding for finding in mission["findings"] if finding["status"] == "supported"
+        candidates = [
+            finding for finding in mission["findings"] if finding.get("target_source_id")
         ]
-        self.assertGreater(len(supported), 0)
-        return mission, supported[0]
+        self.assertGreater(len(candidates), 0)
+        return mission, candidates[0]
 
     def completed_sandbox_mission(self, client_request_id):
         project = self.create_project("Atlas Grove", "local")

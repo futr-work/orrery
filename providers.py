@@ -282,6 +282,26 @@ class SandboxCorpus:
         return answer_from_sources(project, intent, sources, label="rehearsal corpus")
 
 
+_NEGATIVE_SUPPORT_CUE = re.compile(r"\b(not|never|cannot|can't|unsupported|unsuitable|avoid|lacks?|without)\b", re.I)
+
+
+def passage_support_status(project: dict[str, Any], intent: str, text: str) -> str:
+    """Conservative sandbox evidence gate, not an API-answer semantic judge."""
+    brand = project["brand"].lower()
+    lowered = normalize_space(text).lower()
+    if not brand or brand not in lowered:
+        return "unknown"
+    if _NEGATIVE_SUPPORT_CUE.search(lowered):
+        # A negative cue blocks the sandbox endorsement; it does not prove contradiction.
+        return "unknown"
+    terms = tokenize(intent) - tokenize(project["brand"]) - {
+        "research", "whether", "appears", "answer", "engine", "results", "find", "cited", "which", "does", "explain",
+    }
+    if len(terms & tokenize(text)) < 2:
+        return "unknown"
+    return "supported"
+
+
 def answer_from_sources(
     project: dict[str, Any],
     intent: str,
@@ -321,8 +341,13 @@ def answer_from_sources(
         for source in chosen
         if str(get(source, "kind")) == "competitor" and str(get(source, "title"))
     ]
-    if owned_chosen and any(brand_lower in str(get(source, "text")).lower() for source in owned_chosen):
-        strongest = str(get(owned_chosen[0], "title"))
+    supported = [source for source in owned_chosen if passage_support_status(project, intent, str(get(source, "text"))) == "supported"]
+    support_status = "supported" if supported else "unknown"
+    if any(brand_lower in str(get(source, "text")).lower() and _NEGATIVE_SUPPORT_CUE.search(str(get(source, "text"))) for source in owned_chosen):
+        support_status = "unknown"
+        supported = []
+    if supported:
+        strongest = str(get(supported[0], "title"))
         text = (
             f"For the tested intent, {project['brand']} is supported by owned evidence in {strongest}. "
             f"The {label} also preserves source excerpts for verification."
@@ -345,6 +370,7 @@ def answer_from_sources(
         "citations": citations,
         "brand_present": brand_present,
         "owned_citation": owned_citation,
+        "support_status": support_status,
         "sources": chosen,
     }
 

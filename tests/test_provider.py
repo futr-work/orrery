@@ -642,7 +642,7 @@ class RunnerBudgetAndCancellationTests(unittest.TestCase):
     def test_found_owned_finding_includes_owned_followup_source_evidence(self):
         data_dir, store, runner, project = self.make_store_runner_and_project()
         self.addCleanup(data_dir.cleanup)
-        mission = {"id": "mis_followup", "intent": "Check owned follow-up evidence."}
+        mission = {"id": "mis_followup", "intent": "What owned proof supports cashflow planning?"}
         answer = {
             "text": "The answer names only a competitor.",
             "citations": [],

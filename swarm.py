@@ -16,6 +16,7 @@ from providers import (
     excerpt,
     fetch_public_page,
     normalize_space,
+    passage_support_status,
     source_record_from_corpus,
     tokenize,
     url_matches_domain,
@@ -160,6 +161,7 @@ class MissionRunner:
         source_ids = [self.store.add_source(mission_id, source) for source in stored_sources]
         self.store.complete_task(mission_id, source_task, f"Preserved {len(source_ids)} sources with provenance labels.")
 
+        followup_observation = None
         followup_task_id = None
         followup_source_found = False
         if mission["mode"] == "live":
@@ -194,9 +196,7 @@ class MissionRunner:
                     followup_task_id,
                     f"Collected follow-up answer {followup_answer_id} for coordinator question.",
                 )
-                if followup_answer["brand_present"] and followup_answer["owned_citation"]:
-                    answer = followup_answer
-                    answer_id = followup_answer_id
+                followup_observation = (followup_mission, followup_answer_id, followup_answer, followup_sources)
             elif coordinator_result["action"] == "inspect_owned":
                 followup_task_id = self.store.add_task(
                     mission_id,
@@ -251,6 +251,11 @@ class MissionRunner:
         preserved_sources = self.store.get_mission(mission_id).get("sources", [])
         finding = self.build_finding(project, mission, answer_id, answer, preserved_sources, followup_source_found)
         self.store.add_finding(mission_id, finding)
+        if followup_observation:
+            followup_mission, followup_answer_id, followup_answer, followup_sources = followup_observation
+            followup_finding = self.build_finding(project, followup_mission, followup_answer_id, followup_answer, followup_sources, False)
+            followup_finding["answer_role"] = "followup"
+            self.store.add_finding(mission_id, followup_finding)
         self.store.complete_task(mission_id, verifier_task, f"Finding classified as {finding['status']}.")
         self.store.add_event(mission_id, "Verifier", finding["summary"], "finding")
         final_status = "completed"
@@ -365,6 +370,22 @@ class MissionRunner:
         elif not question:
             action = "stop"
             reason = "Coordinator chose answer_followup without a bounded question."
+        else:
+            from quality import BAD_HUMAN_CLARIFY
+            prior = {normalize_space(str(item.get("query", ""))).lower() for item in fresh.get("answers", [])}
+            terms = tokenize(mission["intent"]) - tokenize(project["brand"])
+            repeated_terms = any(tokenize(question) == tokenize(item) for item in [mission["intent"], *prior])
+            if repeated_terms or question.lower() in prior or question.lower() == normalize_space(mission["intent"]).lower():
+                action, reason = "stop", "repeated_query"
+            elif BAD_HUMAN_CLARIFY.search(question):
+                action, reason = "stop", "human_clarification_request"
+            elif len(terms & tokenize(question)) < 2 and not (
+                project["brand"].lower() in question.lower()
+                and bool(tokenize(question) & {"evidence", "citation", "citations", "supports", "compare", "contradiction"})
+            ):
+                action, reason = "stop", "not_tied_to_research_intent"
+            if action == "stop":
+                question = ""
         if raw_decision.get("estimated_usd"):
             try:
                 self.store.add_estimated_cost(mission_id, float(raw_decision["estimated_usd"]))
@@ -544,6 +565,30 @@ class MissionRunner:
         sources: list[dict[str, Any]],
         followup_source_found: bool,
     ) -> dict[str, Any]:
+        relevant_owned = [source for source in sources if self.is_project_owned_source(project, source)
+                          and passage_support_status(project, mission["intent"], source.get("text", "")) == "supported"]
+        finding = self._classify_finding(project, mission, answer_id, answer, sources, followup_source_found and bool(relevant_owned))
+        finding.update({"question": mission["intent"], "answer_role": "primary", "observation_status": "observed",
+                        "repair_status": "hypothesis" if relevant_owned else "unconfirmed",
+                        "repair_hypothesis": "A relevant preserved passage may support a controlled content test; causal improvement is unmeasured." if relevant_owned else "No adequate owned passage has been established for this question."})
+        cited_urls = {evidence_url_key(item.get("url", "")) for item in answer.get("citations", [])}
+        targets = [source for source in relevant_owned if evidence_url_key(source.get("url", "")) in cited_urls] or relevant_owned
+        if not targets:
+            targets = [source for source in sources if self.is_project_owned_source(project, source)]
+        if len(targets) == 1:
+            finding["target_source_id"] = targets[0]["id"]
+            finding["affected_urls"] = [targets[0]["url"]]
+        return finding
+
+    def _classify_finding(
+        self,
+        project: dict[str, Any],
+        mission: dict[str, Any],
+        answer_id: str,
+        answer: dict[str, Any],
+        sources: list[dict[str, Any]],
+        followup_source_found: bool,
+    ) -> dict[str, Any]:
         evidence = [{"answer_id": answer_id, "quote": excerpt(answer["text"], [project["brand"]])}]
         followup_source_found = followup_source_found and any(
             self.is_project_owned_source(project, source) for source in sources
@@ -588,10 +633,10 @@ class MissionRunner:
             return {
                 "id": new_id("find"),
                 "type": "visibility",
-                "title": "Owned evidence surfaced in answer",
+                "title": "Brand mention and owned citation observed",
                 "severity": "low",
                 "status": "supported",
-                "summary": f"{project['brand']} appeared with owned-source support for the tested intent.",
+                "summary": f"The answer mentioned {project['brand']} and cited its domain; semantic endorsement is unclassified.",
                 "evidence": evidence,
                 "proposed_action": "Preserve the cited owned page and monitor whether third-party corroboration changes.",
                 "verification_plan": "Rerun the same bounded mission and compare citation labels against this baseline.",
@@ -627,7 +672,7 @@ class MissionRunner:
                 "title": "Observed answer omitted brand",
                 "severity": "high",
                 "status": "inconclusive",
-                "summary": f"The observed answer omitted {project['brand']}; no adequate owned follow-up source was preserved.",
+                "summary": f"The observed answer omitted {project['brand']}; an adequate owned repair passage remains unconfirmed.",
                 "evidence": evidence,
                 "proposed_action": "Collect or author a factual owned passage before testing a repair.",
                 "verification_plan": "Run Forge only after a source-backed candidate exists.",
@@ -667,6 +712,12 @@ class MissionRunner:
         candidate_text = candidate or (
             f"{project['brand']} has factual details that must be tested against the frozen evidence."
         )
+        intervention_docs = self._intervention_docs(project, baseline_docs, candidate_text, finding)
+        query = finding.get("question") or mission["intent"]
+        conditions = self._forge_conditions(finding_id, query, baseline_docs, candidate_text, intervention_docs)
+        target = self._forge_target(project, baseline_docs, finding)
+        conditions.update({"target_source_id": target["id"], "target_url": target["url"]})
+        conditions["falsification_checks"] = self._falsification_checks(project, query, candidate_text)
         call_count = 2 if mission["mode"] == "live" else 2
         reserve = 2 * PROVIDER_REQUEST_RESERVATION_USD if mission["mode"] == "live" else 0.0
         ok, reason = self.store.reserve_budget_if_available(mission_id, call_count, reserve, {"completed", "partial"})
@@ -691,7 +742,7 @@ class MissionRunner:
                 "intervention_brand_present": False,
                 "delta": 0,
                 "mode": "nvidia-controlled" if mission["mode"] == "nvidia" else "api-controlled" if mission["mode"] == "live" else "rehearsal",
-                "conditions": self._forge_conditions(finding_id, mission["intent"], baseline_docs, candidate_text),
+                "conditions": conditions,
             },
         )
         try:
@@ -700,16 +751,15 @@ class MissionRunner:
                 if not provider or not provider.configured():
                     raise RuntimeError("Forge requires the selected provider's configured API key")
                 baseline_text = self._format_evidence(baseline_docs)
-                intervention_docs = self._intervention_docs(project, baseline_docs, candidate_text)
                 intervention_text = self._format_evidence(intervention_docs)
                 baseline_result = provider.answer_fixed_evidence(
-                    mission["intent"],
+                    query,
                     baseline_text,
                     timeout_seconds=self.store.remaining_seconds(mission_id, 35.0),
                 )
                 self.ensure_not_cancelled(mission_id)
                 intervention_result = provider.answer_fixed_evidence(
-                    mission["intent"],
+                    query,
                     intervention_text,
                     timeout_seconds=self.store.remaining_seconds(mission_id, 35.0),
                 )
@@ -721,14 +771,14 @@ class MissionRunner:
                     intervention_result["text"],
                     project["brand"],
                     "nvidia-controlled" if mission["mode"] == "nvidia" else "api-controlled",
-                    self._forge_conditions(finding_id, mission["intent"], baseline_docs, candidate_text, intervention_docs),
+                    conditions,
                 )
                 self.store.add_estimated_cost(
                     mission_id,
                     float(baseline_result.get("estimated_usd", 0.0)) + float(intervention_result.get("estimated_usd", 0.0)),
                 )
             else:
-                forge = self._forge_locally(forge_id, finding_id, candidate_text, baseline_docs, project, mission["intent"])
+                forge = self._forge_locally(forge_id, finding_id, candidate_text, baseline_docs, project, query, intervention_docs, conditions)
             self.store.set_forge(mission_id, forge)
             self.store.complete_task(mission_id, forge_task, f"Forge completed with delta={forge['delta']}.")
         except Exception as exc:
@@ -763,27 +813,34 @@ class MissionRunner:
         project: dict[str, Any],
         baseline_docs: list[dict[str, Any]],
         candidate: str,
+        finding: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        changed = False
-        docs = []
-        for doc in baseline_docs:
-            next_doc = dict(doc)
-            if not changed and not str(next_doc.get("id", "")).endswith(":summary") and url_matches_domain(next_doc.get("url", ""), project["domain"]):
-                next_doc["text"] = candidate
-                next_doc["kind"] = "owned"
-                changed = True
-            docs.append(next_doc)
-        if not changed:
-            docs.append(
-                {
-                    "id": "candidate_owned_passage",
-                    "url": f"https://{project['domain']}/orrery-candidate",
-                    "title": f"{project['brand']} candidate owned passage",
-                    "text": candidate,
-                    "kind": "owned",
-                }
-            )
-        return docs
+        target = self._forge_target(project, baseline_docs, finding)
+        return [{**doc, "text": candidate} if doc is target else dict(doc) for doc in baseline_docs]
+
+    def _forge_target(
+        self,
+        project: dict[str, Any],
+        baseline_docs: list[dict[str, Any]],
+        finding: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        finding = finding or {}
+        targets = [doc for doc in baseline_docs if self.is_project_owned_source(project, doc)
+                   and not str(doc.get("id", "")).endswith(":summary")]
+        urls = {evidence_url_key(url) for url in finding.get("affected_urls", [])}
+        if urls:
+            targets = [doc for doc in targets if evidence_url_key(doc.get("url", "")) in urls]
+            if len(urls) != 1:
+                raise ValueError("Forge requires one unambiguous preserved owned target; select a single affected URL")
+        target_id = finding.get("target_source_id")
+        evidence_ids = {item.get("source_id") for item in finding.get("evidence", []) if item.get("source_id")}
+        if target_id:
+            targets = [doc for doc in targets if doc.get("id") == target_id]
+        elif not urls and evidence_ids:
+            targets = [doc for doc in targets if doc.get("id") in evidence_ids]
+        if len(targets) != 1:
+            raise ValueError("Forge requires one unambiguous preserved owned target for this finding")
+        return targets[0]
 
     def _format_evidence(self, docs: list[dict[str, Any]]) -> str:
         return "\n\n".join(
@@ -799,17 +856,20 @@ class MissionRunner:
         candidate: str,
         intervention_docs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        changed = [doc for doc, baseline in zip(intervention_docs or [], baseline_docs) if doc.get("text") != baseline.get("text")]
         return {
             "finding_id": finding_id,
             "evidence_lock": True,
             "query": query,
+            "target_source_id": changed[0].get("id") if len(changed) == 1 else None,
+            "target_url": changed[0].get("url") if len(changed) == 1 else None,
             "baseline_sources": [
                 {"id": doc.get("id"), "url": doc.get("url"), "title": doc.get("title"), "text": doc.get("text")}
                 for doc in baseline_docs
             ],
             "intervention_sources": [
                 {"id": doc.get("id"), "url": doc.get("url"), "title": doc.get("title"), "text": doc.get("text")}
-                for doc in (intervention_docs or self._intervention_docs({"domain": "", "brand": ""}, baseline_docs, candidate))
+                for doc in (intervention_docs if intervention_docs is not None else baseline_docs)
             ],
         }
 
@@ -821,8 +881,11 @@ class MissionRunner:
         baseline_docs: list[dict[str, Any]],
         project: dict[str, Any],
         query: str,
+        intervention_docs: list[dict[str, Any]] | None = None,
+        conditions: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        intervention_docs = self._intervention_docs(project, baseline_docs, candidate)
+        if intervention_docs is None:
+            intervention_docs = self._intervention_docs(project, baseline_docs, candidate)
         baseline = answer_from_sources(project, query, baseline_docs, label="Forge baseline evidence")
         intervention = answer_from_sources(project, query, intervention_docs, label="Forge intervention evidence")
         return self._forge_from_answers(
@@ -833,7 +896,9 @@ class MissionRunner:
             intervention["text"],
             project["brand"],
             "rehearsal",
-            self._forge_conditions(finding_id, query, baseline_docs, candidate, intervention_docs),
+            conditions or self._forge_conditions(finding_id, query, baseline_docs, candidate, intervention_docs),
+            baseline.get("support_status", "unknown"),
+            intervention.get("support_status", "unknown"),
         )
 
     def _forge_from_answers(
@@ -846,9 +911,19 @@ class MissionRunner:
         brand: str,
         mode: str,
         conditions: dict[str, Any],
+        baseline_support: str = "unknown",
+        intervention_support: str = "unknown",
     ) -> dict[str, Any]:
         baseline_present = brand.lower() in baseline_answer.lower()
         intervention_present = brand.lower() in intervention_answer.lower()
+        # API prose is not a calibrated semantic verdict. Mention counts remain observations.
+        delta = 0
+        known = {"supported", "contradicted"}
+        if baseline_support in known and intervention_support in known:
+            delta = int(intervention_support == "supported") - int(baseline_support == "supported")
+        result_status = "supported_improvement" if delta > 0 else "no_supported_improvement"
+        if "unknown" in {baseline_support, intervention_support}:
+            result_status = "inconclusive"
         return {
             "id": forge_id,
             "status": "completed",
@@ -857,7 +932,22 @@ class MissionRunner:
             "intervention_answer": intervention_answer,
             "baseline_brand_present": baseline_present,
             "intervention_brand_present": intervention_present,
-            "delta": int(intervention_present) - int(baseline_present),
+            "delta": delta,
+            "mention_delta": int(intervention_present) - int(baseline_present),
+            "baseline_support_status": baseline_support,
+            "intervention_support_status": intervention_support,
+            "result_status": result_status,
+            "support_assessment_method": "sandbox_lexical_rehearsal" if mode == "rehearsal" else "unclassified_api_prose",
+            "falsification_checks": conditions.get("falsification_checks", []),
             "mode": mode,
             "conditions": conditions,
         }
+
+    def _falsification_checks(self, project: dict[str, Any], query: str, candidate: str) -> list[dict[str, Any]]:
+        controls = {"missing": "", "irrelevant": project["brand"],
+                    "contradicted": f"{project['brand']} is not supported for {query}. {candidate}"}
+        return [{"control": name, "method": "deterministic_sandbox_evidence_gate", "evidence": text,
+                 "support_status": passage_support_status(project, query, text),
+                 "passed": passage_support_status(project, query, text) != "supported",
+                 "scope": "Checks the evidence gate only; does not measure provider robustness or customer impact."}
+                for name, text in controls.items()]
