@@ -365,7 +365,7 @@ class GrowthService:
     def overview(self, project_id: str) -> dict[str, Any]:
         project = self.store.get_project(project_id)
         imports = self._imports(project_id)
-        cycles = self._cycles(project_id)
+        cycles = [{**cycle, "measurement_readiness": self._measurement_readiness(cycle, imports)} for cycle in self._cycles(project_id)]
         scan = self.store.latest_project_scan(project_id, require_pages=True)
         return {"project_id": project_id, "imports": imports, "opportunities": self._opportunities(project, imports), "pages": self._captured_pages(project, scan), "cycles": cycles, "knowledge": self._knowledge_summary(), "limits": {"max_csv_bytes": MAX_CSV_BYTES, "max_rows": MAX_ROWS, "max_opportunities": 5, "draft_status": "draft_requires_human_review"}}
 
@@ -491,6 +491,7 @@ class GrowthService:
             followups = [imports[item] for item in follow_ids]
             baseline = cycle.get("frozen_baseline_imports") or [imports[item] for item in cycle.get("source_import_ids", []) if item in imports]
             result = self._evaluate_windows(cycle["target_url"], baseline, followups, cycle.get("publication") or {})
+            result["evaluated_at"] = _now()
             cycle["evaluation"] = result
             cycle["evaluations"] = (cycle.get("evaluations") or [])[-19:] + [result]
             self._journal(cycle, "evaluated", {"status": result.get("status"), "recommendation": result.get("recommendation")})
@@ -504,7 +505,8 @@ class GrowthService:
             row = conn.execute("SELECT data_json FROM growth_cycles WHERE id = ? AND project_id = ?", (cycle_id, project_id)).fetchone()
         if not row:
             raise KeyError("growth cycle not found")
-        return _json_loads(row["data_json"], {})
+        cycle = _json_loads(row["data_json"], {})
+        return {**cycle, "measurement_readiness": self._measurement_readiness(cycle, self._imports(project_id))}
 
     def export_markdown(self, cycle: dict[str, Any]) -> str:
         version = (cycle.get("versions") or [{}])[-1]
@@ -609,6 +611,65 @@ class GrowthService:
             context["editorial_review"] = review
         return context
 
+    def _measurement_readiness(self, cycle: dict[str, Any], imports: list[dict[str, Any]]) -> dict[str, str]:
+        baseline = cycle.get("frozen_baseline_imports") or []
+        evaluation = cycle.get("evaluation") or {}
+        publication = cycle.get("publication") or {}
+        if evaluation:
+            if evaluation.get("status") == "observed":
+                return {"status": "observed", "reason": "Comparable target observations recorded; causal effect and statistical reliability remain unestablished.", "next_action": "Review the observed deltas and uncertainty before deciding on further work."}
+            return {"status": "inconclusive", "reason": evaluation.get("reason") or "Comparison evidence is insufficient.", "next_action": "Review the missing evidence and supply compatible target follow-up data." if baseline else "Import a baseline, then start a new measured revision; retain this prior work."}
+        if not baseline:
+            return {"status": "missing_baseline", "reason": "This revision has no frozen analytics baseline.", "next_action": "Import a baseline, then start a new measured revision; retain this prior work."}
+        if not publication:
+            return {"status": "awaiting_release", "reason": "Publication has not been recorded for this revision.", "next_action": "Complete review and record the actual release through the existing publication workflow."}
+        if not publication.get("published_date"):
+            return {"status": "awaiting_release_date", "reason": "The recorded release has no publication date.", "next_action": "Record the actual publication date before selecting follow-up windows."}
+        followups = []
+        for base in baseline:
+            candidates = [item for item in imports if item.get("source_kind") == base.get("source_kind") and item.get("conversion_goal") == base.get("conversion_goal") and item.get("traffic_segment") == base.get("traffic_segment")]
+            match = next((item for item in candidates if self._evaluate_windows(cycle["target_url"], [base], [item], publication).get("status") == "observed"), None)
+            if not match:
+                return {"status": "awaiting_followup", "reason": "Comparable target follow-up data is missing or insufficient for a baseline source.", "next_action": "Import equal-length, nonoverlapping target data after the actual release, with the same source, goal and segment."}
+            followups.append(match)
+        return {"status": "ready_for_evaluation", "reason": "Compatible target comparison imports are available; no evaluation is recorded.", "next_action": "Review and select the compatible follow-up imports, then evaluate the observation."}
+
+    def _outcome_context(self, url: str, cycles: list[dict[str, Any]], imports: list[dict[str, Any]]) -> dict[str, Any]:
+        related = sorted((cycle for cycle in cycles if cycle.get("target_url", "").rstrip("/") == url.rstrip("/")), key=lambda cycle: (cycle.get("updated_at", ""), cycle.get("created_at", "")), reverse=True)
+        # Earlier worker draft versions remain historical records, not separate pending jobs.
+        latest_worker_revision: dict[str, int] = {}
+        for cycle in related:
+            request = cycle.get("client_request_id") or ""
+            if request.startswith("worker:"):
+                identity, _, version = request.rpartition(":")
+                if version.isdigit():
+                    latest_worker_revision[identity] = max(latest_worker_revision.get(identity, 0), int(version))
+        active = []
+        for cycle in related:
+            identity, _, version = (cycle.get("client_request_id") or "").rpartition(":")
+            superseded_revision = identity in latest_worker_revision and version.isdigit() and int(version) < latest_worker_revision[identity]
+            if not superseded_revision and cycle.get("status") not in {"evaluated", "cancelled", "superseded"}:
+                active.append(cycle)
+        evaluated = sorted((cycle for cycle in related if cycle.get("evaluation")), key=lambda cycle: cycle["evaluation"].get("evaluated_at") or cycle.get("updated_at", ""), reverse=True)
+        published = sorted((cycle for cycle in related if cycle.get("publication")), key=lambda cycle: cycle["publication"].get("reported_at") or cycle.get("updated_at", ""), reverse=True)
+        latest_evaluation = {"cycle_id": evaluated[0]["id"], **evaluated[0]["evaluation"]} if evaluated else None
+        latest_publication = {"cycle_id": published[0]["id"], **published[0]["publication"]} if published else None
+        adverse = bool(latest_evaluation and latest_evaluation.get("recommendation") == "Investigate")
+        if adverse:
+            reason = "The latest recorded target comparison includes an adverse observation; its cause is unproven."
+            next_action = "Review the adverse observation and existing work before starting another revision."
+        elif active:
+            readiness = self._measurement_readiness(active[0], imports)
+            reason = "An existing revision for this page is still pending. " + readiness["reason"]
+            next_action = "Continue the existing revision. " + readiness["next_action"]
+        elif latest_evaluation:
+            reason = latest_evaluation.get("reason") or "A previous target observation is available for review."
+            next_action = "Review the prior observation and uncertainty before selecting a new revision."
+        else:
+            reason = "No pending revision or recorded outcome exists for this page."
+            next_action = "Review captured evidence and choose whether to start a measured revision."
+        return {"active_cycles": [{"id": cycle["id"], "status": cycle["status"], "updated_at": cycle.get("updated_at"), "measurement_readiness": self._measurement_readiness(cycle, imports)} for cycle in active], "latest_evaluation": latest_evaluation, "latest_publication": latest_publication, "needs_attention": adverse or bool(active), "reason": reason, "next_action": next_action}
+
     def _opportunities(self, project: dict[str, Any], imports: list[dict[str, Any]]) -> list[dict[str, Any]]:
         from recommendations import build_scan_recommendations, same_project_page
         scan = self.store.latest_project_scan(project["id"], require_pages=True)
@@ -619,7 +680,7 @@ class GrowthService:
             advice = build_scan_recommendations(scan, project)
         except Exception:
             advice = {}
-        page_by_url = {p.get("url"): p for p in pages if p.get("url")}
+        cycles = self._cycles(project["id"])
         actions = [a for a in advice.get("actions", []) if isinstance(a, dict)] or [a for a in advice.get("investigations", []) if isinstance(a, dict)]
         by_url: dict[str, dict[str, Any]] = {}
         for page in pages:
@@ -629,9 +690,14 @@ class GrowthService:
             posthog = self._baseline(imports, "posthog", url)
             action = related[0] if related else {"title": "Review captured page evidence", "reason": "The page has captured scan evidence and imported performance can be reviewed.", "issue_type": "page_review"}
             ev = self._page_evidence(page, action)
+            outcome_context = self._outcome_context(url, cycles, imports)
             score = self._score(gsc, posthog, action)
+            if outcome_context["latest_evaluation"] and outcome_context["latest_evaluation"].get("recommendation") == "Investigate":
+                score += 20
+            elif outcome_context["active_cycles"]:
+                score -= 20
             action_type = self._action_type(action)
-            by_url[url] = {"id": _stable_id("gopp", scan.get("id", ""), url, action.get("id") or action.get("title", "")), "page_url": url, "title": page.get("title") or page.get("h1", [""])[0] if isinstance(page.get("h1"), list) and page.get("h1") else page.get("title") or url, "why": _clean(action.get("reason") or action.get("title") or "Review this existing captured page.", 500), "action_type": action_type, "scan_id": scan.get("id"), "evidence": ev, "gsc_baseline": gsc or {"status": "unknown"}, "posthog_baseline": posthog or {"status": "unknown"}, "source_import_ids": [m["import_id"] for m in [gsc, posthog] if m and m.get("import_id")], "score": score, **self._review_context(page, action, action_type)}
+            by_url[url] = {"id": _stable_id("gopp", scan.get("id", ""), url, action.get("id") or action.get("title", "")), "page_url": url, "title": page.get("title") or page.get("h1", [""])[0] if isinstance(page.get("h1"), list) and page.get("h1") else page.get("title") or url, "why": _clean(action.get("reason") or action.get("title") or "Review this existing captured page.", 500), "action_type": action_type, "scan_id": scan.get("id"), "evidence": ev, "gsc_baseline": gsc or {"status": "unknown"}, "posthog_baseline": posthog or {"status": "unknown"}, "source_import_ids": [m["import_id"] for m in [gsc, posthog] if m and m.get("import_id")], "score": score, "outcome_context": outcome_context, **self._review_context(page, action, action_type)}
         return sorted(by_url.values(), key=lambda item: item["score"], reverse=True)[:5]
 
     def _page_evidence(self, page: dict[str, Any], action: dict[str, Any]) -> list[dict[str, str]]:
@@ -670,9 +736,9 @@ class GrowthService:
     def _score(self, gsc: dict[str, Any] | None, posthog: dict[str, Any] | None, action: dict[str, Any]) -> float:
         score = 1.0
         if gsc:
-            score += float(gsc.get("impressions") or 0) / 100 + max(0, 20 - float(gsc.get("position") or 20))
+            score += min(3, math.log10(1 + float(gsc.get("impressions") or 0)))
         if posthog:
-            score += float(posthog.get("sessions") or 0) / 50
+            score += min(3, math.log10(1 + float(posthog.get("sessions") or 0)))
         if action.get("impact_status") == "unmeasured":
             score += 1
         return score
@@ -987,11 +1053,12 @@ class GrowthService:
     def _evaluate_windows(self, url: str, baseline: list[dict[str, Any]], followups: list[dict[str, Any]], publication: dict[str, Any]) -> dict[str, Any]:
         if not baseline or not followups:
             return {"status": "needs_more_data", "reason": "baseline and follow-up imports are required"}
-        if {item["source_kind"] for item in baseline} != {item["source_kind"] for item in followups} or len(followups) != len(baseline):
+        if {item["source_kind"] for item in baseline} != {item["source_kind"] for item in followups} or len(followups) != len(baseline) or len({item["source_kind"] for item in baseline}) != len(baseline):
             return {"status": "needs_more_data", "reason": "exactly one matching follow-up import is required for each baseline source kind"}
         publication_date = publication.get("published_date")
         deltas = []
         favorable = []
+        gains = []
         for base in baseline:
             match = next((f for f in followups if f.get("source_kind") == base.get("source_kind") and f.get("conversion_goal") == base.get("conversion_goal") and f.get("traffic_segment") == base.get("traffic_segment")), None)
             if not match:
@@ -1011,17 +1078,22 @@ class GrowthService:
             if not before or not after:
                 return {"status": "needs_more_data", "reason": "target URL metrics are missing from one comparison window"}
             keys = ["clicks", "impressions", "ctr", "position"] if base["source_kind"] == "gsc" else ["sessions", "conversions", "conversion_rate"]
+            exposure_key = "impressions" if base["source_kind"] == "gsc" else "sessions"
+            if any(not isinstance(metric.get(exposure_key), (int, float)) or metric[exposure_key] <= 0 for metric in (before, after)):
+                return {"status": "needs_more_data", "reason": f"no exposure for target URL in one or both {base['source_kind']} comparison windows"}
+            if any(not isinstance(metric.get(key), (int, float)) or not math.isfinite(metric[key]) for metric in (before, after) for key in keys):
+                return {"status": "needs_more_data", "reason": f"target URL {base['source_kind']} comparison metrics are undefined"}
             observed = {k: self._delta(after.get(k), before.get(k)) for k in keys}
             if base["source_kind"] == "gsc":
-                favorable.append((observed.get("clicks") or 0) >= 0 and (observed.get("position") is None or observed.get("position") <= 0))
+                favorable.append(observed["clicks"] >= 0 and observed["ctr"] >= 0 and observed["position"] <= 0)
+                gains.append(observed["clicks"] > 0)
             else:
-                favorable.append((observed.get("conversions") or 0) >= 0 and (observed.get("conversion_rate") is None or observed.get("conversion_rate") >= 0))
+                favorable.append(observed["conversions"] >= 0 and observed["conversion_rate"] >= 0)
+                gains.append(observed["conversions"] > 0)
             deltas.append({"source_kind": base["source_kind"], "baseline_import_id": base["id"], "followup_import_id": match["id"], "window_days": _days(base["start_date"], base["end_date"]), "observed_deltas": observed, "interpretation": "observed change only; not causal proof"})
-        exposure = any(any((m.get("clicks") or m.get("impressions") or m.get("sessions") or m.get("conversions") or 0) > 0 for m in item.get("metrics", [])) for item in baseline + followups)
-        if not exposure:
-            return {"status": "needs_more_data", "reason": "no exposure or sessions available for evaluation"}
-        recommendation = "Keep" if deltas and all(favorable) else "Investigate"
-        return {"status": "observed", "deltas": deltas, "recommendation": recommendation, "causality": "not_claimed"}
+        unchanged = all(value == 0 for delta in deltas for value in delta["observed_deltas"].values())
+        recommendation = "No measurable change" if unchanged else "Keep" if all(favorable) and any(gains) else "Investigate" if not all(favorable) else "Review"
+        return {"status": "observed", "deltas": deltas, "recommendation": recommendation, "causality": "not_claimed", "uncertainty": "Descriptive comparison only; statistical significance, durability, confounding and causal effect are not established. Review before acting, including on small changes."}
 
     def _delta(self, after: Any, before: Any) -> float | None:
         if after is None or before is None:
