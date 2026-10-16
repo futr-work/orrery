@@ -40,6 +40,8 @@ hosts/origins are rejected. These are single-operator, loopback APIs.
 | GET | `/workers/briefs/:brief_id` | Reopen/export the saved handoff |
 | POST | `/workers/briefs/:brief_id/draft` | Check an external draft |
 | POST | `/workers/briefs/:brief_id/render` | Import bounded desktop/mobile DOM evidence |
+| POST | `/workers/briefs/:brief_id/live-render` | Import exact public-target desktop/mobile interaction proof |
+| POST | `/workers/briefs/:brief_id/reconcile` | Retry measurement projection from the saved revision |
 | POST | `/workers/briefs/:brief_id/approve` | Approve the current draft and checked preview |
 | POST | `/workers/briefs/:brief_id/verify-publication` | Independently fetch the reported public URL |
 
@@ -141,7 +143,8 @@ Approve the exact checked draft and preview using the dashboard or:
 
 ```sh
 python3 scripts/orrery_worker.py --project PROJECT_ID approve \
-  --brief BRIEF_ID --hash DRAFT_HASH --version 1 --reviewer 'Reviewer name'
+  --brief BRIEF_ID --hash DRAFT_HASH --version 1 --source-hash SOURCE_HASH \
+  --reviewer 'Reviewer name' --attest-buyer-task --attest-evidence --attest-cta
 ```
 
 After your existing site worker publishes the approved revision, submit its URL:
@@ -149,7 +152,8 @@ After your existing site worker publishes the approved revision, submit its URL:
 ```sh
 python3 scripts/orrery_worker.py --project PROJECT_ID verify-publication \
   --brief BRIEF_ID --hash DRAFT_HASH --version 1 \
-  --url https://your-site.example/existing-page
+  --source-hash SOURCE_HASH --url https://your-site.example/existing-page \
+  --published-date 2026-10-16
 ```
 
 Orrery independently fetches public HTML using its existing protected fetcher.
@@ -158,6 +162,32 @@ HTML match verifies the returned text/structure, not JavaScript rendering, Googl
 indexing, citations, ranking improvement or publisher account identity. Missing
 content, changed destination, failures and incomplete evidence stay partial or
 unverified. A changed draft invalidates its previous approval and preview.
+
+Approval requires an explicit reviewer and all three `adequacy_review` bits:
+`buyer_task_satisfied`, `evidence_matches_claims`, and `cta_matches_goal`.
+These are operator attestations. Structural checks alone cannot prove adequacy.
+Identical draft/review retries preserve revision, preview, approval and history.
+Changed text or evidence references create a new revision.
+
+For functional components, capture the actual public target using the same
+`--checks-file` and submit the packet with CLI action `live-render`. Preview
+receipts do not establish live functionality. Each passed interaction must carry
+positive `assertion_count` and `result_observed: true`; legacy empty assertions
+remain unknown. Imported live DOM is still worker-reported; public HTML readback
+is independent. A calculator requires both forms of evidence.
+
+Current applicability is computed on reads without rewriting frozen evidence.
+Relevant page, project or cited-fact changes block draft work. Legacy briefs need
+recapture into a new brief. An unchanged new scan or unrelated fact does not
+invalidate current work.
+
+A deployment can legitimately change the target page before readback. Only a
+page-only freshness change with an exact approved revision offers a delivery
+exception. The live-render or verify-publication request must explicitly include
+`accept_deployment_change: true` and `reviewer` (dashboard checkbox or JSON file).
+Project/fact changes cannot use this exception. Successful readback binds the
+review to the current page fingerprint; a later change invalidates it. This does
+not unlock stale draft work or replace its measurement baseline.
 
 ## Connecting Grok Bot
 
@@ -188,9 +218,26 @@ to unlock its measurement workflow after successful public readback. The date of
 verification is not substituted for the release date. Use **Review traffic and
 conversions** to open the linked cycle and compare suitable follow-up imports.
 
+A failed journal projection leaves the durable worker result visible as
+`measurement.sync_status: pending`. POST `reconcile` with
+`expected_source_hash`, `expected_hash` and `expected_version`, or use the retry
+button. It recovers interrupted manual placeholders from frozen inputs without
+model calls or a new cycle. GET remains read-only. Worker-owned journal copy is
+read-only and approval goes through the worker brief. An existing divergent
+approved journal produces `conflict`; review it and start a new worker revision
+instead of projecting publication onto different text.
+
+Keep/Investigate decisions require target-specific exposure in comparable before
+and after windows. Zero exposure and unchanged metrics do not establish a win.
+Prior outcomes and active work feed the bounded opportunity list; all historical
+cycles remain accessible. These observations do not establish causation.
+
 ## Verification
 
-The full Python discovery suite passed 223 tests with `ResourceWarning` elevated.
+Current verification is recorded in the
+[October 16 implementation record](systems-correctness-fixes-2026-10-16.md).
+
+Historical October 12 verification: the full Python discovery suite passed 223 tests with `ResourceWarning` elevated.
 The subsequently added occupied-port regression also passed. Existing dashboard
 and scan client checks passed (43), as did three worker capture/readback journeys,
 one complete handoff UI journey and four existing growth UI journeys. Browser

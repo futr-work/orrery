@@ -24,9 +24,9 @@ worker handoff and measurement, and **Saved reports** for previous scans and
 research. It opens on Website check with one primary action.
 
 The [October 16 systems review](docs/systems-thinking-review-2026-10-16.md)
-documents current evidence boundaries, reproduced verification/lifecycle gaps
-and the recommended order of updates. Those recommendations are not yet
-implemented product behavior.
+records the original evidence boundaries and reproduced gaps. The
+[implemented systems fixes](docs/systems-correctness-fixes-2026-10-16.md) describe
+the current revision, recovery, delivery and measurement behavior.
 
 Enter `quoteotter.com` or a full URL and click **Scan website**. Orrery collects
 public HTML, records page metadata, paragraph excerpts, table structure and source links, checks technical/content/
@@ -133,6 +133,8 @@ Select a finding and review/edit a factual candidate passage. Forge compares the
 same question under a frozen baseline and an owned-passage intervention.
 Rehearsal reruns the local retriever/answer generator; live runs two controlled
 model requests without web search. Zero or negative changes are valid.
+An exact target and finding question are required. Mention changes are separate
+from supported improvement; unclassified semantic support stays inconclusive.
 A replay result is not evidence that a published page improved live visibility.
 
 ## Controls
@@ -175,6 +177,7 @@ node tests/e2e_knowledge.mjs
 node tests/e2e_nvidia.mjs
 node tests/e2e_workers.mjs
 node tests/e2e_worker_handoff.mjs
+node tests/e2e_systems_updates.mjs
 node tests/e2e_user_experience.mjs
 ```
 
