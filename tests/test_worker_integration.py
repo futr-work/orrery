@@ -54,6 +54,7 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertEqual(url, TARGET_URL)
         return {
             "status_code": 200,
+            "html": f"<main><p>Direct answer Comparison table Proof block Next step Buyer checklist</p><table><tr><td>Factor</td></tr></table><a href=\"{TARGET_URL}\">Source</a><a href=\"/quotes\">Request a quote</a></main>",
             "visible_text": "Direct answer Compare home insurance quotes apples to apples by matching dwelling limits, deductibles and claim service. Comparison table Factor What to compare. Proof block QuoteOtter only uses licensed carrier quotes. Next step request a quote. Buyer checklist compare dwelling, deductible and claims service.",
         }
 
@@ -107,20 +108,22 @@ class WorkerIntegrationTests(unittest.TestCase):
             "expected_version": reviewed["draft"]["version"],
             "collector": "orrery-playwright",
             "viewports": [
-                {"name": "desktop", "width": 1440, "height": 900, "final_url": TARGET_URL, "visible_text": draft_text, "tables": [{"headers": ["Factor", "What to compare"], "rows": [["Deductible", "Wind and hail"]]}], "links": [{"text": "request a quote", "url": "https://quoteotter.example/quotes"}], "horizontal_overflow_px": 0, "console_errors": []},
-                {"name": "mobile", "width": 390, "height": 844, "final_url": TARGET_URL, "visible_text": draft_text, "tables": [{"headers": ["Factor", "What to compare"], "rows": [["Deductible", "Wind and hail"]]}], "links": [{"text": "request a quote", "url": "https://quoteotter.example/quotes"}], "horizontal_overflow_px": 0, "console_errors": []},
+                {"name": "desktop", "width": 1440, "height": 900, "final_url": TARGET_URL, "visible_text": draft_text, "tables": [{"headers": ["Factor", "What to compare"], "rows": [["Deductible", "Wind and hail"]]}], "links": [{"text": "Source", "url": TARGET_URL}, {"text": "request a quote", "url": "https://quoteotter.example/quotes"}], "horizontal_overflow_px": 0, "console_errors": []},
+                {"name": "mobile", "width": 390, "height": 844, "final_url": TARGET_URL, "visible_text": draft_text, "tables": [{"headers": ["Factor", "What to compare"], "rows": [["Deductible", "Wind and hail"]]}], "links": [{"text": "Source", "url": TARGET_URL}, {"text": "request a quote", "url": "https://quoteotter.example/quotes"}], "horizontal_overflow_px": 0, "console_errors": []},
             ],
         })
         self.assertEqual(render["render_checks"][-1]["status"], "pass")
 
         approved = self.service.approve(self.project["id"], brief["id"], {
+            "reviewer": "Tester",
+            "adequacy_review": {"buyer_task_satisfied": True, "evidence_matches_claims": True, "cta_matches_goal": True},
             "expected_source_hash": brief["source_hash"],
             "expected_hash": reviewed["draft"]["hash"],
             "expected_version": reviewed["draft"]["version"],
-            "reviewer": "Wendy",
+
         })
         self.assertEqual(approved["status"], "approved_for_site_worker")
-        self.assertEqual(approved["approval"]["reviewer"], "Wendy")
+        self.assertEqual(approved["approval"]["reviewer"], "Tester")
 
         published = self.service.verify_publication(self.project["id"], brief["id"], {
             "expected_source_hash": brief["source_hash"],
@@ -191,8 +194,8 @@ class WorkerIntegrationTests(unittest.TestCase):
             "expected_hash": reviewed["draft"]["hash"],
             "expected_version": reviewed["draft"]["version"],
             "viewports": [
-                {"name": "desktop", "visible_text": reviewed["draft"]["text"], "tables": [{"rows": 1}], "links": [{"text": "Next step", "url": "#"}]},
-                {"name": "mobile", "visible_text": reviewed["draft"]["text"], "links": [{"text": "Next step", "url": "#"}]},
+                {"name": "desktop", "visible_text": reviewed["draft"]["text"], "tables": [{"rows": 1}], "links": [{"text": "Source", "url": TARGET_URL}, {"text": "Request a quote", "url": "https://quoteotter.example/quotes"}]},
+                {"name": "mobile", "visible_text": reviewed["draft"]["text"], "links": [{"text": "Source", "url": TARGET_URL}, {"text": "Request a quote", "url": "https://quoteotter.example/quotes"}]},
             ],
         })
         self.assertEqual(partial["render_checks"][-1]["status"], "partial")
@@ -210,12 +213,14 @@ class WorkerIntegrationTests(unittest.TestCase):
             "expected_hash": first["draft"]["hash"],
             "expected_version": first["draft"]["version"],
             "viewports": [
-                {"name": "desktop", "visible_text": first["draft"]["text"], "tables": [{"rows": 1}], "links": [{"text": "Next step", "url": "#"}]},
-                {"name": "mobile", "visible_text": first["draft"]["text"], "tables": [{"rows": 1}], "links": [{"text": "Next step", "url": "#"}]},
+                {"name": "desktop", "visible_text": first["draft"]["text"], "tables": [{"rows": 1}], "links": [{"text": "Source", "url": TARGET_URL}, {"text": "Request a quote", "url": "https://quoteotter.example/quotes"}]},
+                {"name": "mobile", "visible_text": first["draft"]["text"], "tables": [{"rows": 1}], "links": [{"text": "Source", "url": TARGET_URL}, {"text": "Request a quote", "url": "https://quoteotter.example/quotes"}]},
             ],
         })
         self.assertEqual(rendered["render_checks"][-1]["status"], "pass")
         approved = self.service.approve(self.project["id"], brief["id"], {
+            "reviewer": "Tester",
+            "adequacy_review": {"buyer_task_satisfied": True, "evidence_matches_claims": True, "cta_matches_goal": True},
             "expected_source_hash": brief["source_hash"],
             "expected_hash": first["draft"]["hash"],
             "expected_version": first["draft"]["version"],
@@ -246,12 +251,14 @@ class WorkerIntegrationTests(unittest.TestCase):
             "expected_hash": reviewed["draft"]["hash"],
             "expected_version": reviewed["draft"]["version"],
             "viewports": [
-                {"name": "desktop", "visible_text": draft_text, "tables": [{"rows": 1}], "links": [{"text": "Next step", "url": "#"}]},
-                {"name": "mobile", "visible_text": draft_text, "tables": [{"rows": 1}], "links": [{"text": "Next step", "url": "#"}]},
+                {"name": "desktop", "visible_text": draft_text, "tables": [{"rows": 1}], "links": [{"text": "Source", "url": TARGET_URL}, {"text": "Request a quote", "url": "https://quoteotter.example/quotes"}]},
+                {"name": "mobile", "visible_text": draft_text, "tables": [{"rows": 1}], "links": [{"text": "Source", "url": TARGET_URL}, {"text": "Request a quote", "url": "https://quoteotter.example/quotes"}]},
             ],
         })
         self.assertEqual(rendered["render_checks"][-1]["status"], "pass")
         approved = self.service.approve(self.project["id"], brief["id"], {
+            "reviewer": "Tester",
+            "adequacy_review": {"buyer_task_satisfied": True, "evidence_matches_claims": True, "cta_matches_goal": True},
             "expected_source_hash": brief["source_hash"],
             "expected_hash": reviewed["draft"]["hash"],
             "expected_version": reviewed["draft"]["version"],

@@ -23,7 +23,7 @@ def preview_html(server):
 <section><h2>Proof block</h2><a href="{HOME_INSURANCE_URL}">Captured source</a></section>
 <section><h2>Buyer checklist</h2><ul><li>Read coverage limits</li><li>Compare exclusions</li></ul></section>
 <section><h2>Estimate helper</h2><form onsubmit="return false"><label for="estimate-budget">Budget</label><input id="estimate-budget" type="number"><button id="estimate-calc" type="button" onclick="document.getElementById('estimate-result').textContent='Input recorded: '+document.getElementById('estimate-budget').value">Check input</button><output id="estimate-result"></output></form></section>
-<section><h2>Next step</h2><a href="#estimate-budget">Review comparison inputs</a></section></main></body></html>'''
+<section><h2>Next step</h2><a href="https://quoteotter.example/quotes">Request a quote</a></section></main></body></html>'''
 
 
 def preview_text(server):
@@ -51,7 +51,7 @@ def main():
     server = orrery.build_server(args.port, Path(args.data_dir))
     server.RequestHandlerClass = FixtureHandler
     seed_fixture(server.store)
-    server.workers.fetcher = lambda url: {"url": url, "status_code": 200, "visible_text": preview_text(server), "content_type": "text/html"}
+    server.workers.fetcher = lambda url: {"url": url, "status_code": 200, "html": preview_html(server), "content_type": "text/html"}
     print("Offline worker fixture ready", flush=True)
     try:
         server.serve_forever()

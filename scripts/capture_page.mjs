@@ -23,7 +23,7 @@ if (Buffer.byteLength(input) > 2000000) throw new Error('Brief exceeds 2MB');
 const brief = JSON.parse(input);
 if (!brief.draft?.hash || !brief.draft?.version) throw new Error('Review a draft before capturing its preview');
 const tasks = args.includes('--checks-file') ? JSON.parse(fs.readFileSync(get('--checks-file'), 'utf8')).tasks : [];
-if (!Array.isArray(tasks) || tasks.length > 5 || tasks.some(t => !Array.isArray(t.steps) || t.steps.length > 10 || !Array.isArray(t.expect) || t.expect.length > 5)) throw new Error('Use at most five interaction tasks, ten steps and five assertions each');
+if (!Array.isArray(tasks) || tasks.length > 5 || tasks.some(t => !Array.isArray(t.steps) || !t.steps.length || t.steps.length > 10 || !Array.isArray(t.expect) || !t.expect.length || t.expect.length > 5 || t.expect.some(check => !String(check.text || '').trim()))) throw new Error('Each interaction task needs one to ten steps and one to five nonempty result assertions; at most five tasks');
 if (!['http:', 'https:'].includes(preview.protocol) || preview.username || preview.password) throw new Error('Use an HTTP(S) preview without credentials');
 
 function publicAddress(address) {
@@ -134,8 +134,8 @@ try {
           const text = await page.locator(String(check.selector)).first().innerText({ timeout: 3000 });
           if (!text.includes(String(check.text))) throw new Error('Expected task result was absent');
         }
-        interactions.push({ name: String(task.name).slice(0, 160), status: 'passed' });
-      } catch (error) { interactions.push({ name: String(task.name).slice(0, 160), status: 'failed', reason: error.message.slice(0, 300) }); }
+        interactions.push({ name: String(task.name).slice(0, 160), status: 'passed', assertion_count: task.expect.length, result_observed: true });
+      } catch (error) { interactions.push({ name: String(task.name).slice(0, 160), status: 'failed', assertion_count: task.expect.length, result_observed: false, reason: error.message.slice(0, 300) }); }
     }
     const dom = await page.evaluate(() => {
       const shown = element => { const rect = element.getBoundingClientRect(); const css = getComputedStyle(element); return rect.width > 0 && rect.height > 0 && css.visibility !== 'hidden' && css.display !== 'none'; };

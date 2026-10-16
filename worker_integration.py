@@ -9,6 +9,7 @@ import urllib.error
 import urllib.parse
 import uuid
 from contextlib import closing
+from html.parser import HTMLParser
 from typing import Any, Callable
 
 from growth import MAX_DRAFT_CHARS, _unsupported_numeric_claims
@@ -243,7 +244,7 @@ class WorkerIntegrationService:
         with closing(self.store._connect()) as conn:
             existing = conn.execute("SELECT data_json FROM worker_briefs WHERE project_id = ? AND client_request_id = ?", (project_id, request_id)).fetchone()
             if existing:
-                return _json_loads(existing["data_json"], {})
+                return self._with_applicability(_json_loads(existing["data_json"], {}))
         facts = [fact for fact in self._facts(project_id) if fact.get("status") == "approved"]
         evidence = self._evidence_for(project, target_url)
         buyer_intent = _clean(payload.get("buyer_intent") or payload.get("intent"), 1000)
@@ -271,6 +272,7 @@ class WorkerIntegrationService:
             "created_at": now,
             "updated_at": now,
             "source_hash": _hash_json(source_payload),
+            "source_binding": self._source_binding(project, target_url, facts, payload),
             "evidence": evidence,
             "facts": facts,
             "topic_decision": topic_decision,
@@ -288,12 +290,12 @@ class WorkerIntegrationService:
                 raise ValueError("worker brief limit reached")
             row = conn.execute("SELECT data_json FROM worker_briefs WHERE project_id = ? AND client_request_id = ?", (project_id, request_id)).fetchone()
             if row:
-                return _json_loads(row["data_json"], {})
+                return self._with_applicability(_json_loads(row["data_json"], {}))
             conn.execute(
                 "INSERT INTO worker_briefs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (brief["id"], project_id, request_id, target_url, brief["status"], now, now, brief["source_hash"], json.dumps(brief, allow_nan=False)),
+                (brief["id"], project_id, request_id, target_url, brief["status"], now, now, brief["source_hash"], json.dumps({key: value for key, value in brief.items() if key != "applicability"}, allow_nan=False)),
             )
-        return brief
+        return self._with_applicability(brief)
 
     def get_brief(self, project_id: str, brief_id: str) -> dict[str, Any]:
         return self._brief(project_id, brief_id)
@@ -309,20 +311,26 @@ class WorkerIntegrationService:
         with self.store._lock, closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             brief = self._brief_from_row(conn, project_id, brief_id)
+            self._assert_applicable(brief)
             expected_source = _clean(payload.get("expected_source_hash"), 80)
             if expected_source and expected_source != brief.get("source_hash"):
                 raise ValueError("expected_source_hash does not match current brief")
             cited = self._cited_quotes(brief, payload)
+            refs = self._normalize_refs(payload.get("evidence_refs") or [])
+            source = _clean(payload.get("source") or "worker", 40)
+            previous = brief.get("draft") or {}
+            if previous and previous.get("text") == draft_text and previous.get("source") == source and self._normalize_refs(previous.get("evidence_refs") or []) == refs:
+                return self._with_applicability(brief)
             checks = self._draft_checks(brief, draft_text, cited)
             draft = {
                 "version": int((brief.get("draft") or {}).get("version") or 0) + 1,
                 "created_at": _now(),
-                "source": _clean(payload.get("source") or "worker", 40),
+                "source": source,
                 "text": draft_text,
                 "hash": _hash_text(draft_text),
                 "checks": checks,
                 "status": "held" if any(check["status"] == "fail" for check in checks) else "needs_render_review",
-                "evidence_refs": payload.get("evidence_refs") or [],
+                "evidence_refs": refs,
             }
             previous = brief.get("draft")
             if previous:
@@ -332,15 +340,18 @@ class WorkerIntegrationService:
                     "status": previous.get("status"),
                     "replaced_at": _now(),
                 }]
+            candidate = {**brief, "draft": draft}
+            self._assert_applicable(candidate)
             brief["draft"] = draft
             brief["render_checks"] = []
+            brief["live_render_checks"] = []
             brief["approval"] = None
             brief["publication"] = None
             brief["status"] = draft["status"]
             brief["updated_at"] = _now()
             self._journal(brief, "draft_reviewed", {"status": draft["status"], "hash": draft["hash"]})
             self._write_brief(conn, brief)
-        return brief
+        return self._with_applicability(brief)
 
     def record_render(self, project_id: str, brief_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -354,14 +365,53 @@ class WorkerIntegrationService:
             self._assert_expected(payload, brief, draft)
             packet = self._normalize_render_packet(payload)
             checks = self._render_checks(brief, draft, packet)
-            record = {"recorded_at": _now(), "source": "worker-reported rendered DOM packet", "packet": packet, "checks": checks, "status": "pass" if all(check["status"] == "pass" for check in checks) else "partial"}
+            record = {"recorded_at": _now(), "completeness_status": "pass" if all(check["status"] == "pass" for check in checks if check["id"].startswith("component_")) else "partial", "functionality_status": "worker_reported" if self._interactions_passed(packet["viewports"]) else "unknown", "adequacy_status": "unreviewed", "source": "worker-reported rendered DOM packet", "packet": packet, "checks": checks, "status": "pass" if all(check["status"] == "pass" for check in checks) else "partial"}
             brief["render_checks"] = (brief.get("render_checks") or [])[-4:] + [record]
             if draft and draft.get("status") != "held":
                 brief["status"] = "render_checked" if record["status"] == "pass" else "render_partial"
             brief["updated_at"] = _now()
             self._journal(brief, "render_recorded", {"status": record["status"]})
             self._write_brief(conn, brief)
-        return brief
+        return self._with_applicability(brief)
+
+    def record_live_render(self, project_id: str, brief_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("live render payload must be a JSON object")
+        if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > MAX_RENDER_PACKET_BYTES:
+            raise ValueError("render packet exceeds 64KB")
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            brief = self._brief_from_row(conn, project_id, brief_id)
+            draft = brief.get("draft") or {}
+            self._assert_expected(payload, brief, draft, allow_delivery=True)
+            if not brief.get("approval"):
+                raise ValueError("live render requires an approved brief")
+            url = _public_url(payload.get("url") or brief["target_url"])
+            if url != brief["target_url"]:
+                raise ValueError("live render URL must match the exact approved target")
+            packet = self._normalize_render_packet(payload)
+            dimensions = {item["name"]: (item["width"], item["height"]) for item in packet["viewports"]}
+            if len(dimensions) != len(packet["viewports"]) or any(width <= 0 or height <= 0 for width, height in dimensions.values()) or dimensions["desktop"][0] == dimensions["mobile"][0]:
+                raise ValueError("live render requires distinct desktop/mobile viewport dimensions")
+            if any(not item.get("final_url") or _public_url(item["final_url"]) != url for item in packet["viewports"]):
+                raise ValueError("every live viewport final URL must match the exact approved target")
+            checks = self._render_checks(brief, draft, packet)
+            # Captured interactions prove only what the reporting worker asserts.
+            interactions_present = self._interactions_passed(packet["viewports"])
+            checks.append({"id": "live_interactions", "status": "pass" if interactions_present else "warn", "message": "Worker reports successful live interactions in every viewport." if interactions_present else "Live interaction evidence is missing or failed in a viewport."})
+            target_fingerprint = self._page_binding(project_id, brief["target_url"])["fingerprint"]
+            record = {"target_fingerprint": target_fingerprint, "recorded_at": _now(), "source": "worker-reported live rendered DOM packet", "independently_fetched": False, "url": url, "expected_hash": draft["hash"], "expected_version": draft["version"], "source_hash": brief["source_hash"], "packet": packet, "checks": checks, "status": "pass" if all(check["status"] == "pass" for check in checks) else "partial"}
+            brief["live_render_checks"] = (brief.get("live_render_checks") or [])[-4:] + [record]
+            if brief.get("publication"):
+                brief["publication_history"] = (brief.get("publication_history") or [])[-9:] + [dict(brief["publication"])]
+                brief["publication"]["functionality_basis"] = "worker-reported live interaction packet; not an independent browser observation"
+                brief["publication"]["functionality_status"] = self._functionality_status(brief, draft, url)
+                brief["publication"]["status"] = "verified" if self._publication_complete(brief, brief["publication"]) else "partial"
+                brief["status"] = "publication_verified" if brief["publication"]["status"] == "verified" else "publication_partial"
+            brief["updated_at"] = _now()
+            self._journal(brief, "live_render_recorded", {"status": record["status"], "url": url})
+            self._write_brief(conn, brief)
+        return self._with_applicability(brief)
 
     def approve(self, project_id: str, brief_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -376,14 +426,22 @@ class WorkerIntegrationService:
             latest_render = (brief.get("render_checks") or [])[-1] if brief.get("render_checks") else None
             if not latest_render or latest_render.get("status") != "pass":
                 raise ValueError("approval requires a passing rendered DOM packet")
-            reviewer = _clean(payload.get("reviewer") or "operator", 80)
-            approval = {"reviewer": reviewer, "approved_at": _now(), "draft_hash": draft.get("hash"), "draft_version": draft.get("version"), "source_hash": brief.get("source_hash"), "basis": "operator approval after draft and rendered packet checks; CMS publication not performed by Orrery"}
+            reviewer = _clean(payload.get("reviewer"), 80)
+            adequacy = payload.get("adequacy_review")
+            if not reviewer or not isinstance(adequacy, dict) or not all(adequacy.get(key) is True for key in ("buyer_task_satisfied", "evidence_matches_claims", "cta_matches_goal")):
+                raise ValueError("approval requires reviewer and explicit adequacy_review for buyer_task_satisfied, evidence_matches_claims, and cta_matches_goal")
+            previous = brief.get("approval") or {}
+            if previous.get("reviewer") == reviewer and previous.get("draft_hash") == draft.get("hash") and previous.get("draft_version") == draft.get("version") and previous.get("source_hash") == brief.get("source_hash") and all((previous.get("adequacy_review") or {}).get(key) is True for key in ("buyer_task_satisfied", "evidence_matches_claims", "cta_matches_goal")):
+                return self._with_applicability(brief)
+            attestation = {key: True for key in ("buyer_task_satisfied", "evidence_matches_claims", "cta_matches_goal")}
+            attestation.update({"reviewer": reviewer, "reviewed_at": _now(), "basis": "operator attestation; not machine-verified semantic adequacy"})
+            approval = {"adequacy_review": attestation, "reviewer": reviewer, "approved_at": _now(), "draft_hash": draft.get("hash"), "draft_version": draft.get("version"), "source_hash": brief.get("source_hash"), "basis": "operator approval after draft and rendered packet checks; CMS publication not performed by Orrery"}
             brief["approval"] = approval
             brief["status"] = "approved_for_site_worker"
             brief["updated_at"] = _now()
             self._journal(brief, "approved", {"reviewer": reviewer, "hash": draft.get("hash")})
             self._write_brief(conn, brief)
-        return brief
+        return self._with_applicability(brief)
 
     def verify_publication(self, project_id: str, brief_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -392,9 +450,10 @@ class WorkerIntegrationService:
         with closing(self.store._connect()) as conn:
             brief = self._brief_from_row(conn, project_id, brief_id)
             draft = brief.get("draft") or {}
-            self._assert_expected(payload, brief, draft)
+            self._assert_expected(payload, brief, draft, allow_delivery=True)
             if not brief.get("approval"):
                 raise ValueError("publication verification requires an approved brief")
+            checked_target_fingerprint = self._page_binding(project_id, brief["target_url"])["fingerprint"]
             url = _public_url(payload.get("url") or brief.get("target_url"))
             if not _same_project(project, url) or url.rstrip("/") != str(brief.get("target_url", "")).rstrip("/"):
                 raise ValueError("publication URL must match the approved target page")
@@ -407,37 +466,69 @@ class WorkerIntegrationService:
         http_status = int(fetched.get("status_code") or 0)
         html = fetched.get("html") if isinstance(fetched.get("html"), str) else ""
         publication_viewports = [self._publication_viewport(html, visible)] if html else None
-        component_hits = self._component_hits(brief.get("component_plan") or [], visible, viewports=publication_viewports)
-        final_matches = final_url.rstrip("/") == url.rstrip("/") and _same_project(project, final_url)
+        component_hits = self._component_hits(brief.get("component_plan") or [], visible, viewports=publication_viewports, brief=brief)
+        final_matches = final_url == url and _same_project(project, final_url)
         http_ok = 200 <= http_status <= 299
-        status = "verified" if exact and final_matches and http_ok and all(hit["status"] == "pass" for hit in component_hits) else "partial"
+        content_status = "verified" if exact and final_matches and http_ok else "partial"
+        structure_status = ("verified" if all(hit["status"] == "pass" for hit in component_hits) else "partial") if html else "unknown"
+        functionality_status = self._functionality_status(brief, draft, url)
+        adequacy_status = "attested" if (brief.get("approval") or {}).get("adequacy_review") else "unreviewed"
         publication = {
             "checked_at": _now(),
+            "target_fingerprint": checked_target_fingerprint,
             "url": url,
             "final_url": final_url,
-            "status": status,
+            "status": "partial",
+            "content_status": content_status,
+            "structure_status": structure_status,
+            "functionality_status": functionality_status,
+            "functionality_basis": "worker-reported live interaction packet; not an independent browser observation" if functionality_status != "unknown" else "No bound live interaction packet.",
+            "adequacy_status": adequacy_status,
             "http_status": http_status,
             "content_hash": _hash_text(visible),
             "readback_mode": "raw_html_structure" if html else "text_snapshot",
             "expected_hash": draft.get("hash"),
+            "expected_version": draft.get("version"),
+            "source_hash": brief.get("source_hash"),
             "exact_draft_present": exact,
             "final_url_matches": final_matches,
             "component_checks": component_hits,
             "basis": "safe public fetch readback; search ranking and conversion impact not claimed",
         }
+        reported_date = _clean(payload.get("reported_published_date") or payload.get("published_date"), 20)
+        if reported_date:
+            try:
+                reported_date = dt.date.fromisoformat(reported_date).isoformat()
+            except ValueError as exc:
+                raise ValueError("reported_published_date must be an ISO date") from exc
         with self.store._lock, closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             brief = self._brief_from_row(conn, project_id, brief_id)
             draft = brief.get("draft") or {}
-            self._assert_expected(payload, brief, draft)
+            self._assert_expected(payload, brief, draft, allow_delivery=True)
             if not brief.get("approval"):
                 raise ValueError("publication verification requires an approved brief")
+            current_target_fingerprint = self._page_binding(project_id, brief["target_url"])["fingerprint"]
+            if current_target_fingerprint != checked_target_fingerprint:
+                raise ValueError("target page evidence changed during delivery verification; retry with the current evidence")
+            if brief["applicability"].get("delivery_check_available") and publication["content_status"] == "verified" and publication["structure_status"] == "verified":
+                publication["deployment_change_review"] = {"reviewer": _clean(payload.get("reviewer"), 80), "target_fingerprint": current_target_fingerprint, "source_hash": brief["source_hash"], "draft_hash": draft["hash"], "version": draft["version"], "basis": "operator attestation"}
+            publication["functionality_status"] = self._functionality_status(brief, draft, url)
+            publication["adequacy_status"] = "attested" if (brief.get("approval") or {}).get("adequacy_review") else "unreviewed"
+            if reported_date:
+                publication["reported_published_date"] = reported_date
+            elif (brief.get("publication") or {}).get("reported_published_date"):
+                publication["reported_published_date"] = brief["publication"]["reported_published_date"]
+            status = "verified" if self._publication_complete(brief, publication) else "partial"
+            publication["status"] = status
+            if brief.get("publication"):
+                brief["publication_history"] = (brief.get("publication_history") or [])[-9:] + [brief["publication"]]
             brief["publication"] = publication
             brief["status"] = "publication_verified" if status == "verified" else "publication_partial"
             brief["updated_at"] = _now()
             self._journal(brief, "publication_checked", {"status": status, "url": url})
             self._write_brief(conn, brief)
-        return brief
+        return self._with_applicability(brief)
 
     def _facts(self, project_id: str) -> list[dict[str, Any]]:
         with closing(self.store._connect()) as conn:
@@ -447,7 +538,7 @@ class WorkerIntegrationService:
     def _briefs(self, project_id: str) -> list[dict[str, Any]]:
         with closing(self.store._connect()) as conn:
             rows = conn.execute("SELECT data_json FROM worker_briefs WHERE project_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?", (project_id, MAX_BRIEFS)).fetchall()
-        return [_json_loads(row["data_json"], {}) for row in rows]
+        return [self._with_applicability(_json_loads(row["data_json"], {})) for row in rows]
 
     def _brief(self, project_id: str, brief_id: str) -> dict[str, Any]:
         with closing(self.store._connect()) as conn:
@@ -457,12 +548,12 @@ class WorkerIntegrationService:
         row = conn.execute("SELECT data_json FROM worker_briefs WHERE id = ? AND project_id = ?", (brief_id, project_id)).fetchone()
         if not row:
             raise KeyError("worker brief not found")
-        return _json_loads(row["data_json"], {})
+        return self._with_applicability(_json_loads(row["data_json"], {}))
 
     def _write_brief(self, conn: Any, brief: dict[str, Any]) -> None:
         conn.execute(
             "UPDATE worker_briefs SET status = ?, target_url = ?, updated_at = ?, source_hash = ?, data_json = ? WHERE id = ? AND project_id = ?",
-            (brief["status"], brief["target_url"], brief["updated_at"], brief["source_hash"], json.dumps(brief, allow_nan=False), brief["id"], brief["project_id"]),
+            (brief["status"], brief["target_url"], brief["updated_at"], brief["source_hash"], json.dumps({key: value for key, value in brief.items() if key != "applicability"}, allow_nan=False), brief["id"], brief["project_id"]),
         )
 
     def _journal(self, brief: dict[str, Any], event: str, data: dict[str, Any]) -> None:
@@ -555,11 +646,15 @@ class WorkerIntegrationService:
                 criteria.append("Calculator is either functional or explicitly marked requires implementation; no fake computed result.")
             if ctype == "evidence" and facts:
                 criteria.append("Released and planned brand facts are labeled separately.")
-            normalized.append({"id": _clean(item.get("id"), 80) or f"c{idx}", "type": ctype, "title": title, "purpose": purpose, "acceptance_criteria": [_clean(value, 300) for value in criteria[:5] if _clean(value, 300)]})
+            source_urls = item.get("source_urls") or []
+            if not isinstance(source_urls, list):
+                raise ValueError("component source_urls must be a list")
+            normalized.append({"id": _clean(item.get("id"), 80) or f"c{idx}", "type": ctype, "title": title, "purpose": purpose, "acceptance_criteria": [_clean(value, 300) for value in criteria[:5] if _clean(value, 300)], "source_urls": [_public_url(url) for url in source_urls[:MAX_EVIDENCE]], "destination_url": _clean(item.get("destination_url"), 2048), "action_text": _clean(item.get("action_text"), 120)})
         return normalized
 
     def _cited_quotes(self, brief: dict[str, Any], payload: dict[str, Any]) -> list[str]:
         supplied = {item.get("id"): item.get("quote", "") for item in brief.get("evidence") or [] if isinstance(item, dict)}
+        supplied.update({item["id"]: item.get("supporting_quote", "") for item in brief.get("facts") or [] if isinstance(item, dict)})
         refs = payload.get("evidence_refs") or []
         if not refs:
             return []
@@ -629,7 +724,7 @@ class WorkerIntegrationService:
         draft_norm = _reader_norm(draft.get("text"))
         missing_viewports = [item.get("name") for item in viewports if draft_norm not in _reader_norm(item.get("visible_text"))]
         checks.append({"id": "draft_visible", "status": "pass" if not missing_viewports else "fail", "message": "Approved draft text appears in every rendered viewport." if not missing_viewports else "Approved draft text is missing from: " + ", ".join(missing_viewports)})
-        for hit in self._component_hits(brief.get("component_plan") or [], "\n".join(item.get("visible_text", "") for item in viewports), viewports=viewports):
+        for hit in self._component_hits(brief.get("component_plan") or [], "\n".join(item.get("visible_text", "") for item in viewports), viewports=viewports, brief=brief):
             checks.append({"id": f"component_{hit['component_id']}", "status": hit["status"], "message": hit["message"]})
         overflow = [item for item in packet["viewports"] if item.get("horizontal_overflow_px")]
         errors = [err for item in packet["viewports"] for err in item.get("console_errors") or []]
@@ -637,9 +732,63 @@ class WorkerIntegrationService:
         checks.append({"id": "layout_overflow", "status": "fail" if overflow else "pass", "message": "Rendered packet reports horizontal overflow." if overflow else "No horizontal overflow reported."})
         checks.append({"id": "console_errors", "status": "fail" if errors else "pass", "message": "Rendered packet reports console errors." if errors else "No console errors reported."})
         checks.append({"id": "interactions", "status": "fail" if failed_interactions else "pass", "message": "Rendered packet reports failed interactions." if failed_interactions else "No supplied interaction checks failed; omitted interactions remain unknown."})
+        if any(component.get("type") == "calculator" for component in brief.get("component_plan") or []):
+            functional = self._interactions_passed(viewports)
+            checks.append({"id": "calculator_functionality", "status": "pass" if functional else "warn", "message": "Worker reports calculator interactions in every viewport." if functional else "Calculator functionality remains unknown without passing interactions in every viewport."})
         return checks
 
-    def _component_hits(self, component_plan: list[dict[str, Any]], text: str, *, viewports: list[dict[str, Any]] | None = None) -> list[dict[str, str]]:
+    def _interactions_passed(self, viewports: list[dict[str, Any]]) -> bool:
+        return bool(viewports) and all(
+            item.get("interactions") and all(
+                isinstance(task, dict) and task.get("status") == "passed"
+                and isinstance(task.get("assertion_count"), int) and not isinstance(task.get("assertion_count"), bool)
+                and task["assertion_count"] >= 1 and task.get("result_observed") is True
+                for task in item["interactions"]
+            ) for item in viewports
+        )
+
+    def _association_url(self, value: Any, target: str) -> str:
+        text = _clean(value, 2048)
+        if not text or text == "#" or text.lower().startswith(("javascript:", "mailto:", "tel:")):
+            return ""
+        try:
+            return _public_url(urllib.parse.urljoin(target, text))
+        except ValueError:
+            return ""
+
+    def _cta_associated(self, component: dict[str, Any], viewport: dict[str, Any], brief: dict[str, Any]) -> bool:
+        target = brief.get("target_url", "")
+        destination = self._association_url(component.get("destination_url"), target)
+        action = _reader_norm(component.get("action_text"))
+        intent = brief.get("buyer_intent", "")
+        goal_pattern = r"quote|estimate|calculate" if re.search(r"quote|cost|price|rate|estimate|calculator", intent, re.I) else r"compare|contact|start|request|apply|book|buy|subscribe"
+        for link in (viewport.get("links") or []) + (viewport.get("forms") or []):
+            if not isinstance(link, dict):
+                continue
+            url = self._association_url(link.get("url") or link.get("href") or link.get("action"), target)
+            label = _reader_norm(link.get("text") or link.get("label"))
+            goal_destination = bool(url and re.search(goal_pattern, urllib.parse.urlparse(url).path, re.I))
+            goal_label = bool((action and action in label) or (not action and re.search(goal_pattern, label, re.I)))
+            if url and ((destination and url == destination) or (not destination and goal_destination and (goal_label or bool(link.get("action"))))):
+                return True
+        return False
+
+    def _functionality_status(self, brief: dict[str, Any], draft: dict[str, Any], url: str) -> str:
+        live = (brief.get("live_render_checks") or [])[-1] if brief.get("live_render_checks") else {}
+        if live.get("expected_hash") == draft.get("hash") and live.get("expected_version") == draft.get("version") and live.get("source_hash") == brief.get("source_hash") and live.get("url") == url and live.get("target_fingerprint") == self._page_binding(brief["project_id"], brief["target_url"])["fingerprint"]:
+            viewports = (live.get("packet") or {}).get("viewports") or []
+            if self._interactions_passed(viewports):
+                return "verified" if live.get("status") == "pass" else "partial"
+            failed = any(isinstance(task, dict) and (task.get("status") == "failed" or task.get("result_observed") is False) for item in viewports for task in item.get("interactions") or [])
+            return "partial" if failed else "unknown"
+        return "unknown"
+
+    def _publication_complete(self, brief: dict[str, Any], publication: dict[str, Any]) -> bool:
+        calculator = any(component.get("type") == "calculator" for component in brief.get("component_plan") or [])
+        current_fingerprint = self._page_binding(brief["project_id"], brief["target_url"])["fingerprint"]
+        return publication.get("target_fingerprint") == current_fingerprint and publication.get("content_status") == "verified" and publication.get("structure_status") == "verified" and publication.get("adequacy_status") == "attested" and (not calculator or publication.get("functionality_status") == "verified")
+
+    def _component_hits(self, component_plan: list[dict[str, Any]], text: str, *, viewports: list[dict[str, Any]] | None = None, brief: dict[str, Any] | None = None) -> list[dict[str, str]]:
         norm = _reader_norm(text)
         hits = []
         for component in component_plan[:MAX_COMPONENTS]:
@@ -651,40 +800,39 @@ class WorkerIntegrationService:
                 visible_by_viewport = {item.get("name", "viewport"): _reader_norm(item.get("visible_text")) for item in viewports}
                 component_type = component.get("type")
                 if component_type == "answer":
-                    missing_text = [name for name in viewport_names if not visible_by_viewport[name]]
+                    missing_text = [name for name in viewport_names if not ((title and title in visible_by_viewport[name]) or "answer" in visible_by_viewport[name])]
                     passed = not missing_text
                 elif component_type in {"table", "comparison"}:
                     missing_structure = [item.get("name", "viewport") for item in viewports if not item.get("tables")]
                     passed = not missing_structure
                 elif component_type == "evidence":
-                    missing_structure = [item.get("name", "viewport") for item in viewports if not item.get("links")]
-                    passed = not missing_structure
+                    source_urls = component.get("source_urls") or [item.get("url") or item.get("source_url") for item in ((brief or {}).get("evidence") or []) + ((brief or {}).get("facts") or [])]
+                    expected_urls = {self._association_url(url, (brief or {}).get("target_url", "")) for url in source_urls if url}
+                    passed = bool(expected_urls) and all(any(self._association_url(link.get("url") or link.get("href"), (brief or {}).get("target_url", "")) in expected_urls for link in item.get("links") or [] if isinstance(link, dict)) for item in viewports)
                 elif component_type == "cta":
-                    missing_structure = [item.get("name", "viewport") for item in viewports if not (item.get("buttons") or item.get("links") or item.get("forms"))]
-                    passed = not missing_structure
+                    passed = all(self._cta_associated(component, item, brief or {}) for item in viewports)
                 elif component_type == "calculator":
                     missing_structure = [item.get("name", "viewport") for item in viewports if not item.get("forms")]
-                    interactions = [interaction for item in viewports for interaction in item.get("interactions") or [] if isinstance(interaction, dict)]
-                    has_passed_interaction = bool(interactions) and all(interaction.get("status") == "passed" for interaction in interactions)
-                    passed = not missing_structure and has_passed_interaction
+                    passed = not missing_structure
                 else:
                     missing_text = [name for name in viewport_names if not ((title and title in visible_by_viewport[name]) or (ctype and ctype in visible_by_viewport[name]))]
                     passed = passed and not missing_text
                 message = f"{component.get('title') or component.get('type')} {'has required structure in every viewport' if passed else 'is missing required structure in at least one viewport'}."
             else:
                 message = f"{component.get('title') or component.get('type')} was {'text-matched only; structure unknown' if passed else 'not clearly found in text'}."
-            hits.append({"component_id": component.get("id", ""), "status": "pass" if passed else "warn", "message": message})
+            hits.append({"component_id": component.get("id", ""), "status": "pass" if passed else "warn", "completeness_status": "pass" if passed else "warn", "adequacy_status": "unreviewed", "message": message + " Semantic adequacy requires explicit operator review."})
         return hits
 
-    def _assert_expected(self, payload: dict[str, Any], brief: dict[str, Any], draft: dict[str, Any]) -> None:
+    def _assert_expected(self, payload: dict[str, Any], brief: dict[str, Any], draft: dict[str, Any], *, allow_delivery: bool = False) -> None:
         source_hash = _clean(payload.get("expected_source_hash"), 80)
         if source_hash and source_hash != brief.get("source_hash"):
             raise ValueError("expected_source_hash does not match current brief")
         if not source_hash:
             raise ValueError("expected_source_hash is required")
-        current_source_hash = self._current_source_hash(brief)
-        if current_source_hash != brief.get("source_hash"):
-            raise ValueError("brief source hash is stale; create a new brief before continuing")
+        applicability = self._with_applicability(brief)["applicability"]
+        deployment_acknowledged = allow_delivery and applicability.get("delivery_check_available") and payload.get("accept_deployment_change") is True and bool(_clean(payload.get("reviewer"), 80))
+        if not deployment_acknowledged:
+            self._assert_applicable(brief)
         expected_hash = _clean(payload.get("expected_hash") or payload.get("hash"), 80)
         expected_version = payload.get("expected_version") or payload.get("version")
         if not draft:
@@ -696,26 +844,115 @@ class WorkerIntegrationService:
         if int(expected_version) != int(draft.get("version")):
             raise ValueError("expected_version does not match current draft")
 
+    def _normalize_refs(self, refs: Any) -> list[dict[str, str]]:
+        if not isinstance(refs, list):
+            raise ValueError("evidence_refs must be a list")
+        normalized = {}
+        for ref in refs:
+            if not isinstance(ref, dict):
+                raise ValueError("evidence_refs must contain objects")
+            item = {"id": _clean(ref.get("id"), 80), "supporting_quote": _clean(ref.get("supporting_quote") or ref.get("quote"), 500)}
+            normalized[(item["id"], item["supporting_quote"])] = item
+        return [normalized[key] for key in sorted(normalized)]
+
+    def _page_binding(self, project_id: str, target_url: str) -> dict[str, Any]:
+        scan = self.store.latest_project_scan(project_id, require_pages=True)
+        page = next((item for item in (scan or {}).get("pages") or [] if isinstance(item, dict) and str(item.get("url") or "").rstrip("/") == target_url.rstrip("/")), None)
+        keys = ("url", "title", "meta_description", "canonical", "text_excerpt", "content_hash", "h1", "h2", "content_evidence", "schema_types", "jsonld_errors", "internal_links", "internal_links_truncated", "status_code", "meta_robots")
+        return {"scan_id": (scan or {}).get("id"), "captured_at": (scan or {}).get("completed_at") or (scan or {}).get("created_at"), "fingerprint": _hash_json({key: page.get(key) for key in keys}) if page else None}
+
+    def _project_fingerprint(self, project: dict[str, Any]) -> str:
+        return _hash_json({key: project.get(key) for key in ("id", "name", "brand", "domain", "scenario")})
+
+    def _source_binding(self, project: dict[str, Any], target_url: str, facts: list[dict[str, Any]], payload: dict[str, Any]) -> dict[str, Any]:
+        selected = payload.get("fact_ids") if isinstance(payload.get("fact_ids"), list) else []
+        return {"version": 1, "project_fingerprint": self._project_fingerprint(project), "page": self._page_binding(project["id"], target_url), "fact_versions": {fact["id"]: {"version": fact.get("version"), "source_hash": fact.get("source_hash")} for fact in facts}, "required_fact_ids": [fact["id"] for fact in facts if fact["id"] in selected]}
+
+    def _with_applicability(self, brief: dict[str, Any]) -> dict[str, Any]:
+        binding = brief.get("source_binding")
+        reasons = []
+        change_types = []
+        age = None
+        if not isinstance(binding, dict) or binding.get("version") != 1:
+            brief["applicability"] = {"status": "legacy", "change_types": ["legacy"], "reasons": ["Legacy brief has no source binding; explicitly recapture into a new brief."], "evidence_age_seconds": None, "delivery_check_available": False, "deployment_review_required": False, "delivery_verified": False}
+            return brief
+        captured_at = (binding.get("page") or {}).get("captured_at")
+        if captured_at:
+            try:
+                age = max(0, int((dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(captured_at.replace("Z", "+00:00"))).total_seconds()))
+            except (ValueError, TypeError):
+                pass
+        project = self.store.get_project(brief["project_id"])
+        if binding.get("project_fingerprint") != self._project_fingerprint(project):
+            reasons.append("Project identity changed since the brief was captured.")
+            change_types.append("project")
+        page = self._page_binding(brief["project_id"], brief["target_url"])
+        if (binding.get("page") or {}).get("fingerprint") != page.get("fingerprint"):
+            reasons.append("Target page evidence changed or is no longer available in the latest captured scan.")
+            change_types.append("target_page")
+        draft = brief.get("draft") or {}
+        referenced = set(binding.get("required_fact_ids") or [])
+        referenced.update(ref.get("id") for ref in draft.get("evidence_refs") or [] if isinstance(ref, dict))
+        draft_norm = _reader_norm(draft.get("text"))
+        referenced.update(fact["id"] for fact in brief.get("facts") or [] if draft_norm and _reader_norm(fact.get("claim")) in draft_norm)
+        current_facts = {fact["id"]: fact for fact in self._facts(brief["project_id"])}
+        for fact_id in sorted(referenced):
+            frozen = (binding.get("fact_versions") or {}).get(fact_id)
+            if not frozen:
+                continue
+            current = current_facts.get(fact_id) or {}
+            if current.get("status") != "approved" or frozen.get("version") != current.get("version") or frozen.get("source_hash") != current.get("source_hash"):
+                reasons.append(f"Cited fact {fact_id} changed or is no longer approved.")
+                if "fact" not in change_types:
+                    change_types.append("fact")
+        approval = brief.get("approval") or {}
+        approval_current = bool(draft) and draft.get("status") != "held" and approval.get("source_hash") == brief.get("source_hash") and approval.get("draft_hash") == draft.get("hash") and approval.get("draft_version") == draft.get("version") and all((approval.get("adequacy_review") or {}).get(key) is True for key in ("buyer_task_satisfied", "evidence_matches_claims", "cta_matches_goal"))
+        delivery_available = change_types == ["target_page"] and bool(page.get("fingerprint")) and approval_current
+        publication = brief.get("publication") or {}
+        review = publication.get("deployment_change_review") or {}
+        delivery_verified = bool(delivery_available and publication.get("status") == "verified" and publication.get("content_status") == "verified" and publication.get("structure_status") == "verified" and publication.get("target_fingerprint") == page.get("fingerprint") and review.get("target_fingerprint") == page.get("fingerprint") and review.get("source_hash") == brief.get("source_hash") and review.get("draft_hash") == draft.get("hash") and review.get("version") == draft.get("version") and review.get("reviewer"))
+        brief["applicability"] = {"status": "stale" if reasons else "current", "change_types": change_types, "reasons": reasons, "evidence_age_seconds": age, "latest_scan_id": page.get("scan_id"), "delivery_check_available": bool(delivery_available), "deployment_review_required": bool(delivery_available and not delivery_verified), "delivery_verified": delivery_verified}
+        return brief
+
+    def _assert_applicable(self, brief: dict[str, Any]) -> None:
+        state = self._with_applicability(brief)["applicability"]
+        if state["status"] != "current":
+            raise ValueError("brief source hash is " + state["status"] + "; explicitly recapture a new brief before continuing: " + "; ".join(state["reasons"]))
+
     def _current_source_hash(self, brief: dict[str, Any]) -> str:
-        source_payload = {
-            "target_url": brief.get("target_url"),
-            "buyer_intent": brief.get("buyer_intent"),
-            "evidence": brief.get("evidence") or [],
-            "facts": [fact for fact in self._facts(brief["project_id"]) if fact.get("status") == "approved"],
-            "topic_decision": brief.get("topic_decision") or {},
-            "component_plan": brief.get("component_plan") or [],
-        }
-        return _hash_json(source_payload)
+        state = self._with_applicability(brief)["applicability"]
+        return brief.get("source_hash", "") if state["status"] == "current" else _hash_json(state["reasons"])
 
     def _fetch_public_page(self, url: str) -> dict[str, Any]:
         return fetch_public_document(url, timeout_seconds=10, max_redirects=3, max_bytes=MAX_PUBLICATION_BYTES)
 
     def _publication_viewport(self, html: str, visible: str) -> dict[str, Any]:
-        return {
-            "name": "raw_html",
-            "visible_text": visible,
-            "tables": [{}] if re.search(r"(?is)<table\b", html) else [],
-            "forms": [{}] if re.search(r"(?is)<form\b|<input\b|<select\b|<textarea\b", html) else [],
-            "links": [{}] if re.search(r"(?is)<a\s+[^>]*href=", html) else [],
-            "buttons": [{}] if re.search(r"(?is)<button\b|role=[\"']button[\"']", html) else [],
-        }
+        class StructureParser(HTMLParser):
+            def __init__(self) -> None:
+                super().__init__()
+                self.links: list[dict[str, str]] = []
+                self.forms: list[dict[str, str]] = []
+                self.tables: list[dict[str, str]] = []
+                self.active_link: dict[str, str] | None = None
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                values = dict(attrs)
+                if tag == "a":
+                    self.active_link = {"url": values.get("href") or "", "text": ""}
+                    self.links.append(self.active_link)
+                elif tag == "form":
+                    self.forms.append({"action": values.get("action") or ""})
+                elif tag == "table":
+                    self.tables.append({})
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag == "a":
+                    self.active_link = None
+
+            def handle_data(self, data: str) -> None:
+                if self.active_link is not None:
+                    self.active_link["text"] += data
+
+        parser = StructureParser()
+        parser.feed(html)
+        return {"name": "raw_html", "visible_text": visible, "tables": parser.tables, "forms": parser.forms, "links": parser.links, "buttons": []}
