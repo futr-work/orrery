@@ -541,7 +541,10 @@ class ProjectMutationApiTests(OrreryIntegrationCase):
         forged = self.server.get(f"/api/missions/{mission['id']}").json["forge"]
 
         self.assertEqual(forged["status"], "completed")
-        self.assertEqual(forged["intervention_brand_present"], True)
+        self.assertEqual(forged["candidate"], "Snapshot Brand publishes source-backed proof for answer engines.")
+        self.assertEqual(urllib.parse.urlparse(forged["conditions"]["target_url"]).hostname, "snapshot.example")
+        self.assertEqual(forged["result_status"], "inconclusive")
+        self.assertEqual(forged["intervention_support_status"], "unknown")
 
     def test_legacy_null_project_snapshot_backfills_before_edit(self):
         project = self.post_project(

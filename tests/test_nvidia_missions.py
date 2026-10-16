@@ -576,7 +576,13 @@ class NvidiaMissionApiTests(unittest.TestCase):
         response = self.create_mission(project, "export-forge")
         self.assertEqual(response.status, 200, response.body.decode("utf-8"))
         mission = self.poll_mission(response.json["id"])
-        finding_id = mission["findings"][0]["id"]
+        ambiguous = next(item for item in mission["findings"] if len(item.get("affected_urls", [])) > 1)
+        refused = self.server.post(f"/api/missions/{mission['id']}/forge", {"finding_id": ambiguous["id"], "candidate": "Candidate"})
+        self.assertEqual(refused.status, 400)
+        self.assertIn("owned target", refused.json["error"])
+        self.assertEqual(self.provider.fixed_evidence_calls, [])
+        finding = next(item for item in mission["findings"] if len(item.get("affected_urls", [])) == 1)
+        finding_id = finding["id"]
         forge = self.server.post(f"/api/missions/{mission['id']}/forge", {"finding_id": finding_id, "candidate": "Update the raw title and canonical exactly as supported by the saved evidence."})
         self.assertEqual(forge.status, 200, forge.body.decode("utf-8"))
         exported = self.server.get(f"/api/missions/{mission['id']}/export?format=json")
@@ -588,6 +594,8 @@ class NvidiaMissionApiTests(unittest.TestCase):
         self.assertIn("captured-source-api", exported_text)
         self.assertIn("forge", exported_text.lower())
         self.assertIn("supported_observation", exported_text)
+        self.assertEqual(exported.json["forge"]["conditions"]["target_url"], finding["affected_urls"][0])
+        self.assertEqual(exported.json["forge"]["result_status"], "inconclusive")
         self.assertNotIn("test-placeholder", exported_text)
         markdown = self.server.get(f"/api/missions/{mission['id']}/export?format=markdown")
         self.assertEqual(markdown.status, 200)
