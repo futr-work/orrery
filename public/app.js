@@ -1872,9 +1872,10 @@ function renderForge(forge) {
       el("span", { class: `mini-pill ${statusClass(forge.status)}`, text: text(forge.status, "unknown") }),
     ]),
     el("p", { text: forge.status !== "completed" ? "Comparison has not completed."
-      : Number(forge.delta) > 0 ? "The tested passage improved the tracked brand or citation signals in this controlled comparison."
-      : Number(forge.delta) < 0 ? "The tested passage reduced the tracked brand or citation signals."
-      : "The tested passage did not improve the tracked brand or citation signals." }),
+      : forge.result_status === "supported_improvement" ? "The tested passage increased supported brand evidence in this controlled comparison."
+      : forge.result_status === "no_supported_improvement" ? "This comparison found no supported improvement."
+      : "The comparison is inconclusive: available evidence cannot establish a supported improvement." }),
+    el("p", { class: "help-text", text: `Baseline support: ${text(forge.baseline_support_status, "unknown")} · Passage support: ${text(forge.intervention_support_status, "unknown")} · Supported evidence change: ${text(forge.delta, "unknown")} · Mention change: ${text(forge.mention_delta, "unknown")}` }),
     el("p", { class: "help-text", text: "This experiment keeps the question and evidence fixed. A changed answer is not proof that a published page will gain visibility." }),
     el("dl", { class: "forge-dl" }, [
       el("dt", { text: "Before your passage" }),

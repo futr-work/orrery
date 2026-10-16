@@ -176,8 +176,12 @@
     return Boolean(expectedHash(cycle) && expectedVersion(cycle));
   }
 
+  function workerOwnedCycle(cycle) {
+    return text(cycle?.client_request_id).startsWith("worker:");
+  }
+
   function canApproveCycle(cycle) {
-    return canMutateCycle(cycle) && !["draft_held", "held", "drafting", "approved", "published", "evaluated"].includes(text(cycle && cycle.status));
+    return !workerOwnedCycle(cycle) && canMutateCycle(cycle) && !["draft_held", "held", "drafting", "approved", "published", "evaluated"].includes(text(cycle && cycle.status));
   }
 
   function isApproved(cycle) {
@@ -303,11 +307,13 @@
   function renderOpportunity(item, selected) {
     const metrics = { ...(item.gsc_baseline || {}), ...(item.posthog_baseline || {}), ...(item.source_metrics || item.metrics || {}) };
     const missing = item.missing_data || item.unknowns || [];
+    const outcome = item.outcome_context || {};
     return el("button", { class: `growth-opportunity${selected ? " selected" : ""}`, type: "button", onClick: () => selectOpportunity(item.id) }, [
       el("span", { class: "item-title", text: text(item.title || item.page_url, "Untitled page") }),
       el("span", { class: "item-meta", text: text(item.page_url || item.url, "Existing page URL unknown") }),
       el("span", { class: "help-text", text: text(item.why || item.reason, "Opportunity reason unknown.") }),
       el("small", { text: `${text(item.action_type, "page update")} · ${metricText(metrics)}` }),
+      outcome.reason ? el("small", { text: `Work context: ${outcome.reason} Next: ${text(outcome.next_action, "Review current work")}` }) : null,
       missing.length ? el("small", { text: `Missing data: ${missing.map((value) => text(value)).join(", ")}` }) : el("small", { text: "Missing data: unknown" }),
     ]);
   }
@@ -344,6 +350,7 @@
       pageDetails,
     ].filter(Boolean));
     renderDraftPanel();
+    renderActiveImprovement();
   }
 
   function selectCapturedPage(page) {
@@ -622,6 +629,10 @@
       els.cyclePanel.replaceChildren(document.createTextNode("Select an opportunity and prepare a draft."));
       return;
     }
+    const sameCycle = els.cyclePanel.dataset.growthCycleId === text(cycle.id);
+    const openSections = sameCycle ? new Set(Array.from(els.cyclePanel.querySelectorAll("details[open] > summary"), node => node.textContent)) : new Set();
+    const retainedFields = sameCycle ? Array.from(els.cyclePanel.querySelectorAll("input[id], select[id]"), node => [node.id, node.value]) : [];
+    const focusedId = sameCycle && els.cyclePanel.contains(document.activeElement) ? document.activeElement.id : "";
     els.cyclePanel.className = "growth-cycle-panel";
     els.cyclePanel.dataset.growthCycleId = text(cycle.id, "");
     const latest = latestVersion(cycle);
@@ -649,7 +660,8 @@
           proposed.includes("Proposed metadata values to review:")
             ? el("div", { class: "finding-action" }, proposed.split("Proposed metadata values to review:")[1].split("\n\n")[0].trim().split("\n").map((line) => el("p", { text: line.replace(/^- /, "") })))
             : null,
-          el("textarea", { id: "growth-revised-text", rows: "9" }, proposed),
+          el("textarea", { id: "growth-revised-text", rows: "9", readonly: workerOwnedCycle(cycle) }, proposed),
+          workerOwnedCycle(cycle) ? el("p", { class: "help-text", text: "This revision belongs to a worker brief. Review and edit it in the worker handoff so its draft, approval and measurement evidence stay bound to the same revision." }) : null,
         ]),
       ]),
       el("details", { class: "scan-details" }, [
@@ -664,6 +676,7 @@
       renderEditorialGuidance(cycle),
       renderReviewerSignals(cycle),
       el("div", { class: "form-actions" }, [
+        workerOwnedCycle(cycle) ? el("button", { id: "growth-open-worker", class: "button button-secondary", type: "button", text: "Open worker revision", onClick: () => openCycleWorker(cycle) }) : null,
         el("button", { id: "growth-approve", class: "button button-primary", type: "button", text: "Approve reviewed revision", disabled: !canApproveCycle(cycle), onClick: approveCycle }),
       ]),
       renderTechnicalCycleDetails(cycle),
@@ -672,6 +685,15 @@
     ].filter((node) => node !== null && node !== undefined));
     restoreCycleDraft(cycle.id);
     renderEvaluateSelectors();
+    for (const summary of els.cyclePanel.querySelectorAll("details > summary")) {
+      if (openSections.has(summary.textContent)) summary.parentElement.open = true;
+    }
+    for (const [id, value] of retainedFields) {
+      const node = document.getElementById(id);
+      if (node && (node.tagName !== "SELECT" || Array.from(node.options).some(option => option.value === value))) node.value = value;
+    }
+    if (focusedId) document.getElementById(focusedId)?.focus({ preventScroll: true });
+    renderActiveImprovement();
   }
 
   function renderPublicationPanel(cycle) {
@@ -756,14 +778,10 @@
     const panel = els.workerBriefPanel;
     if (!panel?.dataset.briefId || !panel.dataset.projectId) return;
     const id = event.target.id;
-    if (!["worker-draft-text", "worker-render-json", "worker-publication-url", "worker-published-date"].includes(id)) return;
+    if (!["worker-draft-text", "worker-render-json", "worker-live-render-json", "worker-publication-url", "worker-published-date"].includes(id)) return;
     const key = workerEditKey(panel.dataset.projectId, panel.dataset.briefId);
     state.workerEdits[key] = { ...(state.workerEdits[key] || {}), [id]: event.target.value };
-    if (id === "worker-draft-text") {
-      const brief = selectedWorkerBrief();
-      const button = field("#worker-approve");
-      if (button && event.target.value !== (brief?.draft?.text || "")) button.disabled = true;
-    }
+    updateWorkerApproval();
   }
 
   function clearWorkerEdit(brief, id) {
@@ -779,6 +797,84 @@
       `node scripts/capture_page.mjs --url ${brief.target_url} --brief-file brief.json --output capture.json`,
       `python3 scripts/orrery_worker.py --base-url http://127.0.0.1:8787 --project ${projectArg} render --brief ${brief.id} --file capture.json`,
     ].join("\n");
+  }
+
+  const adequacyLabels = {
+    buyer_task_satisfied: "The page answers the declared buyer task",
+    evidence_matches_claims: "The cited evidence supports the claims",
+    cta_matches_goal: "The call to action matches the buyer goal",
+  };
+
+  function currentWorkerBrief(brief) {
+    return brief?.applicability?.status === "current";
+  }
+
+  function workerDeliveryReady(brief) {
+    return currentWorkerBrief(brief) || Boolean(brief?.applicability?.delivery_check_available && field("#worker-deployment-review")?.checked);
+  }
+
+  function workerDeliveryReview(brief) {
+    return brief?.applicability?.delivery_check_available && field("#worker-deployment-review")?.checked ? { accept_deployment_change: true, reviewer: "operator" } : {};
+  }
+
+  function updateWorkerDelivery() {
+    const brief = selectedWorkerBrief();
+    const ready = workerDeliveryReady(brief) && brief?.draft?.hash && brief?.approval;
+    const live = field("#worker-import-live-proof");
+    const verify = field("#worker-verify-publication");
+    if (live) live.disabled = !ready;
+    if (verify) verify.disabled = !ready;
+  }
+
+  function workerApprovalReady(brief) {
+    const draft = brief?.draft || {};
+    const render = (brief?.render_checks || []).slice(-1)[0];
+    return Boolean(currentWorkerBrief(brief) && draft.hash && draft.version && render?.status === "pass" && draft.status !== "held" && !brief.approval && workerFieldValue(brief, "worker-draft-text", draft.text || "") === (draft.text || ""));
+  }
+
+  function updateWorkerApproval() {
+    const button = field("#worker-approve");
+    if (button) button.disabled = !workerApprovalReady(selectedWorkerBrief()) || !Object.keys(adequacyLabels).every(key => field(`#worker-adequacy-${key}`)?.checked);
+  }
+
+  function renderActiveImprovement() {
+    const panel = field("#growth-active-improvement");
+    if (!panel) return;
+    const brief = selectedWorkerBrief();
+    const opportunity = selectedOpportunity();
+    const cycle = brief ? ((state.data?.cycles || []).find(item => item.id === brief.measurement?.cycle_id)) : selectedCycle();
+    const target = brief?.target_url || cycle?.target_url || cycle?.page_url || opportunity?.page_url;
+    const readiness = brief?.measurement?.readiness || cycle?.measurement_readiness || {};
+    const context = (state.data?.opportunities || []).find(item => (item.page_url || item.url) === target)?.outcome_context || {};
+    let action = "Choose a page and create a worker brief";
+    let reason = "No active brief selected.";
+    let owner = "Operator";
+    let focus = "#worker-target-url";
+    if (brief) {
+      if (!currentWorkerBrief(brief) && brief.applicability?.delivery_check_available && !brief.applicability?.delivery_verified) { action = "Review the deployed change and verify delivery"; reason = "The captured target page changed after approval. Explicit operator review is required before checking this delivery; draft changes still need a new brief."; focus = "#worker-deployment-review"; }
+      else if (!currentWorkerBrief(brief) && !brief.applicability?.delivery_verified) { action = "Recapture page evidence"; reason = (brief.applicability?.reasons || []).join("; ") || "Evidence must be recaptured before this brief can advance."; focus = "#worker-recapture"; }
+      else if (!brief.draft) { action = "Review draft against sources"; reason = "A sourced worker draft is needed."; focus = "#worker-draft-text"; owner = "Site worker, then operator"; }
+      else if (brief.measurement?.sync_status === "conflict") { action = "Create a new worker revision and request human review"; reason = brief.measurement.reason || "The linked measurement revision differs from this worker approval. Resolve the revision conflict before recording outcomes."; focus = "#worker-draft-text"; }
+      else if (brief.measurement?.sync_status === "pending") { action = "Retry measurement sync"; reason = brief.measurement.reason || "The brief is saved; its measurement link needs to be reconciled."; focus = "#worker-reconcile"; }
+      else if (brief.draft.status === "held") { action = "Fix unsupported draft claims"; reason = "The draft is held by source checks."; focus = "#worker-draft-text"; }
+      else if ((brief.render_checks || []).slice(-1)[0]?.status !== "pass") { action = "Import preview render proof"; reason = "The current draft needs desktop and mobile render evidence."; focus = "#worker-render-json"; owner = "Site worker, then operator"; }
+      else if (!brief.approval) { action = "Review buyer task, evidence and call to action"; reason = "Human adequacy attestation is required for approval."; focus = "#worker-adequacy-buyer_task_satisfied"; }
+      else if (brief.publication?.status !== "verified") { action = brief.publication?.functionality_status === "unknown" ? "Import live functional proof, then verify publication" : "Verify public publication"; reason = "Preview proof does not establish live delivery. Public readback and any required live interactions must pass."; focus = brief.publication?.functionality_status === "unknown" ? "#worker-live-render-json" : "#worker-publication-url"; }
+      else { action = readiness.next_action || context.next_action || "Review traffic and conversions"; reason = readiness.reason || context.reason || "Publication verified; comparable follow-up evidence is needed to assess outcomes."; focus = "#worker-open-measurement"; }
+    } else if (cycle) { action = cycle.measurement_readiness?.next_action || context.next_action || "Review the pending improvement cycle"; reason = cycle.measurement_readiness?.reason || context.reason || statusLabel(cycle.status); focus = "#growth-cycles-title"; }
+    const age = brief?.applicability?.evidence_age_seconds;
+    const evidenceDate = brief?.created_at || cycle?.created_at;
+    const recent = context.latest_evaluation;
+    panel.replaceChildren(...[
+      el("h2", { text: "Active improvement" }),
+      el("p", { class: "item-meta", text: text(target, "No page selected") }),
+      el("p", {}, [el("strong", { text: "Next action: " }), action]),
+      el("p", { class: "help-text", text: `Why / blocker: ${reason}` }),
+      el("p", { class: "help-text", text: `Owner: ${owner} · Evidence age: ${Number.isFinite(age) ? `${Math.floor(age / 3600)} hours` : evidenceDate ? `captured ${formatDate(evidenceDate)}` : "unknown"}` }),
+      el("p", { class: "help-text", text: `Linked measurement: ${text(brief?.measurement?.cycle_id || cycle?.id, "none yet")} · Recent outcome: ${recent ? text(recent.recommendation || recent.status || recent.summary, "Recorded evaluation") : "No observed outcome recorded"}` }),
+      context.needs_attention && context.reason !== reason ? el("p", { class: "inline-alert", text: context.reason }) : null,
+      el("button", { class: "button button-secondary", type: "button", text: "Go to next action", onClick: () => { const next = field(focus); next?.scrollIntoView({ behavior: "smooth", block: "center" }); next?.focus({ preventScroll: true }); } }),
+    ].filter(Boolean));
   }
 
   function renderWorkerHandoff() {
@@ -833,11 +929,11 @@
     const draft = brief.draft || {};
     const measurement = brief.measurement || {};
     const latestRender = (brief.render_checks || []).slice(-1)[0] || null;
-    const canReview = Boolean(brief.source_hash);
-    const unreviewedText = workerFieldValue(brief, "worker-draft-text", draft.text || "") !== (draft.text || "");
-    const canApprove = draft.hash && draft.version && latestRender && latestRender.status === "pass" && draft.status !== "held" && !brief.approval && !unreviewedText;
+    const isCurrent = currentWorkerBrief(brief);
+    const canReview = Boolean(brief.source_hash) && isCurrent;
+    const canApprove = workerApprovalReady(brief);
     const measurementNeedsDate = measurement.cycle_id && measurement.status === "approved" && !String(measurement.publication_date_basis || "").includes("operator-reported");
-    const canVerify = draft.hash && draft.version && brief.approval && (brief.status !== "publication_verified" || measurementNeedsDate);
+    const canVerify = isCurrent && draft.hash && draft.version && brief.approval && (brief.status !== "publication_verified" || measurementNeedsDate);
     els.workerBriefPanel.className = "growth-cycle-panel";
     els.workerBriefPanel.dataset.projectId = brief.project_id;
     els.workerBriefPanel.dataset.briefId = brief.id;
@@ -849,6 +945,17 @@
         ]),
         el("a", { class: "button button-secondary", href: workerEndpoint(project, `/briefs/${encodeURIComponent(brief.id)}`), text: "Brief JSON" }),
       ]),
+      !isCurrent ? el("div", { class: "inline-alert" }, [
+        el("p", { text: `Evidence ${text(brief.applicability?.status, "legacy")}: ${(brief.applicability?.reasons || ["Recapture source evidence before advancing this brief."]).join("; ")}` }),
+        el("button", { id: "worker-recapture", class: "button button-secondary", type: "button", text: "Recapture page evidence", onClick: recaptureWorkerBrief }),
+        el("p", { class: "help-text", text: "Creates a new brief with the same page and buyer intent. This brief and its history remain available." }),
+      ]) : null,
+      brief.applicability?.delivery_check_available ? el("fieldset", { class: "worker-card", onChange: updateWorkerDelivery }, [
+        el("legend", { text: "Review deployed target change" }),
+        el("p", { class: "help-text", text: "Only the target page capture changed. The approved source and draft stay frozen. Check after reviewing the deployed change, then import live proof or verify publication. A new check is required for each delivery request." }),
+        el("label", { class: "adequacy-option" }, [el("input", { id: "worker-deployment-review", type: "checkbox" }), el("span", { text: "I reviewed the deployed target change and attest that this delivery should be checked against the frozen approved draft" })]),
+        brief.publication?.deployment_change_review ? el("p", { class: "help-text", text: `Previous delivery review: ${text(brief.publication.deployment_change_review.reviewer, "operator")} attestation. Draft approval remains bound to its original source.` }) : null,
+      ]) : null,
       el("details", { class: "scan-details" }, [
         el("summary", { text: "Component plan, evidence, and CLI" }),
         el("div", { class: "citation-list" }, [
@@ -875,20 +982,38 @@
         el("h4", { id: "worker-render-label", text: "Rendered proof packet" }),
         el("textarea", { id: "worker-render-json", rows: "6", "aria-labelledby": "worker-render-label", spellcheck: "false", placeholder: "Paste capture.json from scripts/capture_page.mjs" }, workerFieldValue(brief, "worker-render-json")),
         latestRender ? el("p", { class: latestRender.status === "pass" ? "help-text" : "inline-alert", text: `Render status: ${latestRender.status}. Interaction checks are unknown unless the capture packet supplies them.` }) : null,
-        el("button", { class: "button button-secondary", type: "submit", disabled: !draft.hash, text: "Import render proof" }),
+        el("button", { class: "button button-secondary", type: "submit", disabled: !isCurrent || !draft.hash, text: "Import render proof" }),
+      ]),
+      el("fieldset", { class: "worker-card", onChange: updateWorkerApproval }, [
+        el("legend", { text: "Operator adequacy review" }),
+        el("p", { class: "help-text", text: "Check each statement after your review. This records a human attestation; source and render checks do not establish it automatically." }),
+        ...Object.entries(adequacyLabels).map(([key, label]) => el("label", { class: "adequacy-option" }, [el("input", { id: `worker-adequacy-${key}`, type: "checkbox", disabled: !canApprove }), el("span", { text: label })])),
+        brief.approval ? el("p", { class: "help-text", text: `Attested by ${text(brief.approval.reviewer, "reviewer")} for the approved draft.` }) : null,
       ]),
       el("div", { class: "form-actions" }, [
-        el("button", { id: "worker-approve", class: "button button-primary", type: "button", disabled: !canApprove, text: "Approve for site worker", onClick: approveWorkerBrief }),
+        el("button", { id: "worker-approve", class: "button button-primary", type: "button", disabled: true, text: "Approve for site worker", onClick: approveWorkerBrief }),
+        measurement.sync_status === "pending" && draft.hash ? el("button", { id: "worker-reconcile", class: "button button-secondary", type: "button", text: "Retry measurement sync", disabled: (!isCurrent && !brief.applicability?.delivery_verified) || !draft.hash, onClick: reconcileWorkerMeasurement }) : null,
         measurement.cycle_id ? el("button", { id: "worker-open-measurement", class: "button button-secondary", type: "button", text: "Review traffic and conversions", onClick: openWorkerMeasurement }) : null,
+      ]),
+      el("form", { id: "worker-live-render-form", class: "worker-card", onSubmit: recordWorkerLiveRender }, [
+        el("h4", { id: "worker-live-render-label", text: "Live functional proof" }),
+        el("p", { class: "help-text", text: "Import a separate capture of the public target URL for this exact draft: desktop and mobile plus passed interactions. Preview proof cannot establish live functionality. Independent public readback is still required." }),
+        el("textarea", { id: "worker-live-render-json", rows: "6", "aria-labelledby": "worker-live-render-label", spellcheck: "false", placeholder: "Paste the public target capture packet" }, workerFieldValue(brief, "worker-live-render-json")),
+        (brief.live_render_checks || []).length ? el("p", { class: "help-text", text: `Live render: ${text(brief.live_render_checks.slice(-1)[0].status)}. Worker-reported capture, separate from public readback.` }) : null,
+        el("button", { id: "worker-import-live-proof", class: "button button-secondary", type: "submit", disabled: !isCurrent || !draft.hash || !brief.approval, text: "Import live functional proof" }),
       ]),
       el("form", { id: "worker-publication-form", class: "growth-inline-form", onSubmit: verifyWorkerPublication }, [
         el("label", {}, [el("span", { text: "Published URL" }), el("input", { id: "worker-publication-url", name: "url", type: "url", value: workerFieldValue(brief, "worker-publication-url", text(brief.target_url, "")) })]),
         el("label", {}, [el("span", { text: "Published date" }), el("input", { id: "worker-published-date", name: "published_date", type: "date", value: workerFieldValue(brief, "worker-published-date") })]),
         brief.publication ? el("p", { class: brief.publication.status === "verified" ? "help-text" : "inline-alert", text: `Publication: ${text(brief.publication.status)}. ${text(brief.publication.basis)}` }) : el("p", { class: "help-text", text: "This fetches the public page and checks the approved draft and expected components. It does not publish anything." }),
+        brief.publication ? el("p", { class: "help-text", text: `Live content: ${text(brief.publication.content_status, "unknown")} · Structure: ${text(brief.publication.structure_status, "unknown")} · Functionality: ${text(brief.publication.functionality_status, "unknown")} · Adequacy: ${text(brief.publication.adequacy_status, "unreviewed")}` }) : null,
+        measurement.sync_status === "conflict" ? el("p", { class: "inline-alert", text: `Measurement conflict: ${text(measurement.reason, "The linked revision differs from this worker approval.")} Create a new worker revision and request human review before measuring outcomes.` }) : null,
+        measurement.sync_status === "pending" ? el("p", { class: "inline-alert", text: `Measurement sync pending: ${text(measurement.reason, "The saved brief needs its measurement link reconciled.")}` }) : null,
         measurement.cycle_id ? el("p", { class: measurementNeedsDate ? "inline-alert" : "help-text", text: `Measurement: ${statusLabel(measurement.status)}. ${text(measurement.publication_date_basis, "Publication date not recorded.")}` }) : null,
-        el("button", { class: "button button-secondary", type: "submit", disabled: !canVerify, text: "Verify publication" }),
+        el("button", { id: "worker-verify-publication", class: "button button-secondary", type: "submit", disabled: !canVerify, text: "Verify publication" }),
       ]),
     ].filter(Boolean));
+    renderActiveImprovement();
   }
 
   function restoreCycleDraft(cycleId) {
@@ -896,6 +1021,7 @@
     try { saved = JSON.parse(sessionStorage.getItem("orrery.growthDraft") || "null"); } catch { return; }
     if (!saved || saved.cycleId !== cycleId || typeof saved.revisedText !== "string") return;
     const textarea = field("#growth-revised-text");
+    if (textarea?.readOnly) return;
     if (textarea && !textarea.dataset.restored) {
       textarea.value = saved.revisedText;
       textarea.dataset.restored = "true";
@@ -953,6 +1079,7 @@
     renderOpportunities();
     renderWorkerHandoff();
     renderCycles();
+    renderActiveImprovement();
   }
 
   function selectOpportunity(id) {
@@ -1180,12 +1307,41 @@
     }
   }
 
+  async function recaptureWorkerBrief() {
+    const project = activeProject();
+    const brief = selectedWorkerBrief();
+    if (!project || !brief) return;
+    try {
+      const next = await api(workerEndpoint(project, "/briefs"), { method: "POST", body: { target_url: brief.target_url, buyer_intent: brief.buyer_intent, client_request_id: state.clientRequestId() } });
+      await refreshWorkers(project);
+      state.selectedWorkerBriefId = next.id;
+      renderWorkerHandoff();
+      field("#worker-draft-text")?.focus({ preventScroll: true });
+      setWorkerStatus("Page evidence recaptured in a new brief. Previous brief history is preserved.", "good");
+    } catch (error) { setWorkerStatus(error.message, "bad"); }
+  }
+
+  async function recordWorkerLiveRender(event) {
+    event.preventDefault();
+    const project = activeProject();
+    const brief = selectedWorkerBrief();
+    if (!project || !brief || !workerDeliveryReady(brief)) return;
+    try {
+      const packet = JSON.parse(field("#worker-live-render-json")?.value || "");
+      const next = await api(workerEndpoint(project, `/briefs/${encodeURIComponent(brief.id)}/live-render`), { method: "POST", body: { ...packet, ...workerDeliveryReview(brief) } });
+      clearWorkerEdit(brief, "worker-live-render-json");
+      replaceWorkerBrief(next);
+      const passed = (next.live_render_checks || []).slice(-1)[0]?.status === "pass";
+      setWorkerStatus(passed ? "Live functional proof imported. Verify publication to check independent public readback." : "Live functional proof is partial. Fix the public page or missing interaction checks, then capture again.", passed ? "good" : "bad");
+    } catch (error) { setWorkerStatus("Live proof could not be imported. " + (error instanceof SyntaxError ? "Paste the complete public target capture packet." : error.message), "bad"); }
+  }
+
   async function reviewWorkerDraft(event) {
     event.preventDefault();
     const project = activeProject();
     const brief = selectedWorkerBrief();
     const textarea = field("#worker-draft-text");
-    if (!project || !brief || !textarea) return;
+    if (!project || !brief || !textarea || !currentWorkerBrief(brief)) return;
     try {
       const rawText = textarea.value.trim();
       let body;
@@ -1205,7 +1361,8 @@
       });
       clearWorkerEdit(brief, "worker-draft-text");
       replaceWorkerBrief(next);
-      setWorkerStatus(next.draft && next.draft.status === "held" ? "Draft held. Fix unsupported claims before rendering." : "Draft passed source checks and now needs rendered proof.", next.draft && next.draft.status === "held" ? "bad" : "good");
+      const unchanged = next.draft?.version === brief.draft?.version && next.draft?.hash === brief.draft?.hash;
+      setWorkerStatus(unchanged ? "Draft unchanged. Existing render proof, approval and measurement history were preserved." : next.draft && next.draft.status === "held" ? "Draft held. Fix unsupported claims before rendering." : "Draft passed source checks and now needs rendered proof.", next.draft && next.draft.status === "held" ? "bad" : "good");
     } catch (error) {
       setWorkerStatus(error.message, "bad");
     }
@@ -1216,7 +1373,7 @@
     const project = activeProject();
     const brief = selectedWorkerBrief();
     const draft = brief && brief.draft;
-    if (!project || !brief || !draft) return;
+    if (!project || !brief || !draft || !currentWorkerBrief(brief)) return;
     try {
       const raw = field("#worker-render-json")?.value || "";
       const packet = JSON.parse(raw);
@@ -1229,7 +1386,7 @@
       });
       clearWorkerEdit(brief, "worker-render-json");
       replaceWorkerBrief(next);
-      setWorkerStatus((next.render_checks || []).slice(-1)[0]?.status === "pass" ? "Rendered proof passed. Approval is now available." : "Rendered proof is partial. Fix the preview and capture again.", (next.render_checks || []).slice(-1)[0]?.status === "pass" ? "good" : "bad");
+      setWorkerStatus((next.render_checks || []).slice(-1)[0]?.status === "pass" ? "Rendered proof passed. Complete the operator adequacy review before approval." : "Rendered proof is partial. Fix the preview and capture again.", (next.render_checks || []).slice(-1)[0]?.status === "pass" ? "good" : "bad");
     } catch (error) {
       const reason = error instanceof SyntaxError ? "Paste the complete capture.json generated by the worker." : error.message;
       setWorkerStatus("Preview could not be imported. " + reason, "bad");
@@ -1240,11 +1397,13 @@
     const project = activeProject();
     const brief = selectedWorkerBrief();
     const draft = brief && brief.draft;
-    if (!project || !brief || !draft) return;
+    if (!project || !brief || !draft || !currentWorkerBrief(brief)) return;
+    const adequacyReview = Object.fromEntries(Object.keys(adequacyLabels).map(key => [key, field(`#worker-adequacy-${key}`)?.checked === true]));
+    if (!workerApprovalReady(brief) || !Object.values(adequacyReview).every(Boolean)) { setWorkerStatus("Review and explicitly check all three adequacy statements before approval.", "bad"); return; }
     try {
       const next = await api(workerEndpoint(project, `/briefs/${encodeURIComponent(brief.id)}/approve`), {
         method: "POST",
-        body: { expected_source_hash: brief.source_hash, expected_hash: draft.hash, expected_version: draft.version, reviewer: "operator" },
+        body: { expected_source_hash: brief.source_hash, expected_hash: draft.hash, expected_version: draft.version, reviewer: "operator", adequacy_review: adequacyReview },
       });
       replaceWorkerBrief(next);
       setWorkerStatus("Brief approved for the site worker. Orrery has not published anything.", "good");
@@ -1258,19 +1417,48 @@
     const project = activeProject();
     const brief = selectedWorkerBrief();
     const draft = brief && brief.draft;
-    if (!project || !brief || !draft) return;
+    if (!project || !brief || !draft || !workerDeliveryReady(brief)) return;
     try {
       const publishedDate = field("#worker-published-date")?.value || "";
       const next = await api(workerEndpoint(project, `/briefs/${encodeURIComponent(brief.id)}/verify-publication`), {
         method: "POST",
-        body: { expected_source_hash: brief.source_hash, expected_hash: draft.hash, expected_version: draft.version, url: field("#worker-publication-url")?.value || brief.target_url, published_date: publishedDate || undefined },
+        body: { expected_source_hash: brief.source_hash, expected_hash: draft.hash, expected_version: draft.version, url: field("#worker-publication-url")?.value || brief.target_url, published_date: publishedDate || undefined, ...workerDeliveryReview(brief) },
       });
       replaceWorkerBrief(next);
-      const dateNote = next.measurement && next.measurement.publication_date_basis && next.measurement.publication_date_basis.includes("operator-reported") ? " Measurement journal is ready for traffic and conversion review." : " Add the published date when you want the measurement journal to evaluate impact.";
-      setWorkerStatus(next.publication && next.publication.status === "verified" ? `Publication verified by public readback.${dateNote}` : "Publication readback is partial. The approved draft or components were not fully found.", next.publication && next.publication.status === "verified" ? "good" : "bad");
+      const dateNote = next.measurement?.sync_status === "conflict" ? " Measurement conflict: create a new worker revision and request human review before measuring outcomes." : next.measurement && next.measurement.publication_date_basis && next.measurement.publication_date_basis.includes("operator-reported") ? " Measurement journal is ready for traffic and conversion review." : " Add the published date when you want the measurement journal to evaluate impact.";
+      setWorkerStatus(next.publication && next.publication.status === "verified" ? `Publication verified by public readback.${dateNote}` : `Publication remains partial. Content: ${text(next.publication?.content_status, "unknown")}; structure: ${text(next.publication?.structure_status, "unknown")}; functionality: ${text(next.publication?.functionality_status, "unknown")}; adequacy: ${text(next.publication?.adequacy_status, "unreviewed")}. Review the missing proof and verify again.`, next.publication && next.publication.status === "verified" ? "good" : "bad");
     } catch (error) {
       setWorkerStatus(error.message, "bad");
     }
+  }
+
+  async function reconcileWorkerMeasurement() {
+    const project = activeProject();
+    const brief = selectedWorkerBrief();
+    const draft = brief?.draft;
+    if (!project || !draft || (!currentWorkerBrief(brief) && !brief.applicability?.delivery_verified)) return;
+    try {
+      const next = await api(workerEndpoint(project, `/briefs/${encodeURIComponent(brief.id)}/reconcile`), { method: "POST", body: { expected_source_hash: brief.source_hash, expected_hash: draft.hash, expected_version: draft.version } });
+      replaceWorkerBrief(next);
+      const status = next.measurement?.sync_status;
+      setWorkerStatus(status === "synced" ? "Measurement link synchronized from the saved brief." : status === "conflict" ? "Measurement conflict. Create a new worker revision and request human review; the current approval cannot be projected onto a different revision." : "Measurement sync is still pending. Your brief and edits are preserved; retry when the measurement service is available.", status === "synced" ? "good" : "bad");
+    } catch (error) { setWorkerStatus("Measurement sync could not be retried. " + error.message, "bad"); }
+  }
+
+  async function openCycleWorker(cycle) {
+    const project = activeProject();
+    if (!project || !workerOwnedCycle(cycle)) return;
+    let brief = workerBriefs().find(item => item.measurement?.cycle_id === cycle.id);
+    if (!brief) {
+      try { await refreshWorkers(project); } catch (error) { setWorkerStatus(error.message, "bad"); return; }
+      brief = workerBriefs().find(item => item.measurement?.cycle_id === cycle.id) || workerBriefs().find(item => text(cycle.client_request_id).startsWith(`worker:${item.id}:`));
+    }
+    if (!brief) { setWorkerStatus("The linked worker brief is unavailable. Refresh the saved briefs before editing this revision.", "bad"); return; }
+    state.selectedWorkerBriefId = brief.id;
+    renderWorkerHandoff();
+    field("#worker-draft-text")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    field("#worker-draft-text")?.focus({ preventScroll: true });
+    setWorkerStatus("Opened the source worker revision for review. Measurement history remains linked to its original draft.", "good");
   }
 
   async function openWorkerMeasurement() {
