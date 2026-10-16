@@ -886,32 +886,59 @@ class OrreryHTTPServer(ThreadingHTTPServer):
         self.allowed_origins = {f"http://{host}" for host in self.allowed_hosts}
 
     def worker_measurement(self, brief: dict[str, Any], action: str = "read", payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Reuse the existing observational journal; never start a model or publisher."""
+        """Reconcile existing records on explicit writes; opening history is read-only."""
         project_id = brief["project_id"]
         version = (brief.get("draft") or {}).get("version") or 1
         request_id = f"worker:{brief['id']}:{version}"
         with closing(self.store._connect()) as conn:
             row = conn.execute("SELECT data_json FROM growth_cycles WHERE project_id = ? AND client_request_id = ?", (project_id, request_id)).fetchone()
         cycle = json.loads(row["data_json"]) if row else None
-        if not cycle and action != "read" and brief.get("evidence"):
-            cycle = self.growth.create_draft(project_id, {
-                "page_url": brief["target_url"], "mode": "manual", "client_request_id": request_id,
-            })
+        approval = brief.get("approval") or {}
+        publication = brief.get("publication") or {}
+        applicability = brief.get("applicability") or {}
+        writable = action != "read" and (applicability.get("status") == "current" or bool(cycle and applicability.get("delivery_verified")))
+        sync_error = None
+        try:
+            if not cycle and writable and brief.get("evidence"):
+                cycle = self.growth.create_draft(project_id, {
+                    "page_url": brief["target_url"], "mode": "manual", "client_request_id": request_id,
+                })
+            if cycle and writable and not cycle.get("versions"):
+                cycle = self.growth.recover_worker_cycle(project_id, cycle["id"])
+            if cycle and writable and approval and cycle.get("status") == "draft_requires_human_review":
+                current = cycle["versions"][-1]
+                cycle = self.growth.approve(project_id, cycle["id"], {
+                    "expected_hash": current["hash"], "expected_version": current["version"],
+                    "revised_text": brief["draft"]["text"], "reviewer": approval.get("reviewer") or "operator",
+                }, worker_reconciliation=True)
+            reported_date = publication.get("reported_published_date")
+            if cycle and writable and approval and publication.get("status") == "verified" and reported_date and cycle.get("status") == "approved" and (cycle.get("versions") or [{}])[-1].get("hash") == (brief.get("draft") or {}).get("hash"):
+                current = cycle["versions"][-1]
+                cycle = self.growth.record_publication(project_id, cycle["id"], {
+                    "expected_hash": current["hash"], "expected_version": current["version"],
+                    "url": brief["target_url"], "published_date": reported_date,
+                })
+        except (ValueError, KeyError, sqlite3.Error, OSError, RuntimeError) as exc:
+            # The worker record is already durable. Keep it inspectable and make
+            # the incomplete projection explicit rather than asking for a new job.
+            sync_error = type(exc).__name__
         if not cycle:
-            return {**brief, "measurement": {"status": "unavailable", "reason": "An existing captured page is needed for the measurement journal."}}
-        if action == "approve" and brief.get("approval") and cycle.get("status") == "draft_requires_human_review":
-            current = cycle["versions"][-1]
-            cycle = self.growth.approve(project_id, cycle["id"], {
-                "expected_hash": current["hash"], "expected_version": current["version"],
-                "revised_text": brief["draft"]["text"], "reviewer": brief["approval"].get("reviewer") or "operator",
-            })
-        if action == "verify-publication" and (brief.get("publication") or {}).get("status") == "verified" and cycle.get("status") == "approved" and (payload or {}).get("published_date"):
-            current = cycle["versions"][-1]
-            cycle = self.growth.record_publication(project_id, cycle["id"], {
-                "expected_hash": current["hash"], "expected_version": current["version"],
-                "url": brief["target_url"], "published_date": payload["published_date"],
-            })
+            pending = bool(brief.get("evidence"))
+            return {**brief, "measurement": {"status": "sync_pending" if pending else "unavailable",
+                    "sync_status": "pending" if pending else "unavailable", "error_type": sync_error,
+                    "reason": "Measurement link needs synchronization." if pending else "An existing captured page is needed for the measurement journal.",
+                    "next_action": "Retry measurement sync." if pending else "Capture page evidence before starting measured work."}}
+        cycle = self.growth.get_cycle(project_id, cycle["id"])
+        current = (cycle.get("versions") or [{}])[-1]
+        approval_pending = bool(approval and (not cycle.get("approvals") or current.get("hash") != (brief.get("draft") or {}).get("hash")))
+        publication_pending = bool(publication.get("status") == "verified" and publication.get("reported_published_date") and not cycle.get("publication"))
+        conflict = bool(approval and cycle.get("approvals") and current.get("hash") != (brief.get("draft") or {}).get("hash"))
+        pending = bool(sync_error or approval_pending or publication_pending or not cycle.get("versions"))
         return {**brief, "measurement": {"cycle_id": cycle["id"], "status": cycle["status"],
+                "sync_status": "conflict" if conflict else "pending" if pending else "synced", "error_type": sync_error,
+                "reason": "The linked journal revision differs from the approved worker draft." if conflict else "The saved worker result needs measurement synchronization." if pending else "Worker and measurement records agree for this revision.",
+                "next_action": "Review the conflicting journal and start a new worker revision." if conflict else "Retry measurement sync." if pending else (cycle.get("measurement_readiness") or {}).get("next_action"),
+                "readiness": cycle.get("measurement_readiness"),
                 "version": version, "publication_date_basis": "operator-reported release date" if cycle.get("publication") else "release date unknown; evaluation waits for a reported date",
                 "baseline_import_ids": cycle.get("source_import_ids", []),
                 "evaluation_url": f"/api/projects/{project_id}/growth/cycles/{cycle['id']}/evaluate"}}
@@ -1139,14 +1166,33 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             action = self.server.workers.save_fact if match.group(2) == "facts" else self.server.workers.create_brief
             result = action(match.group(1), payload)
-            self.json_response(self.server.worker_measurement(result, "brief") if match.group(2) == "briefs" else result)
+            if match.group(2) == "briefs":
+                with self.server.store._lock:
+                    result = self.server.worker_measurement(self.server.workers.get_brief(match.group(1), result["id"]), "brief")
+            self.json_response(result)
             return
-        match = re.fullmatch(r"/api/projects/([^/]+)/workers/briefs/([^/]+)/(draft|render|approve|verify-publication)", path)
+        match = re.fullmatch(r"/api/projects/([^/]+)/workers/briefs/([^/]+)/(draft|render|live-render|approve|verify-publication|reconcile)", path)
         if match:
             actions = {"draft": self.server.workers.review_draft, "render": self.server.workers.record_render,
+                       "live-render": self.server.workers.record_live_render,
                        "approve": self.server.workers.approve, "verify-publication": self.server.workers.verify_publication}
-            result = actions[match.group(3)](match.group(1), match.group(2), payload)
-            self.json_response(self.server.worker_measurement(result, match.group(3), payload))
+            if match.group(3) == "reconcile":
+                with self.server.store._lock:
+                    result = self.server.workers.get_brief(match.group(1), match.group(2))
+                    draft = result.get("draft") or {}
+                    if payload.get("expected_hash") != draft.get("hash") or payload.get("expected_version") != draft.get("version") or payload.get("expected_source_hash") != result.get("source_hash"):
+                        raise ValueError("Saved revision changed; reopen it before retrying measurement sync.")
+                    if (result.get("applicability") or {}).get("status") != "current" and not (result.get("applicability") or {}).get("delivery_verified"):
+                        raise ValueError("Recapture current evidence before advancing this revision.")
+                    result = self.server.worker_measurement(result, "reconcile", payload)
+            else:
+                actions[match.group(3)](match.group(1), match.group(2), payload)
+                # Public readback performs network I/O outside the store lock.
+                # Project from the latest durable revision, not an older response
+                # if another valid writer advanced it in the meantime.
+                with self.server.store._lock:
+                    result = self.server.worker_measurement(self.server.workers.get_brief(match.group(1), match.group(2)), match.group(3), payload)
+            self.json_response(result)
             return
         if path == "/api/config":
             if "openai_api_key" in payload:

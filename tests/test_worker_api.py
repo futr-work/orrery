@@ -1,4 +1,5 @@
 import json
+import html
 import threading
 import tempfile
 import unittest
@@ -25,7 +26,8 @@ class WorkerApiTests(unittest.TestCase):
         self.server.store.update_site_scan(scan["id"], completed_scan(scan["url"]))
         self.server.workers.fetcher = lambda url: {
             "status_code": 200,
-            "visible_text": getattr(self, "published_text", ""),
+            "url": url,
+            "html": '<main><h1>Direct answer</h1><p>' + html.escape(getattr(self, "published_text", "")) + '</p><h2>Comparison table</h2><table><tr><th>Coverage</th></tr><tr><td>Compare limits</td></tr></table><a href="' + HOME_INSURANCE_URL + '">Source</a><a href="https://quoteotter.example/quotes">Request a quote</a></main>',
         }
 
     def tearDown(self):
@@ -104,8 +106,8 @@ class WorkerApiTests(unittest.TestCase):
             "expected_version": drafted["draft"]["version"],
             "collector": "api-test",
             "viewports": [
-                {"name": "desktop", "width": 1440, "height": 900, "final_url": brief["target_url"], "visible_text": visible, "tables": [{"rows": 2}], "links": [{"text": "Next step", "href": "#next"}], "horizontal_overflow_px": 0, "console_errors": []},
-                {"name": "mobile", "width": 390, "height": 844, "final_url": brief["target_url"], "visible_text": visible, "tables": [{"rows": 2}], "links": [{"text": "Next step", "href": "#next"}], "horizontal_overflow_px": 0, "console_errors": []},
+                {"name": "desktop", "width": 1440, "height": 900, "final_url": brief["target_url"], "visible_text": visible, "tables": [{"rows": 2}], "links": [{"text": "Source", "url": HOME_INSURANCE_URL}, {"text": "Request a quote", "url": "https://quoteotter.example/quotes"}], "horizontal_overflow_px": 0, "console_errors": []},
+                {"name": "mobile", "width": 390, "height": 844, "final_url": brief["target_url"], "visible_text": visible, "tables": [{"rows": 2}], "links": [{"text": "Source", "url": HOME_INSURANCE_URL}, {"text": "Request a quote", "url": "https://quoteotter.example/quotes"}], "horizontal_overflow_px": 0, "console_errors": []},
             ],
         })
 
@@ -120,6 +122,7 @@ class WorkerApiTests(unittest.TestCase):
             "expected_hash": drafted["draft"]["hash"],
             "expected_version": drafted["draft"]["version"],
             "reviewer": "api-test",
+            "adequacy_review": {"buyer_task_satisfied": True, "evidence_matches_claims": True, "cta_matches_goal": True},
         })
         self.published_text = drafted["draft"]["text"] + " Direct answer Comparison table Proof block Buyer checklist Next step"
         publication = self.post(f"/api/projects/{self.project['id']}/workers/briefs/{brief['id']}/verify-publication", {
@@ -159,6 +162,7 @@ class WorkerApiTests(unittest.TestCase):
             "expected_hash": good["draft"]["hash"],
             "expected_version": good["draft"]["version"],
             "reviewer": "api-test",
+            "adequacy_review": {"buyer_task_satisfied": True, "evidence_matches_claims": True, "cta_matches_goal": True},
         })
         self.published_text = "This live page does not include the approved draft or planned components."
         mismatch = self.post(f"/api/projects/{self.project['id']}/workers/briefs/{brief['id']}/verify-publication", {

@@ -2,6 +2,9 @@ import importlib.util
 from pathlib import Path
 import unittest
 import orrery
+import io
+from contextlib import redirect_stdout, redirect_stderr
+from unittest.mock import patch
 
 from tests.test_growth_api import InProcessGrowthServer, QUOTE_DOMAIN, HOME_INSURANCE_URL, completed_scan
 
@@ -77,7 +80,7 @@ class WorkerClientTests(unittest.TestCase):
         expected = {"expected_hash": brief["draft"]["hash"], "expected_version": brief["draft"]["version"], "expected_source_hash": brief["source_hash"]}
         packet = {**expected, "url": HOME_INSURANCE_URL, "viewports": [{"name": name, "width": width, "height": 900, "final_url": HOME_INSURANCE_URL, "visible_text": text, "headings": [{"level": 1, "text": "Direct answer"}], "tables": [], "forms": [], "links": [], "buttons": [], "images": [], "console_errors": [], "horizontal_overflow_px": 0} for name, width in [("desktop", 1440), ("mobile", 390)]]}
         brief = self.client.run("render", packet, brief["id"])
-        brief = self.client.run("approve", {**expected, "reviewer": "tester"}, brief["id"])
+        brief = self.client.run("approve", {**expected, "reviewer": "tester", "adequacy_review": {"buyer_task_satisfied": True, "evidence_matches_claims": True, "cta_matches_goal": True}}, brief["id"])
         self.assertEqual(brief["measurement"]["status"], "approved")
         self.server.server.workers.fetcher = lambda url: {"url": url, "status_code": 200, "html": f"<main><h1>Direct answer</h1><p>{text}</p></main>", "content_type": "text/html"}
         brief = self.client.run("verify-publication", {**expected, "url": HOME_INSURANCE_URL, "published_date": "2026-09-21"}, brief["id"])
@@ -94,6 +97,25 @@ class WorkerClientTests(unittest.TestCase):
         self.assertEqual(result.json["evaluation"]["status"], "observed")
         self.assertEqual(result.json["evaluation"]["deltas"][0]["observed_deltas"]["clicks"], 5)
         self.assertEqual(result.json["evaluation"]["causality"], "not_claimed")
+
+
+class WorkerCliApprovalTests(unittest.TestCase):
+    def test_approval_never_supplies_implicit_adequacy_attestation(self):
+        with patch.object(client_module, 'WorkerClient') as client, redirect_stderr(io.StringIO()):
+            result = client_module.main(['--project', 'p', 'approve', '--brief', 'b', '--reviewer', 'tester'])
+        self.assertEqual(result, 1)
+        client.assert_not_called()
+
+    def test_explicit_approval_flags_preserve_source_and_review_identity(self):
+        with patch.object(client_module, 'WorkerClient') as client, redirect_stdout(io.StringIO()):
+            client.return_value.run.return_value = {'status': 'approved'}
+            result = client_module.main(['--project', 'p', 'approve', '--brief', 'b', '--hash', 'draft', '--source-hash', 'source', '--version', '2', '--reviewer', 'tester', '--attest-buyer-task', '--attest-evidence', '--attest-cta'])
+        self.assertEqual(result, 0)
+        payload = client.return_value.run.call_args.args[1]
+        self.assertEqual(payload['expected_source_hash'], 'source')
+        self.assertEqual(payload['expected_version'], 2)
+        self.assertEqual(payload['reviewer'], 'tester')
+        self.assertTrue(all(payload['adequacy_review'].values()))
 
 
 if __name__ == "__main__":

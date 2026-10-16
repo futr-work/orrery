@@ -67,15 +67,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8787")
     parser.add_argument("--project", required=True)
-    parser.add_argument("action", choices=["list", "fact", "brief", "show", "draft", "render", "approve", "verify-publication"])
+    parser.add_argument("action", choices=["list", "fact", "brief", "show", "draft", "render", "live-render", "approve", "verify-publication", "reconcile"])
     parser.add_argument("--brief")
     parser.add_argument("--file", help="JSON request file; can include evidence_refs, component_plan or competitor_topics")
     parser.add_argument("--url")
     parser.add_argument("--intent")
     parser.add_argument("--request-id")
     parser.add_argument("--hash")
+    parser.add_argument("--source-hash")
     parser.add_argument("--version", type=int)
     parser.add_argument("--reviewer")
+    parser.add_argument("--published-date")
+    parser.add_argument("--attest-buyer-task", action="store_true")
+    parser.add_argument("--attest-evidence", action="store_true")
+    parser.add_argument("--attest-cta", action="store_true")
     parser.add_argument("--claim")
     parser.add_argument("--source-url")
     parser.add_argument("--quote")
@@ -95,14 +100,21 @@ def main(argv=None):
             "buyer_intent": args.intent,
             "client_request_id": args.request_id,
             "expected_hash": args.hash,
+            "expected_source_hash": args.source_hash,
             "expected_version": args.version,
             "reviewer": args.reviewer,
+            "published_date": args.published_date,
             "claim": args.claim,
             "source_url": args.source_url,
             "supporting_quote": args.quote,
             "availability": args.availability,
         }
         payload.update({key: value for key, value in fields.items() if value is not None})
+        attestations = {"buyer_task_satisfied": args.attest_buyer_task, "evidence_matches_claims": args.attest_evidence, "cta_matches_goal": args.attest_cta}
+        if any(attestations.values()):
+            payload["adequacy_review"] = attestations
+        if args.action == "approve" and (not payload.get("reviewer") or not all((payload.get("adequacy_review") or {}).get(key) is True for key in attestations)):
+            raise ValueError("approval requires a reviewer and all three explicit adequacy attestations (--attest-buyer-task, --attest-evidence, --attest-cta), or equivalent JSON")
         if args.action == "brief" and args.url:
             payload["target_url"] = args.url
         if args.action == "brief" and not payload.get("client_request_id"):
