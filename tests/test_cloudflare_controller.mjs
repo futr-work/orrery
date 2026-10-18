@@ -1,0 +1,342 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import { OrreryController, authorizeRequest, handleWorkerRequest, verifyAccessJWT } from '../cloudflare/controller.mjs';
+
+const origin = 'https://orrery.example.workers.dev';
+const token = 'test-cloud-token-with-at-least-32-characters';
+const hash = 'a'.repeat(64);
+const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+const defer = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
+class TestFixedLengthStream {
+  constructor(length) {
+    let received = 0;
+    const stream = new TransformStream({
+      transform(chunk, controller) { received += chunk.byteLength; controller.enqueue(chunk); },
+      flush() { assert.equal(received, length, 'fixed length upload must match its declaration'); },
+    });
+    this.readable = stream.readable;
+    this.writable = stream.writable;
+  }
+}
+
+function fixture(options = {}) {
+  const events = [], values = new Map();
+  let ready = options.ready || false, now = 1000000, snapshot = 0, jobs = options.jobs || 0;
+  let savedSnapshot = 'sqlite-snapshot!';
+  const restoredBodies = [];
+  const ctx = {
+    storage: {
+      get: async (key) => values.get(key),
+      put: async (key, value) => { values.set(key, value); },
+      delete: async (key) => values.delete(key),
+      setAlarm: async (value) => { values.set('alarm', value); },
+      deleteAlarm: async () => { values.delete('alarm'); },
+    },
+    container: {
+      running: options.running || false,
+      start(config) { this.running = true; events.push(['start', config]); },
+      setInactivityTimeout: async (ms) => { events.push(['timeout', ms]); },
+      destroy: async () => { events.push(['destroy']); ctx.container.running = false; ready = false; },
+      getTcpPort: (port) => {
+        assert.equal(port, 8787);
+        return { fetch: async (input, init) => {
+          const request = input instanceof Request ? input : new Request(input, { ...init, ...(init?.body ? { duplex: 'half' } : {}) });
+          const path = new URL(request.url).pathname;
+          events.push(['fetch', path, request]);
+          if (path.startsWith('/__cloud/')) assert.equal(request.headers.get('X-Orrery-Cloud-Token'), token);
+          if (path === '/__cloud/health') return Response.json({ ready, boot_id: 'boot1' });
+          if (path === '/__cloud/restore') {
+            if (options.restoreGate) await options.restoreGate.promise;
+            options.onRestore?.(request);
+            restoredBodies.push(request.body ? await request.text() : '');
+            ready = true;
+            return Response.json({ ready, boot_id: 'boot1' });
+          }
+          if (path === '/__cloud/status') return Response.json({ ready, active_jobs: jobs });
+          if (path === '/__cloud/checkpoint') {
+            snapshot++;
+            if (options.checkpointGate && snapshot === 1) await options.checkpointGate.promise;
+            return new Response(`snapshot-${snapshot}`, { headers: { 'Content-Length': '10', 'X-Orrery-DB-SHA256': hash } });
+          }
+          assert.equal(ready, true, 'no public traffic before restore');
+          if (options.publicGate) await options.publicGate.promise;
+          return Response.json({ ok: true });
+        } };
+      },
+    },
+  };
+  const env = {
+    PUBLIC_ORIGIN: origin, ORRERY_CLOUD_TOKEN: token, STATE_REQUIRED: 'true',
+    ORRERY_STATE: {
+      get: async (key) => {
+        events.push(['get', key]);
+        return options.missing ? null : { size: Buffer.byteLength(savedSnapshot), body: new Response(savedSnapshot).body, customMetadata: { sha256: hash } };
+      },
+      put: async (key, body, metadata) => {
+        const text = await new Response(body).text();
+        events.push(['put', key, text, metadata]);
+        if (options.putGate) await options.putGate.promise;
+        if (options.putFails) throw new Error('R2 outage');
+        savedSnapshot = text;
+        events.push(['put-durable', key, text]);
+        return { key };
+      },
+    },
+  };
+  const controller = new OrreryController(ctx, env, {
+    authorize: options.authorize || (async () => null), cryptoImpl: webcrypto, FixedLengthStreamImpl: TestFixedLengthStream,
+    now: () => now, sleep: async () => {},
+  });
+  return {
+    controller, ctx, env, events, values, restoredBodies,
+    advance: (ms) => { now += ms; }, setJobs: (value) => { jobs = value; },
+    crash: () => { ctx.container.running = false; ready = false; events.push(['crash']); },
+  };
+}
+
+test('restores once behind a readiness gate before concurrent public requests', async () => {
+  const restoreGate = defer();
+  const { controller, events } = fixture({ restoreGate, onRestore(request) {
+    assert.equal(request.headers.get('X-Orrery-DB-SHA256'), hash);
+    assert.equal(request.headers.get('Content-Length'), '16');
+  } });
+  const first = controller.fetch(new Request(`${origin}/api/projects`));
+  const second = controller.fetch(new Request(`${origin}/`));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(events.filter(([name]) => name === 'start').length, 1);
+  assert.equal(events.filter(([name, path]) => name === 'fetch' && path === '/api/projects').length, 0);
+  restoreGate.resolve();
+  assert.equal((await first).status, 200);
+  assert.equal((await second).status, 200);
+  assert.equal(events.filter(([name, path]) => name === 'fetch' && path === '/__cloud/restore').length, 1);
+  assert.deepEqual(events.find(([name]) => name === 'start')[1].env, { ORRERY_CLOUD_TOKEN: token, ORRERY_PUBLIC_ORIGIN: origin });
+});
+
+test('missing required R2 snapshot fails closed; empty initialization requires explicit configuration', async () => {
+  const f = fixture({ missing: true });
+  assert.equal((await f.controller.fetch(new Request(`${origin}/`))).status, 503);
+  assert.equal(f.events.some(([name, path]) => name === 'fetch' && path === '/__cloud/restore'), false);
+  f.env.STATE_REQUIRED = 'false';
+  assert.equal((await f.controller.fetch(new Request(`${origin}/`))).status, 200);
+  const restore = f.events.find(([name, path]) => name === 'fetch' && path === '/__cloud/restore')[2];
+  assert.equal(restore.headers.get('X-Orrery-Empty-State'), '1');
+});
+
+test('a ready container survives a Durable Object restart without a second restore', async () => {
+  const f = fixture({ ready: true, running: true, missing: true });
+  await f.ctx.storage.put('checkpointUnconfirmed', true);
+  await f.controller.initialize();
+  assert.equal((await f.controller.fetch(new Request(`${origin}/`))).status, 200);
+  assert.equal(f.events.some(([name]) => name === 'get' || name === 'start'), false);
+  assert.ok(f.events.some(([name, ms]) => name === 'timeout' && ms === 300000));
+});
+
+test('recovery waits for a stalled durable put before starting and restores the confirmed snapshot', async () => {
+  const putGate = defer();
+  const f = fixture({ ready: true, running: true, putGate });
+  const mutation = f.controller.fetch(new Request(`${origin}/api/projects`, { method: 'POST' }));
+  while (!f.events.some(([name]) => name === 'put')) await new Promise((resolve) => setImmediate(resolve));
+  f.crash();
+  let readReturned = false;
+  const recoveredRead = f.controller.fetch(new Request(`${origin}/api/projects`)).then((response) => { readReturned = true; return response; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(readReturned, false);
+  assert.equal(f.events.some(([name]) => name === 'start' || name === 'get'), false);
+  putGate.resolve();
+  assert.equal((await mutation).status, 200);
+  assert.equal((await recoveredRead).status, 200);
+  assert.deepEqual(f.restoredBodies, ['snapshot-1']);
+  assert.ok(f.events.findIndex(([name]) => name === 'put-durable') < f.events.findIndex(([name]) => name === 'start'));
+  assert.equal(f.values.has('checkpointUnconfirmed'), false);
+});
+
+test('failed checkpoint and lost runtime fail closed, including after a Durable Object restart', async () => {
+  const putGate = defer();
+  const f = fixture({ ready: true, running: true, putGate, putFails: true });
+  const mutation = f.controller.fetch(new Request(`${origin}/api/projects`, { method: 'POST' }));
+  while (!f.events.some(([name]) => name === 'put')) await new Promise((resolve) => setImmediate(resolve));
+  f.crash();
+  const recoveredRead = f.controller.fetch(new Request(`${origin}/api/projects`));
+  putGate.resolve();
+  assert.equal((await mutation).status, 503);
+  assert.equal((await recoveredRead).status, 503);
+  assert.equal(f.values.get('checkpointUnconfirmed'), true);
+  const afterRestart = new OrreryController(f.ctx, f.env, {
+    authorize: async () => null, cryptoImpl: webcrypto, FixedLengthStreamImpl: TestFixedLengthStream,
+  });
+  assert.equal((await afterRestart.fetch(new Request(`${origin}/api/projects`))).status, 503);
+  assert.equal(f.events.some(([name]) => name === 'start' || name === 'get'), false);
+});
+
+test('checkpoint fetch and R2 put share one serialized chain; response waits for durable put', async () => {
+  const putGate = defer();
+  const f = fixture({ ready: true, running: true, putGate });
+  let returned = false;
+  const first = f.controller.fetch(new Request(`${origin}/api/projects`, { method: 'POST' })).then((response) => { returned = true; return response; });
+  const second = f.controller.fetch(new Request(`${origin}/api/projects`));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(returned, false);
+  assert.equal(f.events.filter(([name, path]) => name === 'fetch' && path === '/__cloud/checkpoint').length, 1);
+  putGate.resolve();
+  assert.equal((await first).status, 200);
+  assert.equal((await second).status, 200);
+  assert.deepEqual(f.events.filter(([name]) => name === 'put').map((event) => event[2]), ['snapshot-1', 'snapshot-2']);
+  assert.equal(f.events.find(([name]) => name === 'put')[3].customMetadata.sha256, hash);
+});
+
+test('R2 failure prevents successful mutation and state GET responses while retaining a retry alarm', async () => {
+  const f = fixture({ ready: true, running: true, putFails: true });
+  for (const request of [new Request(`${origin}/api/projects`, { method: 'POST' }), new Request(`${origin}/api/projects`)]) {
+    assert.equal((await f.controller.fetch(request)).status, 503);
+  }
+  assert.ok(f.values.get('alarm'));
+  assert.equal(f.events.filter(([name]) => name === 'put').length, 2, 'failure does not poison checkpoint chain');
+});
+
+test('proxy preserves Origin and Referer and removes caller supplied internal credentials', async () => {
+  const f = fixture();
+  const response = await f.controller.fetch(new Request(`${origin}/api/projects`, { method: 'POST', headers: {
+    Origin: 'https://foreign.example', Referer: 'https://foreign.example/form',
+    'X-Orrery-Cloud-Token': 'forged', 'X-Orrery-Admin-Token': 'forged',
+  } }));
+  assert.equal(response.status, 200);
+  const proxy = f.events.find(([name, path]) => name === 'fetch' && path === '/api/projects')[2];
+  assert.equal(proxy.headers.get('Origin'), 'https://foreign.example');
+  assert.equal(proxy.headers.get('Referer'), 'https://foreign.example/form');
+  assert.equal(proxy.headers.get('X-Orrery-Cloud-Token'), null);
+  assert.equal(proxy.headers.get('X-Orrery-Admin-Token'), null);
+  assert.equal(proxy.headers.get('Host'), 'orrery.example.workers.dev');
+});
+
+test('browser JSON bodies get an exact byte length and oversized bodies fail before container startup', async () => {
+  const f = fixture();
+  const body = '{"name":"café"}';
+  const response = await f.controller.fetch(new Request(`${origin}/api/projects`, { method: 'POST', body }));
+  assert.equal(response.status, 200);
+  const proxy = f.events.find(([name, path]) => name === 'fetch' && path === '/api/projects')[2];
+  assert.equal(proxy.headers.get('Content-Length'), String(Buffer.byteLength(body)));
+  assert.equal(await proxy.text(), body);
+  const tooLarge = fixture();
+  assert.equal((await tooLarge.controller.fetch(new Request(`${origin}/api/projects`, { method: 'POST', body: 'x'.repeat(65537) }))).status, 413);
+  assert.equal(tooLarge.events.length, 0);
+});
+
+test('externally requested internal paths and preview origins never reach the container', async () => {
+  const f = fixture();
+  for (const path of ['/__cloud', '/__cloud/health', '/%5f%5fcloud%2frestore']) {
+    assert.equal((await f.controller.fetch(new Request(`${origin}${path}`))).status, 404);
+    assert.equal((await authorizeRequest(new Request(`${origin}${path}`), f.env)).status, 404);
+  }
+  assert.equal((await authorizeRequest(new Request('https://preview.example/'), f.env)).status, 403);
+  assert.equal(f.events.length, 0);
+});
+
+test('admin restart requires Access and secret, checkpoints before destroy and does not destroy on R2 failure', async () => {
+  const f = fixture({ ready: true, running: true });
+  assert.equal((await f.controller.fetch(new Request(`${origin}/__admin/restart`, { method: 'POST' }))).status, 403);
+  const request = new Request(`${origin}/__admin/restart`, { method: 'POST', headers: { 'X-Orrery-Admin-Token': token } });
+  assert.equal((await f.controller.fetch(request)).status, 200);
+  assert.ok(f.events.findIndex(([name]) => name === 'put') < f.events.findIndex(([name]) => name === 'destroy'));
+  const failed = fixture({ ready: true, running: true, putFails: true });
+  assert.equal((await failed.controller.fetch(request)).status, 503);
+  assert.equal(failed.events.some(([name]) => name === 'destroy'), false);
+  const denied = fixture({ authorize: async () => new Response('denied', { status: 401 }) });
+  assert.equal((await denied.controller.fetch(request)).status, 401);
+  assert.equal(denied.events.length, 0);
+});
+
+test('restart drains concurrent public requests before its final snapshot and blocks newcomers', { timeout: 5000 }, async () => {
+  const publicGate = defer();
+  const f = fixture({ ready: true, running: true, publicGate });
+  const active = f.controller.fetch(new Request(`${origin}/api/projects`));
+  await new Promise((resolve) => setImmediate(resolve));
+  const restart = f.controller.fetch(new Request(`${origin}/__admin/restart`, { method: 'POST', headers: { 'X-Orrery-Admin-Token': token } }));
+  while (!f.controller.stopping) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await f.controller.fetch(new Request(`${origin}/`))).status, 503);
+  assert.equal(f.events.some(([name]) => name === 'destroy'), false);
+  publicGate.resolve();
+  assert.equal((await active).status, 200);
+  assert.equal((await restart).status, 200);
+});
+
+test('alarms checkpoint active work every 30 seconds with a finite deadline, then stop', async () => {
+  const f = fixture({ ready: true, running: true, jobs: 1 });
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
+  assert.equal(f.values.get('alarm'), 1030000);
+  assert.equal(f.values.get('activeDeadline'), 4900000);
+  f.advance(30000);
+  await f.controller.alarm();
+  assert.equal(f.values.get('alarm'), 1060000);
+  f.advance(65 * 60000);
+  await f.controller.alarm();
+  assert.equal(f.ctx.container.running, false);
+  assert.equal(f.values.has('alarm'), false);
+});
+
+test('idle alarm saves and stops after five minutes without launching work', async () => {
+  const f = fixture({ ready: true, running: true });
+  await f.controller.fetch(new Request(`${origin}/`));
+  f.advance(300001);
+  await f.controller.alarm();
+  assert.equal(f.ctx.container.running, false);
+  assert.equal(f.values.has('alarm'), false);
+  assert.equal(f.events.some(([name]) => name === 'start'), false);
+});
+
+const pair = await webcrypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
+const jwk = { ...await webcrypto.subtle.exportKey('jwk', pair.publicKey), kid: 'test-key', alg: 'RS256', use: 'sig' };
+const accessEnv = { PUBLIC_ORIGIN: origin, ACCESS_TEAM_DOMAIN: 'orrery-test.cloudflareaccess.com', ACCESS_AUD: 'test-aud' };
+async function accessRequest(overrides = {}, header = {}) {
+  const parts = [encode({ alg: 'RS256', kid: 'test-key', ...header }), encode({ iss: 'https://orrery-test.cloudflareaccess.com', aud: ['test-aud'], exp: 2000, ...overrides })];
+  const signature = await webcrypto.subtle.sign('RSASSA-PKCS1-v1_5', pair.privateKey, new TextEncoder().encode(parts.join('.')));
+  return new Request(`${origin}/`, { headers: { 'Cf-Access-Jwt-Assertion': `${parts.join('.')}.${Buffer.from(signature).toString('base64url')}` } });
+}
+const authDependencies = { cryptoImpl: webcrypto, now: () => 1000000, fetchImpl: async () => Response.json({ keys: [jwk] }) };
+
+test('Access JWT verifies the native RS256 signature and expected issuer and audience', async () => {
+  const request = await accessRequest();
+  assert.equal((await verifyAccessJWT(request, accessEnv, authDependencies)).aud[0], 'test-aud');
+  assert.equal(await authorizeRequest(request, accessEnv, authDependencies), null);
+  let delegated = false;
+  const env = { ...accessEnv, ORRERY_CONTAINER: { idFromName: () => 'singleton', get: () => ({ fetch: async () => { delegated = true; return new Response('ok'); } }) } };
+  assert.equal((await handleWorkerRequest(request, env, authDependencies)).status, 200);
+  assert.equal(delegated, true);
+});
+
+test('authenticated UI version polling stays at the edge and still requires Access', async () => {
+  const signed = await accessRequest();
+  const request = new Request(`${origin}/api/ui-version`, { headers: signed.headers });
+  let delegated = 0;
+  const env = { ...accessEnv, UI_VERSION: 'verified-ui-version', ORRERY_CONTAINER: {
+    idFromName: () => { delegated++; return 'singleton'; },
+    get: () => ({ fetch: async () => new Response('runtime') }),
+  } };
+  const response = await handleWorkerRequest(request, env, authDependencies);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { version: 'verified-ui-version' });
+  assert.equal(delegated, 0);
+  assert.equal((await handleWorkerRequest(new Request(`${origin}/api/ui-version`), env, authDependencies)).status, 401);
+  assert.equal(delegated, 0);
+  assert.equal(await (await handleWorkerRequest(request, { ...env, UI_VERSION: '' }, authDependencies)).text(), 'runtime');
+  assert.equal(delegated, 1);
+});
+
+test('Access rejects expired, future, wrong audience, wrong issuer, unknown kid, unsupported alg and invalid signatures', async () => {
+  for (const request of [
+    await accessRequest({ exp: 999 }), await accessRequest({ nbf: 1001 }),
+    await accessRequest({ aud: ['other'] }), await accessRequest({ iss: 'https://attacker.example' }),
+    await accessRequest({}, { kid: 'unknown' }), await accessRequest({}, { alg: 'HS256' }),
+  ]) assert.equal((await authorizeRequest(request, accessEnv, authDependencies)).status, 401);
+  const signed = await accessRequest();
+  const parts = signed.headers.get('Cf-Access-Jwt-Assertion').split('.');
+  parts[2] = (parts[2][0] === 'A' ? 'B' : 'A') + parts[2].slice(1);
+  const invalid = new Request(signed, { headers: { 'Cf-Access-Jwt-Assertion': parts.join('.') } });
+  assert.equal((await authorizeRequest(invalid, accessEnv, authDependencies)).status, 401);
+});
+
+test('plain email headers and missing Access configuration are never authentication', async () => {
+  const request = new Request(`${origin}/`, { headers: { 'Cf-Access-Authenticated-User-Email': 'operator@example.com' } });
+  assert.equal((await authorizeRequest(request, accessEnv, authDependencies)).status, 401);
+  assert.equal((await authorizeRequest(await accessRequest(), { ...accessEnv, ACCESS_AUD: '' }, authDependencies)).status, 401);
+});
