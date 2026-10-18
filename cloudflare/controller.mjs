@@ -186,6 +186,17 @@ export class OrreryController {
     await this.starting;
   }
 
+  async fenceRecovery() {
+    while (true) {
+      const pending = this.checkpoints;
+      await pending;
+      const unconfirmed = await this.ctx.storage.get('checkpointUnconfirmed');
+      if (pending !== this.checkpoints) continue;
+      if (unconfirmed || this.unconfirmedCheckpoint) throw new Error('Lost runtime has unconfirmed durable state');
+      return;
+    }
+  }
+
   async prepareContainer() {
     this.ready = false;
     if (!this.env.ORRERY_CLOUD_TOKEN || this.env.ORRERY_CLOUD_TOKEN.length < 32 || !this.env.ORRERY_STATE) {
@@ -195,14 +206,7 @@ export class OrreryController {
       // A prior request may still be writing the lost runtime's last snapshot.
       // Do not read an older R2 object or start serving a replacement until
       // the entire prior checkpoint chain has settled durably.
-      while (true) {
-        const pending = this.checkpoints;
-        await pending;
-        const unconfirmed = await this.ctx.storage.get('checkpointUnconfirmed');
-        if (pending !== this.checkpoints) continue;
-        if (unconfirmed || this.unconfirmedCheckpoint) throw new Error('Lost runtime has unconfirmed durable state');
-        break;
-      }
+      await this.fenceRecovery();
       this.ctx.container.start({ env: {
         ORRERY_CLOUD_TOKEN: this.env.ORRERY_CLOUD_TOKEN,
         ORRERY_PUBLIC_ORIGIN: this.env.PUBLIC_ORIGIN,
@@ -222,6 +226,9 @@ export class OrreryController {
     }
     if (!health || typeof health.ready !== 'boolean' || !health.boot_id) throw new Error('Container readiness timed out');
     if (!health.ready) {
+      // A VM may already be running while its original Python process has been
+      // replaced. Readiness, rather than VM liveness, determines restore safety.
+      await this.fenceRecovery();
       const object = await this.env.ORRERY_STATE.get(STATE_KEY);
       const headers = {};
       let body;

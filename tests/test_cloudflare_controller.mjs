@@ -169,6 +169,15 @@ test('failed checkpoint and lost runtime fail closed, including after a Durable 
   assert.equal(f.events.some(([name]) => name === 'start' || name === 'get'), false);
 });
 
+test('a running but unrestored replacement cannot bypass persisted unconfirmed state', async () => {
+  const f = fixture({ ready: false, running: true });
+  await f.ctx.storage.put('checkpointUnconfirmed', true);
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 503);
+  assert.equal(f.events.some(([name]) => name === 'start' || name === 'get'), false);
+  assert.equal(f.events.some(([name, path]) => name === 'fetch' && path === '/__cloud/restore'), false);
+  assert.equal(f.values.get('checkpointUnconfirmed'), true);
+});
+
 test('checkpoint fetch and R2 put share one serialized chain; response waits for durable put', async () => {
   const putGate = defer();
   const f = fixture({ ready: true, running: true, putGate });
