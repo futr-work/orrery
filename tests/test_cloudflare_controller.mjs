@@ -137,7 +137,9 @@ test('one cold request waits beyond 30 immediate failures and restores successfu
 
 test('health retry budget ends after 30 seconds and emits fixed safe diagnostics', async () => {
   const f = fixture({ healthFailures: Infinity, advanceClockOnSleep: true });
-  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 503);
+  const response = await f.controller.fetch(new Request(`${origin}/api/projects`));
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get('X-Orrery-Runtime-Error'), 'health:readiness_timeout');
   const diagnostic = f.events.find(([name]) => name === 'diagnostic')[1];
   assert.deepEqual(diagnostic, {
     event: 'orrery_runtime_failure', stage: 'health', code: 'readiness_timeout', error_name: 'Error',
@@ -149,10 +151,12 @@ test('health retry budget ends after 30 seconds and emits fixed safe diagnostics
 
 test('runtime diagnostics identify start stage without exposing arbitrary error messages or credentials', async () => {
   const f = fixture({ startError: new Error(`${token} https://provider.example/private?key=sensitive`) });
-  assert.equal((await f.controller.fetch(new Request(`${origin}/`))).status, 503);
+  const response = await f.controller.fetch(new Request(`${origin}/`));
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get('X-Orrery-Runtime-Error'), 'start:runtime_error');
   const diagnostic = f.events.find(([name]) => name === 'diagnostic')[1];
   assert.deepEqual(diagnostic, { event: 'orrery_runtime_failure', stage: 'start', code: 'runtime_error', error_name: 'Error' });
-  const output = JSON.stringify(diagnostic);
+  const output = JSON.stringify({ diagnostic, headers: [...response.headers], body: await response.text() });
   for (const value of [token, 'provider.example', 'sensitive', 'stack']) assert.equal(output.includes(value), false);
 });
 

@@ -319,7 +319,9 @@ export class OrreryController {
   }
 
   reportFailure(error, stage) {
-    this.report({ event: 'orrery_runtime_failure', ...taggedFailure(error, stage).orreryDiagnostic });
+    const diagnostic = taggedFailure(error, stage).orreryDiagnostic;
+    this.report({ event: 'orrery_runtime_failure', ...diagnostic });
+    return diagnostic;
   }
 
   async paceCheckpointWrite() {
@@ -440,8 +442,10 @@ export class OrreryController {
       return response;
     } catch (error) {
       if (error.status === 400 || error.status === 413) return json({ error: error.message }, error.status);
-      this.reportFailure(error, 'request');
-      return json({ error: 'Orrery durable storage or runtime unavailable; retry shortly' }, 503);
+      const diagnostic = this.reportFailure(error, 'request');
+      const response = json({ error: 'Orrery durable storage or runtime unavailable; retry shortly' }, 503);
+      response.headers.set('X-Orrery-Runtime-Error', `${diagnostic.stage}:${diagnostic.code}`);
+      return response;
     } finally {
       this.inFlight--;
       if (!this.inFlight) this.drain.splice(0).forEach((resolve) => resolve());
