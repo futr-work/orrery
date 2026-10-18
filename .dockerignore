@@ -1,0 +1,9 @@
+**
+!*.py
+!public/
+!public/**
+!docs/
+!docs/research/
+!docs/research/backlinko/
+!docs/research/backlinko/principles.jsonl
+!Dockerfile

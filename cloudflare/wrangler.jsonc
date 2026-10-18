@@ -1,0 +1,46 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "orrery",
+  "main": "worker.mjs",
+  "account_id": "8d72c542df9a473124b81ca5cb2c1369",
+  "compatibility_date": "2026-10-18",
+  "workers_dev": true,
+  "preview_urls": false,
+  "containers": [
+    {
+      "class_name": "OrreryContainer",
+      "image": "../Dockerfile",
+      "instance_type": "lite",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ORRERY_CONTAINER",
+        "class_name": "OrreryContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "OrreryContainer"
+      ]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ORRERY_STATE",
+      "bucket_name": "orrery-state"
+    }
+  ],
+  "vars": {
+    "PUBLIC_ORIGIN": "https://orrery.walterhudson462.workers.dev",
+    "ACCESS_TEAM_DOMAIN": "redcloud-ops.cloudflareaccess.com",
+    "ACCESS_AUD": "0348ee21794b76c9e70696be4fd5521a066c594b75fe15cfb54b62778dff5046",
+    "STATE_REQUIRED": "true",
+    "UI_VERSION": "9a81f8c8f9ea33b1"
+  }
+}
