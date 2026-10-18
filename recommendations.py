@@ -404,6 +404,24 @@ def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, A
     trusted_pages = [page for page in raw_pages if same_project_page(page, domain)] if domain else raw_pages
     base: dict[str, Any] = {"project_id": str(project.get("id") or scan.get("project_id") or ""), "domain": domain, "status": "scan_needed", "source_scan_id": source_scan_id, "source_scan_at": source_scan_at, "evidence_mode": "public-html", "analysis": {"pages_evaluated": 0, "body_available": 0, "body_unknown": 0, "content_evidence_pages": 0}, "strengths": [], "investigations": [], "actions": []}
     base.update({"knowledge": knowledge_summary(), "page_reviews": [], "page_review_scope": {"limit": MAX_PAGE_REVIEWS, "total": len(trusted_pages), "truncated": len(trusted_pages) > MAX_PAGE_REVIEWS}})
+    from scan_review import review_scan
+
+    native_review = review_scan({**scan, "pages": trusted_pages}, domain)
+    base["deep_review"] = native_review
+    native_coverage = native_review.get("coverage") or {}
+    navigation = native_coverage.get("navigation") or {}
+    content = native_coverage.get("content_review") or {}
+    base["analysis_depth"] = {
+        "version": native_review.get("version", "unknown"),
+        "metadata": {"status": "checked" if trusted_pages else "unknown", "pages": len(trusted_pages)},
+        "navigation": {"status": navigation.get("status", "unknown"), "pages": navigation.get("pages_evaluated", 0),
+                       "reachable": navigation.get("reachable_pages"), "disconnected": navigation.get("unreachable_pages"),
+                       "reason": navigation.get("reason") or "Reachability assessed within the captured HTML graph; indexing and JavaScript navigation are separate."},
+        "content": {"status": "reviewed" if content.get("status") == "captured_samples_available" else "unknown",
+                    "pages": content.get("pages_with_captured_paragraphs", 0),
+                    "reason": "Captured passages checked for repeated supporting copy and numerical precision claims. These are review proposals, not whole-body similarity or factual truth verification."},
+        "not_run": ["JavaScript rendering and calculator functionality", "Google indexing and search traffic", "Live answer-engine visibility", "Automatic semantic contradiction verification"],
+    }
     if not raw_pages:
         base["status"] = "no_evidence" if source_scan_id else "scan_needed"
         return base
@@ -418,6 +436,10 @@ def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, A
     actions.extend(content_gap_actions(trusted_pages))
     actions.extend(internal_link_actions(scan, trusted_pages, brand, domain))
     actions.extend(finding_actions(scan, trusted_pages))
+    for item in native_review.get("findings") or []:
+        extra = {key: value for key, value in item.items() if key not in {"id", "title", "reason", "proposed_action", "verification_plan", "affected_urls", "evidence"}}
+        actions.append(action_record(item["id"], item["title"], item["reason"], item["proposed_action"], item["verification_plan"], item["affected_urls"], item["evidence"], **extra))
+    actions.sort(key=lambda item: item.get("priority", 2))
     base["analysis"] = analysis_summary(trusted_pages)
     graph = scan.get("link_graph") or {}
     base["link_graph"] = {key: graph.get(key) for key in ("status", "complete", "truncated", "orphan_candidates", "stats")} if graph else {"status": "unknown", "complete": False, "reason": "legacy_scan_needs_fresh_link_capture"}

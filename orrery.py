@@ -1123,8 +1123,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.download_bytes(render_site_scan_markdown(scan).encode("utf-8"), "text/markdown; charset=utf-8", scan["id"] + ".md")
             elif fmt == "json":
                 self.download_bytes(json.dumps(scan, indent=2).encode("utf-8"), "application/json; charset=utf-8", scan["id"] + ".json")
+            elif fmt == "html":
+                from scan_report import render_scan_report
+
+                body = render_scan_report(scan).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
             else:
-                raise ValueError("format must be json or markdown")
+                raise ValueError("format must be json, markdown or html")
             return
         match = re.fullmatch(r"/api/site-scans/([^/]+)", path)
         if match:
@@ -1430,6 +1442,17 @@ def render_site_scan_markdown(scan: dict[str, Any]) -> str:
             lines.append("- Evidence: " + evidence["url"] + "; " + evidence["field"] + " = " + str(evidence.get("observed", "")))
     advice = scan.get("recommendations") or scan_with_recommendations(scan)["recommendations"]
     lines.extend(["", "## Recommended changes", "", "Proposals from captured public HTML; effect on indexing and AI citations is unmeasured."])
+    depth = advice.get("analysis_depth") or {}
+    if depth:
+        navigation = depth.get("navigation") or {}
+        content_review = depth.get("content") or {}
+        lines.extend(["", "## What Orrery checked", "",
+                      "- Analysis version: " + str(depth.get("version", "unknown")),
+                      "- Metadata: " + str((depth.get("metadata") or {}).get("pages", 0)) + " captured pages.",
+                      "- Captured navigation: " + str(navigation.get("status", "unknown")) + "; reachable: " + str(navigation.get("reachable")) + "; disconnected: " + str(navigation.get("disconnected")),
+                      "- Content: " + str(content_review.get("pages", 0)) + " pages with captured passages reviewed.",
+                      "- Content scope: " + str(content_review.get("reason", "unknown")),
+                      "- Not run: " + "; ".join(depth.get("not_run") or [])])
     if advice.get("knowledge", {}).get("status") == "active":
         lines.append("Reviewed editorial guidance: " + str(advice["knowledge"]["reviewed_sources"]) + " source principles; version " + advice["knowledge"]["version"] + ". These principles are rationale, not customer-page evidence.")
     for action in advice.get("actions", []):
