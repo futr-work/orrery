@@ -255,8 +255,11 @@ test("website scan runs through the real API, stores exports, and renders source
     assert.match(proofText, /Field\/source proof/i);
     assert.match(proofText, /How to verify/i);
     assert.match(proofText, /Measured impact/i);
+  } else if ((scan.recommendations?.actions || []).length) {
+    const recommendedTitle = scan.recommendations.actions[0].title;
+    assert.ok(resultText.includes(recommendedTitle), "scan recommendations remain visible even without non-info raw findings");
   } else {
-    assert.match(resultText, /No content improvements detected/i, "a no-finding scan reports the outcome plainly");
+    assert.match(resultText, /No content improvements (?:detected|are available)/i, "a scan without raw findings or recommended changes reports its scope plainly");
   }
 
   const jsonExportHref = await page.locator('#scan-result a[href*="/api/site-scans/"][href*="format=json"]').first().getAttribute("href");
