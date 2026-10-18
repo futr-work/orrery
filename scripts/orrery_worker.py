@@ -37,6 +37,7 @@ class WorkerClient:
                 raise ValueError("Hosted Orrery requires Cloudflare Access service credentials: ORRERY_ACCESS_CLIENT_ID and ORRERY_ACCESS_CLIENT_SECRET")
             self.access_headers = {"CF-Access-Client-ID": access_client_id, "CF-Access-Client-Secret": access_client_secret}
         self.base_url = base_url.rstrip("/")
+        self.request_timeout = 150 if hosted else 20
         self.origin = (parsed.scheme, parsed.hostname, port or (443 if parsed.scheme == "https" else 80))
         self.project_id = urllib.parse.quote(project_id, safe="")
         self.token = None
@@ -67,7 +68,7 @@ class WorkerClient:
             raise ValueError("worker payload exceeds 64KB")
         req = urllib.request.Request(url, data=body, headers=headers)
         try:
-            with self.opener.open(req, timeout=20) as response:
+            with self.opener.open(req, timeout=self.request_timeout) as response:
                 raw = response.read(2_000_001)
                 if len(raw) > 2_000_000:
                     raise ValueError("worker response exceeds 2MB")

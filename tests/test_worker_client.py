@@ -173,6 +173,7 @@ class HostedWorkerClientTests(unittest.TestCase):
             self.assertEqual(headers["cf-access-client-id"], "fixture-client-id")
             self.assertEqual(headers["cf-access-client-secret"], "fixture-client-secret")
             self.assertEqual(headers["user-agent"], "Orrery-Worker/1.0")
+            self.assertEqual(call.kwargs["timeout"], 150)
         self.assertEqual(calls[0].args[0].get_method(), "GET")
         self.assertNotIn("X-csrf-token", calls[0].args[0].headers)
         self.assertEqual(calls[1].args[0].get_method(), "POST")
@@ -218,6 +219,7 @@ class HostedWorkerClientTests(unittest.TestCase):
             headers = {name.lower(): value for name, value in client.opener.open.call_args.args[0].header_items()}
             self.assertNotIn("cf-access-client-id", headers)
             self.assertNotIn("cf-access-client-secret", headers)
+            self.assertEqual(client.opener.open.call_args.kwargs["timeout"], 20)
 
     def test_cli_reads_access_environment_only_with_explicit_hosted_flag(self):
         environment = {"ORRERY_ACCESS_CLIENT_ID": "fixture-client-id", "ORRERY_ACCESS_CLIENT_SECRET": "fixture-client-secret"}
