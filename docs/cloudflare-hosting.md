@@ -77,6 +77,11 @@ a development database over the live R2 object during a routine redeploy.
 Worker upload success does not prove that all Durable Object instances already
 run the new code. Wait for hosted acceptance readbacks before declaring a change
 live; this account exhibited deferred code propagation during deployment.
+For a quiescent deployment, current Wrangler supports
+`--durable-objects-code-update-mode immediate`. The installed 4.77 CLI lacks that
+flag; this release used the official deployment API to promote the uploaded
+version at 100% with `code_update_strategy: {"mode":"immediate"}`. This changes
+the code activation strategy without changing the container image or capacity.
 
 The initial migration used SQLite's backup API: six projects, eleven missions,
 fourteen site scans, eight growth cycles and two worker briefs. BirthVerse's
@@ -108,3 +113,16 @@ bootstrap advertises Cloudflare hosting; the saved report returns all 438 pages
 and three native proposals; an acknowledged project write and old history
 survive an authenticated container restart; the browser can load and refresh the
 saved scan and open its readable report without horizontal overflow.
+
+The final live cold-restart acceptance passed: bootstrap returned 200 after
+33.081 seconds in a fresh runtime, all seven projects remained, and both the
+imported scan and the new 438-page cloud scan reloaded successfully. The original
+SQLite rows were also independently read back from R2 with no missing or changed
+records. Desktop/mobile browser acceptance and the fresh report check passed
+without console, page or server errors. The local server and local Docker test
+container were stopped during the cloud acceptance checks.
+
+Validation: 343 Python tests passed; the hosted client changes passed a focused
+18-test rerun; 32 controller tests and 47 interface checks passed. The temporary
+deployment Access service token and its test policy are removed after acceptance;
+the Walter operator login remains the entry point.
