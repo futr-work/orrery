@@ -33,6 +33,10 @@ job housekeeping window. The native full crawl defaults remain 20,000 requests
 and one hour. Reaching a limit is reported as incomplete coverage. The
 `/api/ui-version` response comes from the edge so routine version checks do not
 keep the Python container alive. There is no scheduled model research.
+Cold recovery waits up to 90 seconds for health, with probes bounded to five
+seconds and at most three fenced start attempts. Hosted worker clients allow
+150 seconds per request to cover startup, restore and persistence; local clients
+retain their 20-second timeout.
 
 ## Access and credentials
 

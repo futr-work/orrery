@@ -258,32 +258,41 @@ export class OrreryController {
       if (!this.env.ORRERY_CLOUD_TOKEN || this.env.ORRERY_CLOUD_TOKEN.length < 32 || !this.env.ORRERY_STATE) {
         throw new Error('Cloud persistence configuration required');
       }
-      if (!this.ctx.container.running) {
+      const deadline = this.now() + 90000;
+      let startAttempts = 0;
+      const startContainer = async () => {
         // A prior request may still be writing the lost runtime's last snapshot.
         // Do not read an older R2 object or start serving a replacement until
         // the entire prior checkpoint chain has settled durably.
         this.readinessStage = 'recovery';
         await this.fenceRecovery();
+        if (this.now() >= deadline) return false;
         this.readinessStage = 'start';
+        startAttempts++;
         this.ctx.container.start({ env: {
           ORRERY_CLOUD_TOKEN: this.env.ORRERY_CLOUD_TOKEN,
           ORRERY_PUBLIC_ORIGIN: this.env.PUBLIC_ORIGIN,
         }, enableInternet: true });
-      }
+        return true;
+      };
+      if (!this.ctx.container.running) await startContainer();
       this.readinessStage = 'health';
-      const deadline = this.now() + 30000;
       let health;
       let attempts = 0, lastHealthStatus = null, lastHealthError = null;
-      for (; attempts < 120 && this.now() < deadline;) {
+      for (; attempts < 360 && this.now() < deadline;) {
         attempts++;
+        this.readinessStage = 'health';
         try {
           const response = await this.ctx.container.getTcpPort(8787).fetch('http://container:8787/__cloud/health', {
             headers: { 'X-Orrery-Cloud-Token': this.env.ORRERY_CLOUD_TOKEN },
-            signal: AbortSignal.timeout(Math.max(1, Math.min(1000, deadline - this.now()))),
+            signal: AbortSignal.timeout(Math.max(1, Math.min(5000, deadline - this.now()))),
           });
           lastHealthStatus = response.status;
           if (response.ok) { health = await response.json(); break; }
         } catch (error) { lastHealthError = safeFailureCode(error); }
+        if (!this.ctx.container.running) {
+          if (startAttempts >= 3 || !await startContainer()) break;
+        }
         const remaining = deadline - this.now();
         if (remaining > 0) await this.sleep(Math.min(250, remaining));
       }
@@ -291,7 +300,7 @@ export class OrreryController {
         const error = taggedFailure(new Error('Container readiness timed out'), 'health');
         error.orreryDiagnostic.code = 'readiness_timeout';
         Object.assign(error.orreryDiagnostic, {
-          attempts, elapsed_ms: 30000 - Math.max(0, deadline - this.now()),
+          attempts, start_attempts: startAttempts, elapsed_ms: 90000 - Math.max(0, deadline - this.now()),
           container_running: Boolean(this.ctx.container.running),
           last_health_status: lastHealthStatus, last_health_error: lastHealthError,
         });

@@ -24,6 +24,7 @@ function fixture(options = {}) {
   const events = [], values = new Map();
   let ready = options.ready || false, now = 1000000, snapshot = 0, jobs = options.jobs || 0;
   let savedSnapshot = 'sqlite-snapshot!', healthAttempts = 0, healthSuccesses = 0;
+  let healthCrashes = options.healthCrashes || 0;
   const restoredBodies = [];
   const ctx = {
     storage: {
@@ -56,6 +57,13 @@ function fixture(options = {}) {
           if (path.startsWith('/__cloud/')) assert.equal(request.headers.get('X-Orrery-Cloud-Token'), token);
           if (path === '/__cloud/health') {
             healthAttempts++;
+            if (healthCrashes > 0) {
+              healthCrashes--;
+              ctx.container.running = false;
+              if (options.markUnconfirmedAfterCrash) values.set('checkpointUnconfirmed', true);
+              throw new Error('not listening');
+            }
+            if (now < 1000000 + (options.healthReadyAfterMS || 0)) throw new Error('not listening');
             if (healthAttempts <= (options.healthFailures || 0)) throw new Error('not listening');
             healthSuccesses++;
             return Response.json({ ready, boot_id: 'boot1' });
@@ -133,13 +141,43 @@ test('restores once behind a readiness gate before concurrent public requests', 
   assert.deepEqual(events.find(([name]) => name === 'start')[1].env, { ORRERY_CLOUD_TOKEN: token, ORRERY_PUBLIC_ORIGIN: origin });
 });
 
-test('one cold request waits beyond 30 immediate failures and restores successfully within 30 seconds', async () => {
+test('one cold request waits beyond 30 immediate failures and restores successfully', async () => {
   const f = fixture({ healthFailures: 40, advanceClockOnSleep: true });
   assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
   assert.equal(f.events.filter(([name, path]) => name === 'fetch' && path === '/__cloud/health').length, 41);
   assert.equal(f.events.filter(([name]) => name === 'start').length, 1);
   assert.equal(f.events.filter(([name, path]) => name === 'fetch' && path === '/__cloud/restore').length, 1);
   assert.equal(f.values.get('lastRequestAt'), 1010000);
+});
+
+test('one cold request waits 45 seconds for assignment and completes within its 90-second budget', async () => {
+  const f = fixture({ healthReadyAfterMS: 45000 });
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
+  assert.equal(f.values.get('lastRequestAt'), 1045000);
+  assert.equal(f.events.filter(([name]) => name === 'start').length, 1);
+  assert.equal(f.events.filter(([name, path]) => name === 'fetch' && path === '/__cloud/restore').length, 1);
+});
+
+test('a late failed start retries within the same readiness request without bypassing restoration', async () => {
+  const f = fixture({ healthCrashes: 1 });
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
+  assert.equal(f.events.filter(([name]) => name === 'start').length, 2);
+  assert.equal(f.events.filter(([name, path]) => name === 'fetch' && path === '/__cloud/restore').length, 1);
+});
+
+test('late failed start retries stop after three attempts and retain the recovery fence', async () => {
+  const f = fixture({ healthCrashes: Infinity });
+  const response = await f.controller.fetch(new Request(`${origin}/api/projects`));
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get('X-Orrery-Runtime-Error'), 'health:readiness_timeout');
+  assert.equal(f.events.filter(([name]) => name === 'start').length, 3);
+  assert.equal(f.events.some(([name]) => name === 'get'), false);
+  const fenced = fixture({ healthCrashes: 1, markUnconfirmedAfterCrash: true });
+  const blocked = await fenced.controller.fetch(new Request(`${origin}/api/projects`));
+  assert.equal(blocked.status, 503);
+  assert.equal(blocked.headers.get('X-Orrery-Runtime-Error'), 'recovery:unconfirmed_durable_state');
+  assert.equal(fenced.events.filter(([name]) => name === 'start').length, 1);
+  assert.equal(fenced.events.some(([name]) => name === 'get'), false);
 });
 
 test('cold startup sets inactivity timeout only after the first successful health check', async () => {
@@ -165,7 +203,7 @@ test('initialization tolerates only pending instance assignment and later readin
   });
 });
 
-test('health retry budget ends after 30 seconds and emits fixed safe diagnostics', async () => {
+test('health retry budget ends after 90 seconds and emits fixed safe diagnostics', async () => {
   const f = fixture({ healthFailures: Infinity, advanceClockOnSleep: true });
   const response = await f.controller.fetch(new Request(`${origin}/api/projects`));
   assert.equal(response.status, 503);
@@ -173,7 +211,7 @@ test('health retry budget ends after 30 seconds and emits fixed safe diagnostics
   const diagnostic = f.events.find(([name]) => name === 'diagnostic')[1];
   assert.deepEqual(diagnostic, {
     event: 'orrery_runtime_failure', stage: 'health', code: 'readiness_timeout', error_name: 'Error',
-    attempts: 120, elapsed_ms: 30000, container_running: true, last_health_status: null, last_health_error: 'port_unavailable',
+    attempts: 360, start_attempts: 1, elapsed_ms: 90000, container_running: true, last_health_status: null, last_health_error: 'port_unavailable',
   });
   assert.equal(f.events.some(([name]) => name === 'get'), false);
   assert.equal(f.events.some(([name, path]) => name === 'fetch' && path === '/api/projects'), false);
