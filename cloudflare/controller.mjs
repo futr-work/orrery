@@ -4,7 +4,46 @@ const MAX_DATABASE_BYTES = 64 * 1024 * 1024;
 const IDLE_MS = 5 * 60 * 1000;
 const ACTIVE_MS = 65 * 60 * 1000;
 const CHECKPOINT_MS = 30 * 1000;
+const CHECKPOINT_WRITE_GAP_MS = 1100;
 const jwksCache = new Map();
+const diagnosticStages = new Set(['configuration', 'recovery', 'start', 'inactivity', 'health', 'restore', 'checkpoint', 'activity', 'request', 'restart']);
+const knownFailureCodes = new Map([
+  ['Cloud persistence configuration required', 'cloud_configuration_required'],
+  ['Lost runtime has unconfirmed durable state', 'unconfirmed_durable_state'],
+  ['Required durable snapshot is missing', 'durable_snapshot_missing'],
+  ['Invalid durable snapshot size', 'durable_snapshot_size_invalid'],
+  ['Durable snapshot restore failed', 'durable_restore_failed'],
+  ['Invalid container checkpoint', 'checkpoint_invalid'],
+  ['Durable checkpoint write failed', 'checkpoint_write_failed'],
+  ['Container status unavailable', 'status_unavailable'],
+  ['Invalid container status', 'status_invalid'],
+  ['Checkpoint pacing clock is invalid', 'checkpoint_clock_invalid'],
+]);
+
+function safeFailureCode(error) {
+  if (knownFailureCodes.has(error?.message)) return knownFailureCodes.get(error.message);
+  const message = String(error?.message || '').toLowerCase();
+  if (message.includes('already running')) return 'container_already_running';
+  if (message.includes('not running')) return 'container_not_running';
+  if (message.includes('connection refused')) return 'connection_refused';
+  if (message.includes('not listening')) return 'port_unavailable';
+  if (message.includes('timeout') || error?.name === 'TimeoutError') return 'operation_timeout';
+  if (error?.name === 'AbortError') return 'operation_aborted';
+  return 'runtime_error';
+}
+
+function taggedFailure(error, stage) {
+  if (error?.orreryDiagnostic) return error;
+  // Retain only fixed codes. Platform exception messages may include URLs or
+  // credentials, so neither the message, stack, nor cause is copied to logs.
+  const tagged = new Error('Orrery runtime unavailable');
+  tagged.orreryDiagnostic = {
+    stage: diagnosticStages.has(stage) ? stage : 'request',
+    code: safeFailureCode(error),
+    error_name: ['Error', 'TypeError', 'RangeError', 'AbortError', 'TimeoutError'].includes(error?.name) ? error.name : 'Error',
+  };
+  return tagged;
+}
 
 async function publicBody(request) {
   if (!request.body) return null;
@@ -142,6 +181,8 @@ export class OrreryController {
     this.crypto = dependencies.cryptoImpl || crypto;
     this.FixedLengthStream = dependencies.FixedLengthStreamImpl || globalThis.FixedLengthStream;
     this.authorize = dependencies.authorize || ((request) => authorizeRequest(request, env, dependencies));
+    this.report = dependencies.report || ((record) => console.error(JSON.stringify(record)));
+    this.readinessStage = null;
     this.starting = null;
     this.ready = false;
     this.checkpoints = Promise.resolve();
@@ -198,83 +239,131 @@ export class OrreryController {
   }
 
   async prepareContainer() {
-    this.ready = false;
-    if (!this.env.ORRERY_CLOUD_TOKEN || this.env.ORRERY_CLOUD_TOKEN.length < 32 || !this.env.ORRERY_STATE) {
-      throw new Error('Cloud persistence configuration required');
-    }
-    if (!this.ctx.container.running) {
-      // A prior request may still be writing the lost runtime's last snapshot.
-      // Do not read an older R2 object or start serving a replacement until
-      // the entire prior checkpoint chain has settled durably.
-      await this.fenceRecovery();
-      this.ctx.container.start({ env: {
-        ORRERY_CLOUD_TOKEN: this.env.ORRERY_CLOUD_TOKEN,
-        ORRERY_PUBLIC_ORIGIN: this.env.PUBLIC_ORIGIN,
-      }, enableInternet: true });
-    }
-    await this.setInactivityTimeout();
-    const deadline = this.now() + 30000;
-    let health;
-    for (let attempt = 0; attempt < 30 && this.now() < deadline; attempt++) {
-      try {
-        const response = await this.ctx.container.getTcpPort(8787).fetch('http://container:8787/__cloud/health', {
-          headers: { 'X-Orrery-Cloud-Token': this.env.ORRERY_CLOUD_TOKEN }, signal: AbortSignal.timeout(1000),
-        });
-        if (response.ok) { health = await response.json(); break; }
-      } catch { /* A running VM is not necessarily listening yet. */ }
-      await this.sleep(250);
-    }
-    if (!health || typeof health.ready !== 'boolean' || !health.boot_id) throw new Error('Container readiness timed out');
-    if (!health.ready) {
-      // A VM may already be running while its original Python process has been
-      // replaced. Readiness, rather than VM liveness, determines restore safety.
-      await this.fenceRecovery();
-      const object = await this.env.ORRERY_STATE.get(STATE_KEY);
-      const headers = {};
-      let body;
-      if (object) {
-        if (!object.size || object.size > MAX_DATABASE_BYTES) throw new Error('Invalid durable snapshot size');
-        body = object.body;
-        headers['Content-Length'] = String(object.size);
-        if (object.customMetadata?.sha256) headers['X-Orrery-DB-SHA256'] = object.customMetadata.sha256;
-      } else {
-        if (this.env.STATE_REQUIRED !== 'false') throw new Error('Required durable snapshot is missing');
-        headers['X-Orrery-Empty-State'] = '1';
-        headers['Content-Length'] = '0';
+    this.readinessStage = 'configuration';
+    try {
+      this.ready = false;
+      if (!this.env.ORRERY_CLOUD_TOKEN || this.env.ORRERY_CLOUD_TOKEN.length < 32 || !this.env.ORRERY_STATE) {
+        throw new Error('Cloud persistence configuration required');
       }
-      const upload = body ? this.fixedLengthBody(body, object.size) : null;
-      const [restored] = await Promise.all([
-        this.portFetch('/__cloud/restore', { method: 'POST', headers, body: upload?.body }),
-        upload?.completion,
-      ]);
-      if (!restored.ok) throw new Error('Durable snapshot restore failed');
+      if (!this.ctx.container.running) {
+        // A prior request may still be writing the lost runtime's last snapshot.
+        // Do not read an older R2 object or start serving a replacement until
+        // the entire prior checkpoint chain has settled durably.
+        this.readinessStage = 'recovery';
+        await this.fenceRecovery();
+        this.readinessStage = 'start';
+        this.ctx.container.start({ env: {
+          ORRERY_CLOUD_TOKEN: this.env.ORRERY_CLOUD_TOKEN,
+          ORRERY_PUBLIC_ORIGIN: this.env.PUBLIC_ORIGIN,
+        }, enableInternet: true });
+      }
+      this.readinessStage = 'inactivity';
+      await this.setInactivityTimeout();
+      this.readinessStage = 'health';
+      const deadline = this.now() + 30000;
+      let health;
+      let attempts = 0, lastHealthStatus = null, lastHealthError = null;
+      for (; attempts < 120 && this.now() < deadline;) {
+        attempts++;
+        try {
+          const response = await this.ctx.container.getTcpPort(8787).fetch('http://container:8787/__cloud/health', {
+            headers: { 'X-Orrery-Cloud-Token': this.env.ORRERY_CLOUD_TOKEN },
+            signal: AbortSignal.timeout(Math.max(1, Math.min(1000, deadline - this.now()))),
+          });
+          lastHealthStatus = response.status;
+          if (response.ok) { health = await response.json(); break; }
+        } catch (error) { lastHealthError = safeFailureCode(error); }
+        const remaining = deadline - this.now();
+        if (remaining > 0) await this.sleep(Math.min(250, remaining));
+      }
+      if (!health || typeof health.ready !== 'boolean' || !health.boot_id) {
+        const error = taggedFailure(new Error('Container readiness timed out'), 'health');
+        error.orreryDiagnostic.code = 'readiness_timeout';
+        Object.assign(error.orreryDiagnostic, {
+          attempts, elapsed_ms: 30000 - Math.max(0, deadline - this.now()),
+          container_running: Boolean(this.ctx.container.running),
+          last_health_status: lastHealthStatus, last_health_error: lastHealthError,
+        });
+        throw error;
+      }
+      if (!health.ready) {
+        // A VM may already be running while its original Python process has been
+        // replaced. Readiness, rather than VM liveness, determines restore safety.
+        this.readinessStage = 'recovery';
+        await this.fenceRecovery();
+        this.readinessStage = 'restore';
+        const object = await this.env.ORRERY_STATE.get(STATE_KEY);
+        const headers = {};
+        let body;
+        if (object) {
+          if (!object.size || object.size > MAX_DATABASE_BYTES) throw new Error('Invalid durable snapshot size');
+          body = object.body;
+          headers['Content-Length'] = String(object.size);
+          if (object.customMetadata?.sha256) headers['X-Orrery-DB-SHA256'] = object.customMetadata.sha256;
+        } else {
+          if (this.env.STATE_REQUIRED !== 'false') throw new Error('Required durable snapshot is missing');
+          headers['X-Orrery-Empty-State'] = '1';
+          headers['Content-Length'] = '0';
+        }
+        const upload = body ? this.fixedLengthBody(body, object.size) : null;
+        const [restored] = await Promise.all([
+          this.portFetch('/__cloud/restore', { method: 'POST', headers, body: upload?.body }),
+          upload?.completion,
+        ]);
+        if (!restored.ok) throw new Error('Durable snapshot restore failed');
+      }
+      this.ready = true;
+    } catch (error) {
+      throw taggedFailure(error, this.readinessStage);
+    } finally { this.readinessStage = null; }
+  }
+
+  reportFailure(error, stage) {
+    this.report({ event: 'orrery_runtime_failure', ...taggedFailure(error, stage).orreryDiagnostic });
+  }
+
+  async paceCheckpointWrite() {
+    const lastAttemptAt = await this.ctx.storage.get('lastCheckpointAttemptAt');
+    if (Number.isFinite(lastAttemptAt)) {
+      let remaining = lastAttemptAt + CHECKPOINT_WRITE_GAP_MS - this.now();
+      // A future timestamp or a nonadvancing clock must not create an unbounded
+      // sleep or permit writes inside R2's one-write-per-second key limit.
+      if (remaining > CHECKPOINT_WRITE_GAP_MS) throw new Error('Checkpoint pacing clock is invalid');
+      for (let attempt = 0; remaining > 0 && attempt < 4; attempt++) {
+        await this.sleep(remaining);
+        remaining = lastAttemptAt + CHECKPOINT_WRITE_GAP_MS - this.now();
+      }
+      if (remaining > 0) throw new Error('Checkpoint pacing clock is invalid');
     }
-    this.ready = true;
+    await this.ctx.storage.put('lastCheckpointAttemptAt', this.now());
   }
 
   checkpoint() {
     // Both snapshot creation and put are serialized. Serializing only the put
     // would allow an older request's snapshot to overwrite newer state.
     const next = this.checkpoints.then(async () => {
-      this.unconfirmedCheckpoint = true;
-      await this.ctx.storage.put('checkpointUnconfirmed', true);
-      const snapshot = await this.portFetch('/__cloud/checkpoint');
-      const size = Number(snapshot.headers.get('Content-Length'));
-      const sha256 = snapshot.headers.get('X-Orrery-DB-SHA256');
-      if (!snapshot.ok || !snapshot.body || !Number.isSafeInteger(size) || size <= 0 || size > MAX_DATABASE_BYTES || !/^[a-f0-9]{64}$/i.test(sha256 || '')) {
-        throw new Error('Invalid container checkpoint');
-      }
-      const upload = this.fixedLengthBody(snapshot.body, size);
-      const [saved] = await Promise.all([
-        this.env.ORRERY_STATE.put(STATE_KEY, upload.body, {
-          httpMetadata: { contentType: 'application/vnd.sqlite3' },
-          customMetadata: { sha256: sha256.toLowerCase(), savedAt: new Date(this.now()).toISOString() },
-        }),
-        upload.completion,
-      ]);
-      if (!saved) throw new Error('Durable checkpoint write failed');
-      await this.ctx.storage.delete('checkpointUnconfirmed');
-      this.unconfirmedCheckpoint = false;
+      try {
+        this.unconfirmedCheckpoint = true;
+        await this.ctx.storage.put('checkpointUnconfirmed', true);
+        const snapshot = await this.portFetch('/__cloud/checkpoint');
+        const size = Number(snapshot.headers.get('Content-Length'));
+        const sha256 = snapshot.headers.get('X-Orrery-DB-SHA256');
+        if (!snapshot.ok || !snapshot.body || !Number.isSafeInteger(size) || size <= 0 || size > MAX_DATABASE_BYTES || !/^[a-f0-9]{64}$/i.test(sha256 || '')) {
+          throw new Error('Invalid container checkpoint');
+        }
+        await this.paceCheckpointWrite();
+        const upload = this.fixedLengthBody(snapshot.body, size);
+        const [saved] = await Promise.all([
+          this.env.ORRERY_STATE.put(STATE_KEY, upload.body, {
+            httpMetadata: { contentType: 'application/vnd.sqlite3' },
+            customMetadata: { sha256: sha256.toLowerCase(), savedAt: new Date(this.now()).toISOString() },
+          }),
+          upload.completion,
+        ]);
+        if (!saved) throw new Error('Durable checkpoint write failed');
+        await this.ctx.storage.delete('checkpointUnconfirmed');
+        this.unconfirmedCheckpoint = false;
+      } catch (error) { throw taggedFailure(error, 'checkpoint'); }
     });
     this.checkpoints = next.catch(() => {});
     return next;
@@ -282,30 +371,32 @@ export class OrreryController {
 
   activity(touch = false) {
     const next = this.housekeeping.then(async () => {
-      const now = this.now();
-      let lastRequest = await this.ctx.storage.get('lastRequestAt');
-      if (touch || !lastRequest) {
-        lastRequest = now;
-        await this.ctx.storage.put('lastRequestAt', now);
-      }
-      const response = await this.portFetch('/__cloud/status');
-      if (!response.ok) throw new Error('Container status unavailable');
-      const status = await response.json();
-      if (!status.ready || !Number.isSafeInteger(status.active_jobs) || status.active_jobs < 0) throw new Error('Invalid container status');
-      let deadline = await this.ctx.storage.get('activeDeadline');
-      if (status.active_jobs > 0 && !deadline) {
-        deadline = now + ACTIVE_MS;
-        await this.ctx.storage.put('activeDeadline', deadline);
-      } else if (status.active_jobs === 0 && deadline) {
-        await this.ctx.storage.delete('activeDeadline');
-        deadline = null;
-      }
-      const active = status.active_jobs > 0;
-      const expired = active ? now >= deadline : now >= lastRequest + IDLE_MS;
-      await this.ctx.storage.setAlarm(active
-        ? (expired ? now + CHECKPOINT_MS : Math.min(now + CHECKPOINT_MS, deadline))
-        : Math.max(now + 1000, lastRequest + IDLE_MS));
-      return { active, expired };
+      try {
+        const now = this.now();
+        let lastRequest = await this.ctx.storage.get('lastRequestAt');
+        if (touch || !lastRequest) {
+          lastRequest = now;
+          await this.ctx.storage.put('lastRequestAt', now);
+        }
+        const response = await this.portFetch('/__cloud/status');
+        if (!response.ok) throw new Error('Container status unavailable');
+        const status = await response.json();
+        if (!status.ready || !Number.isSafeInteger(status.active_jobs) || status.active_jobs < 0) throw new Error('Invalid container status');
+        let deadline = await this.ctx.storage.get('activeDeadline');
+        if (status.active_jobs > 0 && !deadline) {
+          deadline = now + ACTIVE_MS;
+          await this.ctx.storage.put('activeDeadline', deadline);
+        } else if (status.active_jobs === 0 && deadline) {
+          await this.ctx.storage.delete('activeDeadline');
+          deadline = null;
+        }
+        const active = status.active_jobs > 0;
+        const expired = active ? now >= deadline : now >= lastRequest + IDLE_MS;
+        await this.ctx.storage.setAlarm(active
+          ? (expired ? now + CHECKPOINT_MS : Math.min(now + CHECKPOINT_MS, deadline))
+          : Math.max(now + 1000, lastRequest + IDLE_MS));
+        return { active, expired };
+      } catch (error) { throw taggedFailure(error, 'activity'); }
     });
     this.housekeeping = next.catch(() => {});
     return next;
@@ -349,6 +440,7 @@ export class OrreryController {
       return response;
     } catch (error) {
       if (error.status === 400 || error.status === 413) return json({ error: error.message }, error.status);
+      this.reportFailure(error, 'request');
       return json({ error: 'Orrery durable storage or runtime unavailable; retry shortly' }, 503);
     } finally {
       this.inFlight--;
@@ -368,7 +460,8 @@ export class OrreryController {
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.delete('activeDeadline');
       return json({ restarted: true });
-    } catch {
+    } catch (error) {
+      this.reportFailure(error, 'restart');
       return json({ error: 'Checkpoint failed; container was not restarted' }, 503);
     } finally { this.stopping = false; }
   }

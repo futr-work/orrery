@@ -23,7 +23,7 @@ class TestFixedLengthStream {
 function fixture(options = {}) {
   const events = [], values = new Map();
   let ready = options.ready || false, now = 1000000, snapshot = 0, jobs = options.jobs || 0;
-  let savedSnapshot = 'sqlite-snapshot!';
+  let savedSnapshot = 'sqlite-snapshot!', healthAttempts = 0;
   const restoredBodies = [];
   const ctx = {
     storage: {
@@ -35,7 +35,10 @@ function fixture(options = {}) {
     },
     container: {
       running: options.running || false,
-      start(config) { this.running = true; events.push(['start', config]); },
+      start(config) {
+        if (options.startError) throw options.startError;
+        this.running = true; events.push(['start', config]);
+      },
       setInactivityTimeout: async (ms) => { events.push(['timeout', ms]); },
       destroy: async () => { events.push(['destroy']); ctx.container.running = false; ready = false; },
       getTcpPort: (port) => {
@@ -45,7 +48,11 @@ function fixture(options = {}) {
           const path = new URL(request.url).pathname;
           events.push(['fetch', path, request]);
           if (path.startsWith('/__cloud/')) assert.equal(request.headers.get('X-Orrery-Cloud-Token'), token);
-          if (path === '/__cloud/health') return Response.json({ ready, boot_id: 'boot1' });
+          if (path === '/__cloud/health') {
+            healthAttempts++;
+            if (healthAttempts <= (options.healthFailures || 0)) throw new Error('not listening');
+            return Response.json({ ready, boot_id: 'boot1' });
+          }
           if (path === '/__cloud/restore') {
             if (options.restoreGate) await options.restoreGate.promise;
             options.onRestore?.(request);
@@ -74,6 +81,7 @@ function fixture(options = {}) {
         return options.missing ? null : { size: Buffer.byteLength(savedSnapshot), body: new Response(savedSnapshot).body, customMetadata: { sha256: hash } };
       },
       put: async (key, body, metadata) => {
+        events.push(['put-at', now]);
         const text = await new Response(body).text();
         events.push(['put', key, text, metadata]);
         if (options.putGate) await options.putGate.promise;
@@ -86,10 +94,15 @@ function fixture(options = {}) {
   };
   const controller = new OrreryController(ctx, env, {
     authorize: options.authorize || (async () => null), cryptoImpl: webcrypto, FixedLengthStreamImpl: TestFixedLengthStream,
-    now: () => now, sleep: async () => {},
+    now: () => now, sleep: async (ms) => { now += ms; },
+    report: (record) => { events.push(['diagnostic', record]); },
   });
   return {
     controller, ctx, env, events, values, restoredBodies,
+    dependencies: {
+      authorize: async () => null, cryptoImpl: webcrypto, FixedLengthStreamImpl: TestFixedLengthStream,
+      now: () => now, sleep: async (ms) => { now += ms; }, report: (record) => { events.push(['diagnostic', record]); },
+    },
     advance: (ms) => { now += ms; }, setJobs: (value) => { jobs = value; },
     crash: () => { ctx.container.running = false; ready = false; events.push(['crash']); },
   };
@@ -111,6 +124,36 @@ test('restores once behind a readiness gate before concurrent public requests', 
   assert.equal((await second).status, 200);
   assert.equal(events.filter(([name, path]) => name === 'fetch' && path === '/__cloud/restore').length, 1);
   assert.deepEqual(events.find(([name]) => name === 'start')[1].env, { ORRERY_CLOUD_TOKEN: token, ORRERY_PUBLIC_ORIGIN: origin });
+});
+
+test('one cold request waits beyond 30 immediate failures and restores successfully within 30 seconds', async () => {
+  const f = fixture({ healthFailures: 40, advanceClockOnSleep: true });
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
+  assert.equal(f.events.filter(([name, path]) => name === 'fetch' && path === '/__cloud/health').length, 41);
+  assert.equal(f.events.filter(([name]) => name === 'start').length, 1);
+  assert.equal(f.events.filter(([name, path]) => name === 'fetch' && path === '/__cloud/restore').length, 1);
+  assert.equal(f.values.get('lastRequestAt'), 1010000);
+});
+
+test('health retry budget ends after 30 seconds and emits fixed safe diagnostics', async () => {
+  const f = fixture({ healthFailures: Infinity, advanceClockOnSleep: true });
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 503);
+  const diagnostic = f.events.find(([name]) => name === 'diagnostic')[1];
+  assert.deepEqual(diagnostic, {
+    event: 'orrery_runtime_failure', stage: 'health', code: 'readiness_timeout', error_name: 'Error',
+    attempts: 120, elapsed_ms: 30000, container_running: true, last_health_status: null, last_health_error: 'port_unavailable',
+  });
+  assert.equal(f.events.some(([name]) => name === 'get'), false);
+  assert.equal(f.events.some(([name, path]) => name === 'fetch' && path === '/api/projects'), false);
+});
+
+test('runtime diagnostics identify start stage without exposing arbitrary error messages or credentials', async () => {
+  const f = fixture({ startError: new Error(`${token} https://provider.example/private?key=sensitive`) });
+  assert.equal((await f.controller.fetch(new Request(`${origin}/`))).status, 503);
+  const diagnostic = f.events.find(([name]) => name === 'diagnostic')[1];
+  assert.deepEqual(diagnostic, { event: 'orrery_runtime_failure', stage: 'start', code: 'runtime_error', error_name: 'Error' });
+  const output = JSON.stringify(diagnostic);
+  for (const value of [token, 'provider.example', 'sensitive', 'stack']) assert.equal(output.includes(value), false);
 });
 
 test('missing required R2 snapshot fails closed; empty initialization requires explicit configuration', async () => {
@@ -164,6 +207,7 @@ test('failed checkpoint and lost runtime fail closed, including after a Durable 
   assert.equal(f.values.get('checkpointUnconfirmed'), true);
   const afterRestart = new OrreryController(f.ctx, f.env, {
     authorize: async () => null, cryptoImpl: webcrypto, FixedLengthStreamImpl: TestFixedLengthStream,
+    report: (record) => { f.events.push(['diagnostic', record]); },
   });
   assert.equal((await afterRestart.fetch(new Request(`${origin}/api/projects`))).status, 503);
   assert.equal(f.events.some(([name]) => name === 'start' || name === 'get'), false);
@@ -192,6 +236,42 @@ test('checkpoint fetch and R2 put share one serialized chain; response waits for
   assert.equal((await second).status, 200);
   assert.deepEqual(f.events.filter(([name]) => name === 'put').map((event) => event[2]), ['snapshot-1', 'snapshot-2']);
   assert.equal(f.events.find(([name]) => name === 'put')[3].customMetadata.sha256, hash);
+});
+
+test('concurrent API reads and writes pace every R2 attempt at least 1100ms apart', async () => {
+  const f = fixture({ ready: true, running: true });
+  const responses = await Promise.all([
+    f.controller.fetch(new Request(`${origin}/api/projects`)),
+    f.controller.fetch(new Request(`${origin}/api/projects`, { method: 'POST' })),
+    f.controller.fetch(new Request(`${origin}/api/missions`)),
+    f.controller.fetch(new Request(`${origin}/api/projects`, { method: 'POST' })),
+  ]);
+  responses.forEach((response) => assert.equal(response.status, 200));
+  const attempts = f.events.filter(([name]) => name === 'put-at').map(([, at]) => at);
+  assert.equal(attempts.length, 4);
+  for (let index = 1; index < attempts.length; index++) assert.ok(attempts[index] - attempts[index - 1] >= 1100);
+  assert.equal(f.values.get('lastCheckpointAttemptAt'), attempts.at(-1));
+});
+
+test('new Durable Object controller preserves R2 write pacing from durable storage', async () => {
+  const f = fixture({ ready: true, running: true });
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
+  const afterRestart = new OrreryController(f.ctx, f.env, f.dependencies);
+  assert.equal((await afterRestart.fetch(new Request(`${origin}/api/projects`))).status, 200);
+  const attempts = f.events.filter(([name]) => name === 'put-at').map(([, at]) => at);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1] - attempts[0], 1100);
+});
+
+test('R2 pacing waits only the remaining gap and retains failed attempt timestamps', async () => {
+  const f = fixture({ ready: true, running: true, putFails: true });
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 503);
+  const first = f.values.get('lastCheckpointAttemptAt');
+  f.advance(800);
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 503);
+  const attempts = f.events.filter(([name]) => name === 'put-at').map(([, at]) => at);
+  assert.deepEqual(attempts, [first, first + 1100]);
+  assert.equal(f.values.get('checkpointUnconfirmed'), true);
 });
 
 test('R2 failure prevents successful mutation and state GET responses while retaining a retry alarm', async () => {
