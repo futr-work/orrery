@@ -172,6 +172,7 @@ class HostedWorkerClientTests(unittest.TestCase):
             self.assertTrue(request.full_url.startswith("https://orrery.example/api/"))
             self.assertEqual(headers["cf-access-client-id"], "fixture-client-id")
             self.assertEqual(headers["cf-access-client-secret"], "fixture-client-secret")
+            self.assertEqual(headers["user-agent"], "Orrery-Worker/1.0")
         self.assertEqual(calls[0].args[0].get_method(), "GET")
         self.assertNotIn("X-csrf-token", calls[0].args[0].headers)
         self.assertEqual(calls[1].args[0].get_method(), "POST")

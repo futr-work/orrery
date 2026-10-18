@@ -56,7 +56,7 @@ class WorkerClient:
         origin = (parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
         if origin != self.origin:
             raise ValueError("worker request must match the configured Orrery origin")
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "User-Agent": "Orrery-Worker/1.0"}
         headers.update(self.access_headers)
         if payload is not None:
             if not self.token:
