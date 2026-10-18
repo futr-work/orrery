@@ -832,15 +832,15 @@
       els.evidenceList.textContent = !project ? "Choose a saved brand to record evidence gaps." : state.evidenceData?.error ? `Evidence gaps unavailable: ${state.evidenceData.error}` : "No buyer criteria recorded yet. Add a criterion to document its evidence gap.";
     } else {
       els.evidenceList.className = "evidence-table-wrap";
-      const cell = children => el("td", {}, children);
-      const table = el("table", { class: "evidence-table" }, [
-        el("thead", {}, el("tr", {}, ["Buyer criterion", "Brand claim", "Evidence", "Source relationship", "Next action"].map(label => el("th", { scope: "col", text: label })))),
-        el("tbody", {}, gaps.map(gap => el("tr", { "data-evidence-gap": gap.id }, [
-          cell([el("strong", { text: gap.criterion }), el("p", { text: gap.buyer_intent }), sourceLink(gap.target_url, "Target page")]),
-          cell([el("p", { text: gap.claim }), gap.qualification ? el("p", { class: "help-text", text: gap.qualification }) : null]),
-          cell([el("p", { text: plainLabel(gap.evidence_type) }), el("p", { text: `${(gap.sources || []).length} declared sources · semantic adequacy unverified` }), el("p", { class: "help-text", text: `${gap.metrics?.distinct_declared_groups ?? "Unknown"} declared groups · ${gap.metrics?.independent_editorial_groups ?? "Unknown"} declared independent editorial groups` })]),
-          cell((gap.sources || []).length ? (gap.sources || []).map(source => el("p", {}, [sourceLink(source.source_url, relationshipLabels[source.relationship] || "Unknown"), ` · ${plainLabel(source.stance || "unknown")}`])) : el("p", { text: "No sources declared" })),
-          cell([el("p", { text: gap.recommendation?.why || "Document proof needed for this criterion." }), el("p", { class: "help-text", text: `${gap.recommendation?.publisher_type || "Publisher undecided"} · ${gap.recommendation?.format || "Format undecided"}` }), el("div", { class: "report-actions" }, [
+      const cell = (label, children) => el("td", { "data-label": label, role: "cell" }, children);
+      const table = el("table", { class: "evidence-table", role: "table", "aria-label": "Declared evidence gaps" }, [
+        el("thead", { role: "rowgroup" }, el("tr", { role: "row" }, ["Buyer criterion", "Brand claim", "Evidence", "Source relationship", "Next action"].map(label => el("th", { scope: "col", role: "columnheader", text: label })))),
+        el("tbody", { role: "rowgroup" }, gaps.map(gap => el("tr", { "data-evidence-gap": gap.id, role: "row" }, [
+          cell("Buyer criterion", [el("strong", { text: gap.criterion }), el("p", { text: gap.buyer_intent }), sourceLink(gap.target_url, "Target page")]),
+          cell("Brand claim", [el("p", { text: gap.claim }), gap.qualification ? el("p", { class: "help-text", text: gap.qualification }) : null]),
+          cell("Evidence", [el("p", { text: plainLabel(gap.evidence_type) }), el("p", { text: `${(gap.sources || []).length} declared sources · semantic adequacy unverified` }), el("p", { class: "help-text", text: `${gap.metrics?.distinct_declared_groups ?? "Unknown"} declared groups · ${gap.metrics?.independent_editorial_groups ?? "Unknown"} declared independent editorial groups` })]),
+          cell("Source relationship", (gap.sources || []).length ? (gap.sources || []).map(source => el("p", {}, [sourceLink(source.source_url, relationshipLabels[source.relationship] || "Unknown"), ` · ${plainLabel(source.stance || "unknown")}`])) : el("p", { text: "No sources declared" })),
+          cell("Next action", [el("p", { text: gap.recommendation?.why || "Document proof needed for this criterion." }), el("p", { class: "help-text", text: `${gap.recommendation?.publisher_type || "Publisher undecided"} · ${gap.recommendation?.format || "Format undecided"}` }), el("div", { class: "report-actions" }, [
             el("button", { type: "button", class: "button button-secondary", "data-edit-gap": gap.id, disabled: state.evidenceBusy, text: "Edit", onClick: () => openEvidenceForm(gap) }),
             el("button", { type: "button", class: "button button-secondary", "data-brief-gap": gap.id, disabled: state.evidenceBusy, text: "Create evidence brief", onClick: () => createEvidenceBrief(gap) }),
           ])]),

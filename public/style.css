@@ -1767,3 +1767,17 @@ dialog::backdrop {
 .evidence-source-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 #evidence-gap-status[data-tone="good"] { color: var(--success); }
 #evidence-gap-status[data-tone="bad"] { color: var(--danger); }
+
+@media (max-width: 680px) {
+  .evidence-table-wrap { overflow: visible; min-width: 0; }
+  .evidence-table { display: block; }
+  .evidence-table thead { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .evidence-table tbody { display: grid; gap: 14px; }
+  .evidence-table tr { display: grid; min-width: 0; padding: 14px; background: #f8fafc; border: 1px solid var(--border); border-radius: var(--radius-control); }
+  .evidence-table td, .evidence-table td:first-child { display: block; min-width: 0; padding: 12px 0; }
+  .evidence-table td:first-child { padding-top: 0; }
+  .evidence-table td:last-child { border-bottom: 0; padding-bottom: 0; }
+  .evidence-table td::before { content: attr(data-label); display: block; color: var(--secondary); font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+  .evidence-table .report-actions { align-items: stretch; }
+  .evidence-table .button { max-width: 100%; white-space: normal; }
+}
