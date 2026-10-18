@@ -150,6 +150,16 @@ Projects, raw answer observations, short source excerpts, findings, tasks, decis
 and experiments persist. Repeated client request IDs do not create another mission.
 Exports preserve evidence mode and source identity.
 
+## External evidence
+
+**Improve pages → Evidence gaps** records a buyer criterion, qualified brand
+claim and supporting or contradictory source passages. Relationship labels and
+syndication grouping keep copied, sponsored and customer material distinct from
+declared independent editorial sources. **Prepare evidence brief** opens the
+existing worker handoff with frozen evidence and publisher-fit guidance. No model
+key, publisher contact or automatic publication is involved. See
+[evidence gaps](docs/evidence-gaps.md) for the workflow and API.
+
 ## Verify
 
 **Improve pages → Worker handoff** prepares component-aware briefs for Grok/site
@@ -178,6 +188,7 @@ node tests/e2e_nvidia.mjs
 node tests/e2e_workers.mjs
 node tests/e2e_worker_handoff.mjs
 node tests/e2e_systems_updates.mjs
+node tests/e2e_evidence_gaps.mjs
 node tests/e2e_user_experience.mjs
 ```
 
