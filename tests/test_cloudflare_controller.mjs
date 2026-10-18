@@ -23,7 +23,7 @@ class TestFixedLengthStream {
 function fixture(options = {}) {
   const events = [], values = new Map();
   let ready = options.ready || false, now = 1000000, snapshot = 0, jobs = options.jobs || 0;
-  let savedSnapshot = 'sqlite-snapshot!', healthAttempts = 0;
+  let savedSnapshot = 'sqlite-snapshot!', healthAttempts = 0, healthSuccesses = 0;
   const restoredBodies = [];
   const ctx = {
     storage: {
@@ -39,7 +39,13 @@ function fixture(options = {}) {
         if (options.startError) throw options.startError;
         this.running = true; events.push(['start', config]);
       },
-      setInactivityTimeout: async (ms) => { events.push(['timeout', ms]); },
+      setInactivityTimeout: async (ms) => {
+        events.push(['timeout', ms]);
+        if (options.inactivityError) throw options.inactivityError;
+        if (options.requireHealthyForInactivity && !healthSuccesses) {
+          throw new Error('There is no container instance that can be provided to this Durable Object, try again later');
+        }
+      },
       destroy: async () => { events.push(['destroy']); ctx.container.running = false; ready = false; },
       getTcpPort: (port) => {
         assert.equal(port, 8787);
@@ -51,6 +57,7 @@ function fixture(options = {}) {
           if (path === '/__cloud/health') {
             healthAttempts++;
             if (healthAttempts <= (options.healthFailures || 0)) throw new Error('not listening');
+            healthSuccesses++;
             return Response.json({ ready, boot_id: 'boot1' });
           }
           if (path === '/__cloud/restore') {
@@ -133,6 +140,29 @@ test('one cold request waits beyond 30 immediate failures and restores successfu
   assert.equal(f.events.filter(([name]) => name === 'start').length, 1);
   assert.equal(f.events.filter(([name, path]) => name === 'fetch' && path === '/__cloud/restore').length, 1);
   assert.equal(f.values.get('lastRequestAt'), 1010000);
+});
+
+test('cold startup sets inactivity timeout only after the first successful health check', async () => {
+  const f = fixture({ requireHealthyForInactivity: true, healthFailures: 3 });
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
+  const timeoutIndex = f.events.findIndex(([name]) => name === 'timeout');
+  const healthChecksBeforeTimeout = f.events.slice(0, timeoutIndex).filter(([name, path]) => name === 'fetch' && path === '/__cloud/health');
+  assert.equal(healthChecksBeforeTimeout.length, 4);
+  assert.equal(f.events.filter(([name]) => name === 'timeout').length, 1);
+});
+
+test('initialization tolerates only pending instance assignment and later readiness retries the timeout', async () => {
+  const f = fixture({ running: true, requireHealthyForInactivity: true });
+  await f.controller.initialize();
+  assert.equal(f.controller.ready, false);
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
+  assert.equal(f.events.filter(([name]) => name === 'timeout').length, 2);
+  const unexpected = fixture({ running: true, inactivityError: new TypeError('unexpected platform failure') });
+  await assert.rejects(unexpected.controller.initialize(), (error) => {
+    assert.equal(error.orreryDiagnostic.stage, 'inactivity');
+    assert.equal(error.orreryDiagnostic.code, 'runtime_error');
+    return true;
+  });
 });
 
 test('health retry budget ends after 30 seconds and emits fixed safe diagnostics', async () => {

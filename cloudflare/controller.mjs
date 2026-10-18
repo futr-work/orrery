@@ -5,6 +5,9 @@ const IDLE_MS = 5 * 60 * 1000;
 const ACTIVE_MS = 65 * 60 * 1000;
 const CHECKPOINT_MS = 30 * 1000;
 const CHECKPOINT_WRITE_GAP_MS = 1100;
+// Cloudflare's Containers SDK identifies this assignment-pending condition by
+// the same fixed platform text (src/lib/container.ts NO_CONTAINER_INSTANCE_ERROR).
+const NO_CONTAINER_INSTANCE_ERROR = 'there is no container instance that can be provided to this durable object';
 const jwksCache = new Map();
 const diagnosticStages = new Set(['configuration', 'recovery', 'start', 'inactivity', 'health', 'restore', 'checkpoint', 'activity', 'request', 'restart']);
 const knownFailureCodes = new Map([
@@ -23,6 +26,7 @@ const knownFailureCodes = new Map([
 function safeFailureCode(error) {
   if (knownFailureCodes.has(error?.message)) return knownFailureCodes.get(error.message);
   const message = String(error?.message || '').toLowerCase();
+  if (message.includes(NO_CONTAINER_INSTANCE_ERROR)) return 'container_instance_pending';
   if (message.includes('already running')) return 'container_already_running';
   if (message.includes('not running')) return 'container_not_running';
   if (message.includes('connection refused')) return 'connection_refused';
@@ -194,7 +198,16 @@ export class OrreryController {
   }
 
   async initialize() {
-    if (this.ctx.container?.running) await this.setInactivityTimeout();
+    if (this.ctx.container?.running) {
+      try { await this.setInactivityTimeout(); }
+      catch (error) {
+        // A running flag can precede VM assignment. The request readiness gate
+        // will poll health and retry the timeout after the process is reachable.
+        if (!String(error?.message || error).toLowerCase().includes(NO_CONTAINER_INSTANCE_ERROR)) {
+          throw taggedFailure(error, 'inactivity');
+        }
+      }
+    }
   }
 
   async setInactivityTimeout() {
@@ -257,8 +270,6 @@ export class OrreryController {
           ORRERY_PUBLIC_ORIGIN: this.env.PUBLIC_ORIGIN,
         }, enableInternet: true });
       }
-      this.readinessStage = 'inactivity';
-      await this.setInactivityTimeout();
       this.readinessStage = 'health';
       const deadline = this.now() + 30000;
       let health;
@@ -286,6 +297,8 @@ export class OrreryController {
         });
         throw error;
       }
+      this.readinessStage = 'inactivity';
+      await this.setInactivityTimeout();
       if (!health.ready) {
         // A VM may already be running while its original Python process has been
         // replaced. Readiness, rather than VM liveness, determines restore safety.
