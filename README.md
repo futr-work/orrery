@@ -150,6 +150,13 @@ Projects, raw answer observations, short source excerpts, findings, tasks, decis
 and experiments persist. Repeated client request IDs do not create another mission.
 Exports preserve evidence mode and source identity.
 
+## Native scan review
+
+Saved scans now expose **What Orrery checked**, native navigation/content review
+proposals, **Refresh analysis** and a **Readable report**. These run inside Orrery
+from saved evidence without a model call or a new crawl. See
+[native scan review](docs/native-scan-review.md) for the checks and their limits.
+
 ## External evidence
 
 **Improve pages → Evidence gaps** records a buyer criterion, qualified brand
