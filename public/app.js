@@ -272,16 +272,15 @@ function coverageCount(scan, key, fallback = 0) {
 
 function scanSummaryText(scan, counts, improvementCount, elapsedSeconds) {
   if (!hasCoverage(scan) && !isFullCrawl(scan)) {
-    return `${counts.checked} checked · legacy sample; coverage details unavailable · ${improvementCount} improvement${improvementCount === 1 ? "" : "s"} found · ${numberText(elapsedSeconds, "0")}s elapsed`;
+    return `${counts.checked} checked · legacy sample; coverage details unavailable · ${improvementCount} recommended action${improvementCount === 1 ? "" : "s"} · ${numberText(elapsedSeconds, "0")}s elapsed`;
   }
-  return `${counts.discovered} discovered · ${counts.checked} checked · ${counts.remaining} remaining · ${counts.failed} failed · ${counts.blocked} blocked · ${improvementCount} improvement${improvementCount === 1 ? "" : "s"} found · ${numberText(elapsedSeconds, "0")}s elapsed`;
+  return `${counts.discovered} discovered · ${counts.checked} checked · ${counts.remaining} remaining · ${counts.failed} failed · ${counts.blocked} blocked · ${improvementCount} recommended action${improvementCount === 1 ? "" : "s"} · ${numberText(elapsedSeconds, "0")}s elapsed`;
 }
 
 function noFindingsMessage(scan) {
   if (ACTIVE_STATUSES.has(scan.status)) return "Findings available when crawl finishes.";
-  if (isCompleteFullCrawl(scan)) return "Full crawl found no content improvements in this public HTML scope.";
-  if (isFullCrawl(scan)) return "No content improvements are available for this incomplete crawl.";
-  return "No content improvements detected in this HTML sample. This is not a complete site audit.";
+  const scope = isCompleteFullCrawl(scan) ? "saved public HTML" : isFullCrawl(scan) ? "saved public HTML from this incomplete crawl" : "saved HTML sample";
+  return `No issues flagged by the checks performed on the ${scope}. Unknown and untested areas remain outside this result; see What Orrery checked.`;
 }
 
 function safeUrl(value) {
@@ -1524,13 +1523,13 @@ function renderScanAction(action, options = {}) {
 function renderScanActions(scan, actions) {
   if (ACTIVE_STATUSES.has(scan.status)) return [el("p", { class: "empty", text: "Findings available when crawl finishes." })];
   if (!actions.length) {
-    return [hasBodyEvidence(scan) ? el("p", { class: "empty", text: noFindingsMessage(scan) }) : noObservedGapsPanel(scanRecommendationData(scan), projectForScan(scan) || activeProject())];
+    return [el("p", { class: "empty", text: noFindingsMessage(scan) })];
   }
   const [primary, ...rest] = actions;
   const recommendations = scanRecommendationData(scan);
   return [
     renderScanAction(primary, { primary: true, knowledge: recommendations.knowledge, pageReviews: recommendations.page_reviews }),
-    rest.length ? scanDetails("Additional scan-based fixes", rest.map((action) => renderScanAction(action, { knowledge: recommendations.knowledge, pageReviews: recommendations.page_reviews }))) : null,
+    rest.length ? scanDetails("Additional recommended actions", rest.map((action) => renderScanAction(action, { knowledge: recommendations.knowledge, pageReviews: recommendations.page_reviews }))) : null,
   ].filter(Boolean);
 }
 
@@ -1582,7 +1581,8 @@ function renderScanResult(scan) {
     statusNote ? el("p", { class: isPartialFullCrawl(scan) || scan.error ? "scan-error" : "help-text", text: statusNote }) : null,
     coverage.discovery_limited ? el("p", { class: "scan-error", text: "Discovery was limited before the crawlable frontier was exhausted." }) : null,
     scan.error ? el("p", { class: "scan-error", text: "Error: " + scan.error }) : null,
-    scanSection("Scan-based fixes", renderScanActions(scan, actions)),
+    resultsReady ? renderScanAnalysisDepth(recommendations.analysis_depth) : null,
+    scanSection("Recommended actions", renderScanActions(scan, actions)),
     resultsReady && investigations.length ? scanDetails("Untested buyer visibility tests", [
       el("p", { class: "help-text", text: "These questions check whether your brand appears in AI answers. Selecting one prepares the form; it does not start research." }),
       ...investigations.map(renderScanQuestion),
@@ -1607,6 +1607,39 @@ function scanSection(title, children) {
   return el("section", { class: "scan-subsection" }, [
     el("h3", { text: title }),
     ...(Array.isArray(children) ? children : [children]),
+  ]);
+}
+
+function renderScanAnalysisDepth(depth = {}) {
+  const analysis = depth && typeof depth === "object" ? depth : {};
+  const metadata = analysis.metadata || {};
+  const navigation = analysis.navigation || {};
+  const content = analysis.content || {};
+  const pageCount = (value) => Number.isInteger(value) && value >= 0 ? `${value} page${value === 1 ? "" : "s"}` : "Page count unavailable";
+  const linkCount = (value) => Number.isInteger(value) && value >= 0 ? String(value) : "unknown";
+  const card = (area, title, status, detail, reason) => el("article", { class: "scan-analysis-card", dataset: { analysisArea: area } }, [
+    el("h4", { text: title }),
+    el("span", { class: "mini-pill muted", text: status }),
+    el("p", { text: detail }),
+    reason ? el("p", { class: "help-text", text: reason }) : null,
+  ]);
+  const notRun = Array.isArray(analysis.not_run) && analysis.not_run.length ? analysis.not_run : [
+    "JavaScript rendering and calculator functionality",
+    "Google indexing and search traffic",
+    "Live answer-engine visibility",
+  ];
+  return el("section", { class: "scan-subsection scan-analysis-depth", "aria-label": "What Orrery checked" }, [
+    el("h3", { text: "What Orrery checked" }),
+    el("p", { class: "help-text", text: "Analysis of saved public HTML. Refresh analysis reuses this saved crawl; it does not fetch the website or run live tests." }),
+    el("div", { class: "scan-analysis-grid" }, [
+      card("metadata", "Metadata and technical HTML", metadata.status === "checked" ? "Checked" : "Unknown", metadata.status === "checked" ? `${pageCount(metadata.pages)} checked for metadata and technical HTML signals.` : "Metadata check coverage is unavailable for this saved scan."),
+      card("navigation", "Navigation and architecture", navigation.status === "complete" ? "Complete saved link graph" : navigation.status === "incomplete" ? "Incomplete" : "Unknown", `${pageCount(navigation.pages)} · ${linkCount(navigation.reachable)} reachable · ${linkCount(navigation.disconnected)} disconnected`, text(navigation.reason, "Saved navigation coverage is unavailable; this does not establish that pages are connected.")),
+      card("content", "Content review", content.status === "reviewed" ? "Reviewed" : "Unknown", content.status === "reviewed" ? `${pageCount(content.pages)} reviewed from captured content evidence.` : "Content review coverage is unavailable for this saved scan.", text(content.reason, "")),
+    ]),
+    el("div", { class: "scan-analysis-not-run" }, [
+      el("h4", { text: "Not run" }),
+      el("ul", {}, notRun.map((item) => el("li", { text: item }))),
+    ]),
   ]);
 }
 
@@ -1690,6 +1723,18 @@ function renderScanChanges(changes) {
 
 function scanExportActions(scan) {
   return el("div", { class: "export-actions" }, [
+    !ACTIVE_STATUSES.has(scan.status) ? el("button", { id: "refresh-scan-analysis", class: "button button-secondary", type: "button", text: "Refresh analysis", title: "Re-analyze the saved crawl without fetching the website", onClick: async (event) => {
+      const button = event.currentTarget;
+      setBusy(button, true, "Refreshing…");
+      try {
+        await loadScan(scan.id, { showView: true });
+      } catch (error) {
+        toast(`Analysis refresh failed: ${error.message}. Your saved report is still shown.`, "bad");
+      } finally {
+        setBusy(button, false, "Refresh analysis");
+      }
+    } }) : null,
+    el("a", { class: "button button-secondary", href: `/api/site-scans/${encodeURIComponent(scan.id)}/export?format=html`, target: "_blank", rel: "noreferrer", text: "Readable report" }),
     el("a", { class: "button button-secondary", href: `/api/site-scans/${encodeURIComponent(scan.id)}/export?format=markdown`, text: "Markdown" }),
     el("a", { class: "button button-secondary", href: `/api/site-scans/${encodeURIComponent(scan.id)}/export?format=json`, text: "JSON" }),
   ]);

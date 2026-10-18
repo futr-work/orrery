@@ -774,7 +774,53 @@ summary:hover {
 }
 
 .report-heading .export-actions {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.report-heading > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.report-heading .button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.scan-analysis-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 12px;
+}
+
+.scan-analysis-card {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-soft);
+  overflow-wrap: anywhere;
+}
+
+.scan-analysis-card > * + * {
+  margin-top: 8px;
+}
+
+.scan-analysis-card p,
+.scan-analysis-not-run {
+  font-size: 13px;
+}
+
+.scan-analysis-not-run {
+  margin-top: 12px;
+  color: var(--secondary);
+}
+
+.scan-analysis-not-run ul {
+  padding-left: 20px;
+  overflow-wrap: anywhere;
 }
 
 .report-summary {

@@ -213,6 +213,10 @@ function currentCalls(calls) {
   return calls.map((call) => `${call.method} ${call.url}`);
 }
 
+function descendants(node) {
+  return node.children.flatMap((child) => child && child.nodeType === 1 ? [child, ...descendants(child)] : []);
+}
+
 
 function installModeRadios(app, initialValue = "") {
   const radios = ["sandbox", "live"].map((value) => ({ value, checked: value === initialValue, name: "mode" }));
@@ -431,6 +435,111 @@ await test("opening cached scan navigates to Website via GET only", async () => 
   assert.equal(app.document.querySelector("#view-website").hidden, false);
 });
 
+await test("saved scan report shows native analysis scope and readable export", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  app.renderScanResult({
+    id: "scan/escaped", url: "https://example.com/", status: "completed", pages: [], findings: [],
+    recommendations: {
+      actions: [{ id: "review", title: "Review the guide", proposed_action: "Check the captured guide." }],
+      analysis_depth: {
+        version: 1,
+        metadata: { status: "checked", pages: 8 },
+        navigation: { status: "complete", pages: 8, reachable: 6, disconnected: 2, reason: "Links were evaluated from saved pages." },
+        content: { status: "reviewed", pages: 5, reason: "Three pages lack captured body evidence." },
+        not_run: ["JavaScript rendering and calculator functionality", "Google indexing and search traffic", "Live answer-engine visibility"],
+      },
+    },
+  });
+  const nodes = descendants(app.els.scanResult);
+  const section = nodes.find((node) => node.className.includes("scan-analysis-depth"));
+  assert.ok(section, "analysis scope must be a visible report section");
+  assert.equal(section.tag, "section");
+  assert.match(section.allText(), /What Orrery checked/);
+  assert.match(section.allText(), /8 pages checked for metadata/);
+  assert.match(section.allText(), /Complete saved link graph/);
+  assert.match(section.allText(), /6 reachable · 2 disconnected/);
+  assert.match(section.allText(), /5 pages reviewed/);
+  assert.match(section.allText(), /Three pages lack captured body evidence/);
+  assert.match(section.allText(), /Not runJavaScript rendering and calculator functionalityGoogle indexing and search trafficLive answer-engine visibility/);
+  assert.match(section.allText(), /does not fetch the website or run live tests/);
+  assert.equal(descendants(section).filter((node) => node.className.split(/\s+/).includes("good")).length, 0);
+  assert.match(app.els.scanResult.allText(), /1 recommended action/);
+  assert.doesNotMatch(app.els.scanResult.allText(), /improvements found/);
+  const readable = nodes.find((node) => node.tag === "a" && node.textContent === "Readable report");
+  assert.equal(readable.href, "/api/site-scans/scan%2Fescaped/export?format=html");
+  assert.equal(readable.getAttribute("target"), "_blank");
+  assert.equal(readable.getAttribute("rel"), "noreferrer");
+  for (const format of ["markdown", "json"]) assert.ok(nodes.some((node) => node.href === `/api/site-scans/scan%2Fescaped/export?format=${format}`));
+});
+
+await test("unknown and incomplete analysis never become clean checks", () => {
+  const app = loadApp(async () => jsonResponse({}));
+  const scan = { id: "unknown", status: "completed", crawl_mode: "full", coverage: { complete: true }, pages: [], findings: [] };
+  app.renderScanResult(scan);
+  let section = descendants(app.els.scanResult).find((node) => node.className.includes("scan-analysis-depth"));
+  assert.equal(descendants(section).filter((node) => node.className === "mini-pill muted" && node.textContent === "Unknown").length, 3);
+  assert.match(section.allText(), /unknown reachable · unknown disconnected/);
+  assert.doesNotMatch(section.allText(), /0 reachable|0 disconnected|No issues/);
+  assert.match(app.els.scanResult.allText(), /No issues flagged by the checks performed on the saved public HTML/);
+  assert.match(app.els.scanResult.allText(), /Unknown and untested areas remain outside this result/);
+  scan.recommendations = { analysis_depth: {
+    metadata: { status: "checked", pages: 4 },
+    navigation: { status: "incomplete", pages: 4, reachable: null, disconnected: null, reason: "Saved links do not cover all crawled pages." },
+    content: { status: "unknown", pages: 0, reason: "Only metadata is saved." },
+  } };
+  app.renderScanResult(scan);
+  section = descendants(app.els.scanResult).find((node) => node.className.includes("scan-analysis-depth"));
+  assert.match(section.allText(), /Incomplete/);
+  assert.match(section.allText(), /Saved links do not cover all crawled pages/);
+  assert.match(section.allText(), /Only metadata is saved/);
+  assert.doesNotMatch(section.allText(), /Complete saved link graph|0 pages reviewed/);
+  assert.ok(descendants(section).every((node) => !node.className.split(/\s+/).includes("good")));
+});
+
+await test("refresh analysis reloads saved crawl through one GET", async () => {
+  const calls = [];
+  const updated = { id: "saved", status: "completed", pages: [], findings: [], recommendations: { analysis_depth: { metadata: { status: "checked", pages: 3 } } } };
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET" });
+    return jsonResponse(updated);
+  });
+  const original = { id: "saved", status: "completed", pages: [], findings: [] };
+  app.state.activeScan = original;
+  app.state.scans = [original];
+  app.renderScanResult(original);
+  const button = descendants(app.els.scanResult).find((node) => node.id === "refresh-scan-analysis");
+  assert.ok(button);
+  await button.events.click({ currentTarget: button });
+  assert.deepEqual(currentCalls(calls), ["GET /api/site-scans/saved"]);
+  assert.equal(app.state.activeScan, updated);
+  assert.equal(app.state.scans.length, 1);
+  assert.match(app.els.scanResult.allText(), /3 pages checked for metadata/);
+  assert.equal(app.document.querySelector("#view-website").hidden, false);
+});
+
+await test("failed analysis refresh preserves report and history", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET" });
+    return jsonResponse({ error: "Saved scan unavailable" }, false, 503);
+  });
+  const scan = { id: "saved", status: "completed", pages: [], findings: [] };
+  app.state.activeScan = scan;
+  app.state.scans = [scan];
+  app.renderScanResult(scan);
+  const previousReport = app.els.scanResult.allText();
+  const previousHistory = app.state.scans;
+  const button = descendants(app.els.scanResult).find((node) => node.id === "refresh-scan-analysis");
+  await button.events.click({ currentTarget: button });
+  assert.deepEqual(currentCalls(calls), ["GET /api/site-scans/saved"]);
+  assert.equal(app.state.activeScan, scan);
+  assert.equal(app.state.scans, previousHistory);
+  assert.equal(app.els.scanResult.allText(), previousReport);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, "Refresh analysis");
+  assert.match(app.els.toast.textContent, /Analysis refresh failed: Saved scan unavailable.*saved report is still shown/);
+});
+
 await test("opening saved mission navigates to AI answers via GET only", async () => {
   const calls = [];
   const app = loadApp(async (url, options = {}) => {
@@ -499,7 +608,8 @@ await test("active full crawl is labeled running not partial and does not claim 
   assert.match(text, /crawling/);
   assert.doesNotMatch(text, /partial crawl/);
   assert.match(text, /findings available when crawl finishes/);
-  assert.doesNotMatch(text, /0 improvements found/);
+  assert.doesNotMatch(text, /0 recommended actions|0 improvements found/);
+  assert.doesNotMatch(text, /What Orrery checked|Refresh analysis/);
   assert.doesNotMatch(text, /next: research an ai answer/);
 });
 
