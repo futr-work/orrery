@@ -260,6 +260,7 @@ export class OrreryController {
       }
       const deadline = this.now() + 90000;
       let startAttempts = 0;
+      let nextStartAt = this.now();
       const startContainer = async () => {
         // A prior request may still be writing the lost runtime's last snapshot.
         // Do not read an older R2 object or start serving a replacement until
@@ -269,6 +270,7 @@ export class OrreryController {
         if (this.now() >= deadline) return false;
         this.readinessStage = 'start';
         startAttempts++;
+        nextStartAt = this.now() + 30000;
         this.ctx.container.start({ env: {
           ORRERY_CLOUD_TOKEN: this.env.ORRERY_CLOUD_TOKEN,
           ORRERY_PUBLIC_ORIGIN: this.env.PUBLIC_ORIGIN,
@@ -290,9 +292,10 @@ export class OrreryController {
           lastHealthStatus = response.status;
           if (response.ok) { health = await response.json(); break; }
         } catch (error) { lastHealthError = safeFailureCode(error); }
-        if (!this.ctx.container.running) {
-          if (startAttempts >= 3 || !await startContainer()) break;
-        }
+        // Assignment can stay unavailable for several probes. Space the three
+        // start attempts across the readiness window instead of exhausting
+        // them immediately, and continue polling after the last attempt.
+        if (!this.ctx.container.running && startAttempts < 3 && this.now() >= nextStartAt) await startContainer();
         const remaining = deadline - this.now();
         if (remaining > 0) await this.sleep(Math.min(250, remaining));
       }

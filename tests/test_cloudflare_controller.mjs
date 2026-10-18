@@ -38,7 +38,9 @@ function fixture(options = {}) {
       running: options.running || false,
       start(config) {
         if (options.startError) throw options.startError;
-        this.running = true; events.push(['start', config]);
+        this.running = now >= 1000000 + (options.capacityUnavailableMS || 0);
+        events.push(['start', config]);
+        events.push(['start-at', now]);
       },
       setInactivityTimeout: async (ms) => {
         events.push(['timeout', ms]);
@@ -57,6 +59,9 @@ function fixture(options = {}) {
           if (path.startsWith('/__cloud/')) assert.equal(request.headers.get('X-Orrery-Cloud-Token'), token);
           if (path === '/__cloud/health') {
             healthAttempts++;
+            if (!ctx.container.running) {
+              throw new Error('There is no container instance that can be provided to this Durable Object, try again later');
+            }
             if (healthCrashes > 0) {
               healthCrashes--;
               ctx.container.running = false;
@@ -178,6 +183,33 @@ test('late failed start retries stop after three attempts and retain the recover
   assert.equal(blocked.headers.get('X-Orrery-Runtime-Error'), 'recovery:unconfirmed_durable_state');
   assert.equal(fenced.events.filter(([name]) => name === 'start').length, 1);
   assert.equal(fenced.events.some(([name]) => name === 'get'), false);
+});
+
+test('pending platform capacity spaces starts at zero, 30 and 60 seconds and succeeds in one request', async () => {
+  const f = fixture({ capacityUnavailableMS: 45000 });
+  const response = await f.controller.fetch(new Request(`${origin}/api/projects`));
+  assert.equal(response.status, 200);
+  assert.deepEqual(f.events.filter(([name]) => name === 'start-at').map(([, at]) => at), [1000000, 1030000, 1060000]);
+  const restored = f.events.findIndex(([name, path]) => name === 'fetch' && path === '/__cloud/restore');
+  const lastStart = f.events.findLastIndex(([name]) => name === 'start');
+  assert.ok(restored > lastStart);
+  assert.equal(f.events.filter(([name]) => name === 'get').length, 1);
+  assert.equal(f.values.get('lastRequestAt'), 1060250);
+});
+
+test('permanent pending assignment uses the full 90-second window with three starts and zero R2 reads', async () => {
+  const f = fixture({ capacityUnavailableMS: Infinity });
+  const response = await f.controller.fetch(new Request(`${origin}/api/projects`));
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get('X-Orrery-Runtime-Error'), 'health:readiness_timeout');
+  assert.deepEqual(f.events.filter(([name]) => name === 'start-at').map(([, at]) => at), [1000000, 1030000, 1060000]);
+  assert.equal(f.events.some(([name]) => name === 'get'), false);
+  assert.equal(f.events.some(([name, path]) => name === 'fetch' && path === '/__cloud/restore'), false);
+  const diagnostic = f.events.find(([name]) => name === 'diagnostic')[1];
+  assert.equal(diagnostic.elapsed_ms, 90000);
+  assert.equal(diagnostic.start_attempts, 3);
+  assert.equal(diagnostic.container_running, false);
+  assert.equal(diagnostic.last_health_error, 'container_instance_pending');
 });
 
 test('cold startup sets inactivity timeout only after the first successful health check', async () => {
