@@ -1,10 +1,22 @@
 # Orrery
 
-A local SEO/AEO workspace: scan a real public website, review observed findings
+An SEO/AEO workspace: scan a real public website, review observed findings
 and suggested buyer questions, then run answer research and test a candidate
 passage. Website scans work without an AI-model key.
 
-## Run
+## Hosted Orrery
+
+Open **https://orrery.walterhudson462.workers.dev** and sign in through Cloudflare
+Access using Walter's authorized email. The application, crawler and readable
+reports run in Walter's Cloudflare account. Saved history is restored from a
+private R2 checkpoint; the Mac and its localhost server are not required.
+
+The existing BirthVerse report is available at
+https://orrery.walterhudson462.workers.dev/api/site-scans/scan_2423f07871514197/export?format=html
+behind the same login. See [Cloudflare hosting](docs/cloudflare-hosting.md) for
+deployment, persistence and operational limits.
+
+## Run locally
 
 Requires Python 3.11 or later. No packages, Node build, or database service needed.
 
@@ -13,8 +25,8 @@ python3 orrery.py --port 8787 --data-dir "$HOME/Library/Application Support/Orre
 ```
 
 Open http://127.0.0.1:8787. Data persists in SQLite at the specified directory.
-The server binds to loopback and is a single-operator pilot, not a publicly hosted
-multi-tenant service.
+This development server binds to loopback. Both local and hosted editions are
+single-operator pilots; the hosted edition requires Cloudflare Access.
 
 ## First run
 

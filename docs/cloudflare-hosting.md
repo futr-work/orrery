@@ -1,0 +1,98 @@
+# Cloudflare hosting
+
+Orrery runs at https://orrery.walterhudson462.workers.dev in Walter's account
+(`8d72c542df9a473124b81ca5cb2c1369`). This deployment hosts Orrery and its reports.
+It does not migrate or publish the websites being scanned.
+
+## Runtime and state
+
+`cloudflare/worker.mjs` verifies the Cloudflare Access JWT and forwards requests
+to one Durable Object and its Python container. The existing application,
+scanner, recommendation engine and report renderer run in that container.
+`cloudflare_server.py` adapts the local server without changing the local entry
+point. `Dockerfile` runs as an unprivileged user and includes no database or keys.
+
+Container disk is disposable. A SQLite backup lives in the private `orrery-state`
+R2 bucket at `state/orrery.sqlite3`. Startup restores and validates that backup
+before serving application traffic. Successful mutations wait for an R2
+checkpoint before returning success. API reads also checkpoint current state,
+and active jobs checkpoint at bounded 30-second intervals. Restore waits for any
+prior checkpoint write and refuses recovery if durable state is unconfirmed.
+Missing required state fails closed instead of silently creating a fresh account.
+
+An unexpected restart can interrupt an active crawl or research job. Recovery
+preserves captured evidence and marks interrupted work honestly; it does not
+automatically repeat provider requests. Up to one checkpoint interval of
+unacknowledged background progress may be lost in an abrupt runtime failure.
+
+The current pilot uses one `lite` container, a 64 MiB SQLite snapshot ceiling,
+a 64 KiB JSON request ceiling, five-minute idle shutdown and a 65-minute active
+job housekeeping window. The native full crawl defaults remain 20,000 requests
+and one hour. Reaching a limit is reported as incomplete coverage. The
+`/api/ui-version` response comes from the edge so routine version checks do not
+keep the Python container alive. There is no scheduled model research.
+
+## Access and credentials
+
+Cloudflare Access protects the app and report URLs. The operator policy allows
+`walterhudson462@gmail.com` through the account's existing one-time-code identity
+provider. Worker-side signature, issuer, audience and expiration checks remain
+required even behind Access. Internal restore/checkpoint endpoints are blocked
+at the public edge. Native Host, Origin and CSRF checks remain enabled.
+
+`ORRERY_CLOUD_TOKEN` is a Cloudflare Worker secret used only for internal runtime
+operations and authenticated administrative restart. Provider keys are never
+included in SQLite or R2 backups. Keys entered in the UI remain process-local
+and must be reconnected after a cold start. Website scanning and deterministic
+recommendations require no model key. A model key being absent does not turn a
+saved crawl into live answer-engine evidence.
+
+Hosted posting workers must explicitly pass `--allow-hosted` to
+`scripts/orrery_worker.py` and receive `ORRERY_ACCESS_CLIENT_ID` and
+`ORRERY_ACCESS_CLIENT_SECRET` through their secret manager. The client restricts
+credentials to the exact HTTPS origin, refuses redirects, and retains local-only
+behavior by default. No external posting worker was activated by this deployment.
+
+## Deploy
+
+Use the canonical operator root and Walter's brokered credentials:
+
+```sh
+eval "$(bin/cf-load walter --print)"
+bin/aw run orrery -- /Users/admin/orca/workspaces/agent-workspace/operator-live/bin/cf wrangler deploy --config cloudflare/wrangler.jsonc --dry-run
+bin/aw run orrery -- /Users/admin/orca/workspaces/agent-workspace/operator-live/bin/cf wrangler deploy --config cloudflare/wrangler.jsonc
+```
+
+Provision Access and the private bucket before exposing an initialized runtime.
+Install the internal token using Wrangler secret storage, never a tracked file.
+The configured Access audience must match the app for this exact hostname.
+Preview URLs are disabled. Do not switch accounts, clear required state, or copy
+a development database over the live R2 object during a routine redeploy.
+
+The initial migration used SQLite's backup API: six projects, eleven missions,
+fourteen site scans, eight growth cycles and two worker briefs. BirthVerse's
+438-page saved crawl retains the native analysis and readable HTML export.
+The cloud instance also has a BirthVerse project created for restart verification.
+
+## Verification evidence
+
+Runtime evidence is outside the repository under the operator artifact root:
+`evidence/2026-10/orrery/cloudflare-hosting-2026-10-18/`. It includes the full Python
+test log, hosted API readbacks, restart verification, readable BirthVerse report,
+and isolated real-browser desktop/mobile checks. Deployment credentials, Access
+tokens and raw request headers must not be included in that evidence packet.
+
+Run the runtime, transport and client tests with:
+
+```sh
+python3 -W error::ResourceWarning -m unittest discover -s tests
+node --test tests/test_cloudflare_controller.mjs
+node tests/test_scan_ui.mjs
+node tests/test_dashboard_ui.mjs
+```
+
+The hosted acceptance flow is: anonymous request reaches Access; authenticated
+bootstrap advertises Cloudflare hosting; the saved report returns all 438 pages
+and three native proposals; an acknowledged project write and old history
+survive an authenticated container restart; the browser can load and refresh the
+saved scan and open its readable report without horizontal overflow.
