@@ -3,8 +3,13 @@ from pathlib import Path
 import unittest
 import orrery
 import io
+import json
+from email.message import Message
+import urllib.error
+import urllib.request
+import urllib.response
 from contextlib import redirect_stdout, redirect_stderr
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.test_growth_api import InProcessGrowthServer, QUOTE_DOMAIN, HOME_INSURANCE_URL, completed_scan
 
@@ -49,7 +54,7 @@ class WorkerClientTests(unittest.TestCase):
         self.assertEqual(self.server.get(f"/api/projects/{other['id']}/workers/briefs/{brief['id']}").status, 404)
 
     def test_cli_refuses_remote_admin_api_or_credential_urls(self):
-        for url in ["http://example.com", "http://user:password@localhost:8787", "file:///tmp/a", "http://localhost:8787?token=x", "http://localhost:8787/api"]:
+        for url in ["http://example.com", "https://orrery.example", "http://user:password@localhost:8787", "file:///tmp/a", "http://localhost:8787?token=x", "http://localhost:8787/api"]:
             with self.subTest(url=url), self.assertRaises(ValueError):
                 client_module.WorkerClient(url, "project")
 
@@ -116,6 +121,127 @@ class WorkerCliApprovalTests(unittest.TestCase):
         self.assertEqual(payload['expected_version'], 2)
         self.assertEqual(payload['reviewer'], 'tester')
         self.assertTrue(all(payload['adequacy_review'].values()))
+
+
+class HostedWorkerClientTests(unittest.TestCase):
+    # These fixed fixture values are never sent to a real service.
+    credentials = {"access_client_id": "fixture-client-id", "access_client_secret": "fixture-client-secret"}
+
+    def client(self, url="https://orrery.example", **kwargs):
+        return client_module.WorkerClient(url, "project", allow_hosted=True, **{**self.credentials, **kwargs})
+
+    def response(self, payload):
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = json.dumps(payload).encode()
+        return response
+
+    def test_hosted_requires_both_cloudflare_access_credentials(self):
+        for kwargs in ({}, {"access_client_id": "fixture-client-id"}, {"access_client_secret": "fixture-client-secret"},
+                       {**self.credentials, "access_client_secret": ""},
+                       {**self.credentials, "access_client_secret": "fixture\r\nInjected: invalid"}):
+            with self.subTest(fields=list(kwargs)), self.assertRaisesRegex(ValueError, "Cloudflare Access"):
+                client_module.WorkerClient("https://orrery.example", "project", allow_hosted=True, **kwargs)
+
+    def test_credentials_do_not_enable_hosted_access_without_opt_in(self):
+        with self.assertRaisesRegex(ValueError, "--allow-hosted"):
+            client_module.WorkerClient("https://orrery.example", "project", **self.credentials)
+
+    def test_hosted_rejects_insecure_or_nonroot_urls_and_nonstandard_ports(self):
+        urls = ["http://orrery.example", "https://user:password@orrery.example", "https://@orrery.example", "https://orrery.example/api",
+                "https://orrery.example?token=x", "https://orrery.example#fragment", "https://orrery.example:8443",
+                "https://orrery.example:80", "https://orrery.example:bad", "https://orrery.example:", "https:///missing-host",
+                "https://orrery.example?", "https://orrery.example#",
+                "file:///tmp/a", "https://orrery.example\\@foreign.example", "https://orrery.example \n"]
+        for url in urls:
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                self.client(url)
+        self.assertEqual(self.client("https://orrery.example:443/").base_url, "https://orrery.example:443")
+
+    def test_hosted_bootstrap_and_post_receive_access_headers_and_csrf(self):
+        client = self.client()
+        client.opener.open = Mock(side_effect=[self.response({"csrf_token": "fixture-csrf"}), self.response({"id": "brief-fixture"})])
+        result = client.run("brief", {"client_request_id": "fixture"})
+        self.assertEqual(result["id"], "brief-fixture")
+        calls = client.opener.open.call_args_list
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            request = call.args[0]
+            headers = {name.lower(): value for name, value in request.header_items()}
+            self.assertTrue(request.full_url.startswith("https://orrery.example/api/"))
+            self.assertEqual(headers["cf-access-client-id"], "fixture-client-id")
+            self.assertEqual(headers["cf-access-client-secret"], "fixture-client-secret")
+        self.assertEqual(calls[0].args[0].get_method(), "GET")
+        self.assertNotIn("X-csrf-token", calls[0].args[0].headers)
+        self.assertEqual(calls[1].args[0].get_method(), "POST")
+        self.assertEqual(calls[1].args[0].get_header("X-csrf-token"), "fixture-csrf")
+        self.assertEqual(json.loads(calls[1].args[0].data), {"client_request_id": "fixture"})
+
+    def test_paths_cannot_forward_credentials_outside_configured_origin(self):
+        client = self.client()
+        client.opener.open = Mock()
+        for path in ("https://foreign.example/api", "//foreign.example/api", "@foreign.example/api", "\\foreign.example/api", "/api#fragment", "/api\r\nHost: foreign.example"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                client.request(path)
+        client.opener.open.assert_not_called()
+
+    def test_redirect_is_not_followed_and_access_credentials_never_reach_target(self):
+        client = self.client()
+        requests = []
+
+        class FixtureHTTPS(urllib.request.HTTPSHandler):
+            handler_order = 100
+
+            def https_open(self, request):
+                requests.append(request)
+                headers = Message()
+                headers["Location"] = "https://foreign.example/collect"
+                response = urllib.response.addinfourl(io.BytesIO(b"redirect"), headers, request.full_url, code=302)
+                response.msg = "Found"
+                return response
+
+        client.opener.add_handler(FixtureHTTPS())
+        with self.assertRaisesRegex(ValueError, "HTTP 302"):
+            client.run("list")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0].host, "orrery.example")
+        self.assertEqual(requests[0].get_header("Cf-access-client-secret"), "fixture-client-secret")
+        self.assertFalse(any(isinstance(handler, urllib.request.ProxyHandler) and handler.proxies for handler in client.opener.handlers))
+
+    def test_loopback_never_receives_access_headers_even_when_supplied(self):
+        for opt_in in (False, True):
+            client = client_module.WorkerClient("http://127.0.0.1:8787", "project", allow_hosted=opt_in, **self.credentials)
+            client.opener.open = Mock(return_value=self.response({"briefs": []}))
+            client.run("list")
+            headers = {name.lower(): value for name, value in client.opener.open.call_args.args[0].header_items()}
+            self.assertNotIn("cf-access-client-id", headers)
+            self.assertNotIn("cf-access-client-secret", headers)
+
+    def test_cli_reads_access_environment_only_with_explicit_hosted_flag(self):
+        environment = {"ORRERY_ACCESS_CLIENT_ID": "fixture-client-id", "ORRERY_ACCESS_CLIENT_SECRET": "fixture-client-secret"}
+        for opt_in in (False, True):
+            with patch.dict(client_module.os.environ, environment, clear=True), patch.object(client_module, "WorkerClient") as client, redirect_stdout(io.StringIO()) as output:
+                client.return_value.run.return_value = {"briefs": []}
+                argv = ["--project", "p", "list"]
+                if opt_in:
+                    argv += ["--allow-hosted", "--base-url", "https://orrery.example"]
+                self.assertEqual(client_module.main(argv), 0)
+            kwargs = client.call_args.kwargs
+            self.assertEqual(kwargs["allow_hosted"], opt_in)
+            self.assertEqual("access_client_secret" in kwargs, opt_in)
+            if opt_in:
+                self.assertEqual(kwargs["access_client_id"], "fixture-client-id")
+                self.assertEqual(kwargs["access_client_secret"], "fixture-client-secret")
+            self.assertNotIn("fixture-client", output.getvalue())
+
+    def test_cli_hosted_missing_credentials_reports_access_configuration(self):
+        with patch.dict(client_module.os.environ, {}, clear=True), redirect_stderr(io.StringIO()) as error:
+            result = client_module.main(["--project", "p", "--allow-hosted", "--base-url", "https://orrery.example", "list"])
+        self.assertEqual(result, 1)
+        self.assertIn("ORRERY_ACCESS_CLIENT_ID", error.getvalue())
+        self.assertIn("ORRERY_ACCESS_CLIENT_SECRET", error.getvalue())
+        self.assertNotIn("expose the admin API", error.getvalue())
 
 
 if __name__ == "__main__":

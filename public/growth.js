@@ -978,10 +978,14 @@
   function workerCliText(project, brief) {
     if (!project || !brief) return "";
     const projectArg = project.id;
+    const hosted = state.getCapabilities?.()?.local_only === false;
+    const baseUrl = hosted ? window.location.origin : "http://127.0.0.1:8787";
+    const hostedFlag = hosted ? " --allow-hosted" : "";
     return [
-      `python3 scripts/orrery_worker.py --base-url http://127.0.0.1:8787 --project ${projectArg} show --brief ${brief.id} > brief.json`,
+      ...(hosted ? ["# Set scoped ORRERY_ACCESS_CLIENT_ID and ORRERY_ACCESS_CLIENT_SECRET through your secret manager."] : []),
+      `python3 scripts/orrery_worker.py --base-url ${baseUrl}${hostedFlag} --project ${projectArg} show --brief ${brief.id} > brief.json`,
       `node scripts/capture_page.mjs --url ${brief.target_url} --brief-file brief.json --output capture.json`,
-      `python3 scripts/orrery_worker.py --base-url http://127.0.0.1:8787 --project ${projectArg} render --brief ${brief.id} --file capture.json`,
+      `python3 scripts/orrery_worker.py --base-url ${baseUrl}${hostedFlag} --project ${projectArg} render --brief ${brief.id} --file capture.json`,
     ].join("\n");
   }
 
