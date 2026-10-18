@@ -1079,6 +1079,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/projects":
             self.json_response(self.server.store.list_projects())
             return
+        match = re.fullmatch(r"/api/projects/([^/]+)/workers/evidence-gaps", path)
+        if match:
+            self.json_response(self.server.workers.evidence_gap_overview(match.group(1)))
+            return
         match = re.fullmatch(r"/api/projects/([^/]+)/workers", path)
         if match:
             result = self.server.workers.overview(match.group(1))
@@ -1162,6 +1166,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def route_post(self, path: str) -> None:
         payload = self.read_json_body()
+        match = re.fullmatch(r"/api/projects/([^/]+)/workers/evidence-gaps", path)
+        if match:
+            self.json_response(self.server.workers.save_evidence_gap(match.group(1), payload))
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/workers/evidence-gaps/([^/]+)/brief", path)
+        if match:
+            result = self.server.workers.prepare_evidence_brief(match.group(1), match.group(2), payload)
+            with self.server.store._lock:
+                result = self.server.worker_measurement(self.server.workers.get_brief(match.group(1), result["id"]), "brief")
+            self.json_response(result)
+            return
         match = re.fullmatch(r"/api/projects/([^/]+)/workers/(facts|briefs)", path)
         if match:
             action = self.server.workers.save_fact if match.group(2) == "facts" else self.server.workers.create_brief

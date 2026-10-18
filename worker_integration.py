@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import ipaddress
 import json
 import re
 import sqlite3
 import urllib.error
 import urllib.parse
 import uuid
-from contextlib import closing
+from contextlib import closing, nullcontext
 from html.parser import HTMLParser
 from typing import Any, Callable
 
@@ -16,6 +17,12 @@ from growth import MAX_DRAFT_CHARS, _unsupported_numeric_claims
 from providers import fetch_public_document, strip_html
 
 
+MAX_EVIDENCE_GAPS = 40
+MAX_GAP_SOURCES = 10
+MAX_GAP_REQUEST_RECEIPTS = 20
+EVIDENCE_TYPES = {"case_study", "capability", "comparison", "award", "research"}
+SOURCE_RELATIONSHIPS = {"owned", "controlled", "customer_partner", "sponsored", "independent_editorial", "unknown"}
+SOURCE_STANCES = {"support", "contradict", "unknown"}
 MAX_FACTS = 80
 MAX_BRIEFS = 100
 MAX_COMPONENTS = 8
@@ -117,6 +124,127 @@ def _page_text(page: dict[str, Any]) -> str:
     return " ".join(part for part in pieces if part)
 
 
+def _gap_text(value: Any, name: str, limit: int, *, required: bool = False) -> str:
+    if value is None and not required:
+        return ""
+    if not isinstance(value, str) or len(value) > limit:
+        raise ValueError(f"{name} must be text of at most {limit} characters")
+    text = _clean(value, limit)
+    if required and not text:
+        raise ValueError(f"{name} is required")
+    if SECRET_TEXT.search(text):
+        raise ValueError(f"{name} appears to contain credential material")
+    return text
+
+
+def _gap_enum(value: Any, choices: set[str], name: str) -> str:
+    if not isinstance(value, str) or value not in choices:
+        raise ValueError(f"unsupported {name}")
+    return value
+
+
+def _evidence_url(value: Any, *, project: dict[str, Any] | None = None) -> str:
+    text = _gap_text(value, "URL", 2048, required=True)
+    url = _public_url(text, allow_path=project is not None, project=project)
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("URL has an invalid port") from exc
+    if host in PRIVATE_HOSTS or host.endswith((".localhost", ".local", ".internal")) or "." not in host and ":" not in host:
+        raise ValueError("URL must have a public hostname or public IP literal")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*", host) or host.startswith("0x") or all(part.isdigit() for part in host.split(".")):
+            raise ValueError("URL has an invalid public hostname")
+    else:
+        if not address.is_global:
+            raise ValueError("URL must not use a private or reserved IP literal")
+    for name, _ in urllib.parse.parse_qsl(parsed.query):
+        if re.search(r"(?i)(token|credential|password|secret|api.?key|signature|authorization|access.?key)", name):
+            raise ValueError("URL must not contain credentials")
+    if SECRET_TEXT.search(urllib.parse.unquote(url)):
+        raise ValueError("URL appears to contain credential material")
+    return url
+
+
+def _gap_source(value: Any) -> dict[str, Any]:
+    allowed = {"source_url", "supporting_quote", "relationship", "stance", "publisher_group", "origin_group", "date"}
+    if not isinstance(value, dict) or set(value) - allowed:
+        raise ValueError("sources must contain objects with supported fields")
+    source = {"source_url": _evidence_url(value.get("source_url")),
+              "supporting_quote": _gap_text(value.get("supporting_quote"), "supporting_quote", 2000, required=True),
+              "relationship": _gap_enum(value.get("relationship", "unknown"), SOURCE_RELATIONSHIPS, "relationship"),
+              "stance": _gap_enum(value.get("stance", "unknown"), SOURCE_STANCES, "stance")}
+    for key in ("publisher_group", "origin_group"):
+        source[key] = _gap_text(value.get(key), key, 200)
+    date = value.get("date")
+    if date not in (None, ""):
+        if not isinstance(date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?", date):
+            raise ValueError("source date must be an ISO date or datetime")
+        try:
+            dt.datetime.fromisoformat(date.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("source date must be a valid ISO date or datetime") from exc
+        source["date"] = date
+    else:
+        source["date"] = None
+    return source
+
+
+def _gap_assessment(sources: list[dict[str, Any]], *, project_domain: str) -> dict[str, Any]:
+    # Connected components prevent quote -> owner -> origin syndication chains
+    # from being presented as multiple independent confirmations.
+    parents = list(range(len(sources)))
+
+    def root(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    seen: dict[tuple[str, str], int] = {}
+    for index, source in enumerate(sources):
+        keys = [("host", _domain(source["source_url"])), ("quote", re.sub(r"[\W_]+", " ", source["supporting_quote"].casefold()).strip())]
+        keys.extend(("group", _clean(source.get(key), 200).casefold()) for key in ("publisher_group", "origin_group"))
+        for kind, value in keys:
+            if not value:
+                continue
+            if (kind, value) in seen:
+                parents[root(index)] = root(seen[(kind, value)])
+            else:
+                seen[(kind, value)] = index
+    groups: dict[int, list[int]] = {}
+    for index in range(len(sources)):
+        groups.setdefault(root(index), []).append(index)
+    independent_groups = sum(any(sources[index]["relationship"] == "independent_editorial" and sources[index]["stance"] == "support" for index in indexes)
+                             and not any(sources[index]["relationship"] in {"owned", "controlled", "customer_partner", "sponsored"}
+                                         or _domain(sources[index]["source_url"]) == project_domain
+                                         or _domain(sources[index]["source_url"]).endswith("." + project_domain)
+                                         for index in indexes)
+                             for indexes in groups.values())
+    status = "no_sources" if not sources else "contradicted" if any(item["stance"] == "contradict" for item in sources) else "evidence_recorded" if independent_groups else "needs_independent_evidence"
+    return {"status": status, "metrics": {"source_count": len(sources), "distinct_declared_groups": len(groups), "independent_editorial_groups": independent_groups,
+            "basis": "distinct declared groups; ownership, independence, stance and semantic truth unverified",
+            "groups": [{"source_indexes": indexes} for indexes in groups.values()]}}
+
+
+def _publisher_recommendation(evidence_type: str) -> dict[str, Any]:
+    choices = {
+        "case_study": ("Customer or partner with direct experience", "Attributed customer case study", "A scoped outcome needs a named participant and context.", "Customer permission, baseline, timeframe and attributable outcome"),
+        "capability": ("Relevant specialist or trade publication", "Documented capability demonstration", "Capability claims benefit from observable behavior and clear limitations.", "Reproducible demonstration, supported scope and limitations"),
+        "comparison": ("Editorial publication with a relevant comparison methodology", "Criteria-led comparison", "A buyer comparison needs consistent criteria and disclosed relationships.", "Comparable alternatives, consistent criteria, dates and relationship disclosures"),
+        "award": ("Award organizer or relevant trade publication", "Award record with methodology", "An award claim needs a traceable awarding body and exact scope.", "Award title, awarding body, year, eligibility and selection criteria"),
+        "research": ("Research institution or specialist journal", "Methods-led research report", "Research claims need inspectable methods and bounded conclusions.", "Methods, sample, dates, data provenance and limitations"),
+    }
+    publisher, format_name, why, needed = choices[evidence_type]
+    return {"publisher_type": publisher, "format": format_name, "why": why, "evidence_needed": needed,
+            "acceptance_criteria": ["Source directly addresses the criterion and qualified claim.", "Quote and attribution are traceable; date and relationships are disclosed.", "Operator reviews semantic adequacy before approving any draft fact."],
+            "basis": "publisher-fit heuristic; no publisher, placement or engine citation established"}
+
+
 class WorkerIntegrationService:
     """Local handoff ledger for external content workers.
 
@@ -144,6 +272,106 @@ class WorkerIntegrationService:
                 updated_at TEXT NOT NULL, source_hash TEXT NOT NULL, data_json TEXT NOT NULL,
                 UNIQUE(project_id, client_request_id)
             )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS worker_evidence_gaps (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, data_json TEXT NOT NULL
+            )""")
+
+    def evidence_gap_overview(self, project_id: str) -> dict[str, Any]:
+        self.store.get_project(project_id)
+        with closing(self.store._connect()) as conn:
+            rows = conn.execute("SELECT data_json FROM worker_evidence_gaps WHERE project_id = ? ORDER BY id", (project_id,)).fetchall()
+        return {"project_id": project_id, "gaps": [self._gap_view(_json_loads(row["data_json"], {})) for row in rows],
+                "limits": {"max_gaps": MAX_EVIDENCE_GAPS, "max_sources": MAX_GAP_SOURCES, "request_receipt_retention": MAX_GAP_REQUEST_RECEIPTS, "basis": "operator-reported; no fetching or engine citation observation"}}
+
+    def _gap_view(self, record: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in record.items() if key != "request_receipts"}
+
+    def _gap_from_row(self, conn: Any, project_id: str, gap_id: str) -> dict[str, Any]:
+        row = conn.execute("SELECT project_id, data_json FROM worker_evidence_gaps WHERE id = ?", (gap_id,)).fetchone()
+        if not row or row["project_id"] != project_id:
+            raise ValueError("evidence gap not found in selected project")
+        return _json_loads(row["data_json"], {})
+
+    def save_evidence_gap(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("evidence gap payload must be a JSON object")
+        allowed = {"id", "project_id", "request_id", "expected_version", "target_url", "buyer_intent", "criterion", "claim", "qualification", "evidence_type", "sources"}
+        if set(payload) - allowed:
+            raise ValueError("unsupported evidence gap fields: " + ", ".join(sorted(set(payload) - allowed)))
+        if "project_id" in payload and payload["project_id"] != project_id:
+            raise ValueError("project_id must match selected project")
+        project = self.store.get_project(project_id)
+        content = {key: _gap_text(payload.get(key), key, limit, required=key != "qualification") for key, limit in (("buyer_intent", 1000), ("criterion", 1000), ("claim", 1000), ("qualification", 2000))}
+        content["target_url"] = _evidence_url(payload.get("target_url"), project=project)
+        if not _same_project(project, content["target_url"]):
+            raise ValueError("target_url must match the selected project domain")
+        content["evidence_type"] = _gap_enum(payload.get("evidence_type", "capability"), EVIDENCE_TYPES, "evidence_type")
+        sources = payload.get("sources", [])
+        if not isinstance(sources, list) or len(sources) > MAX_GAP_SOURCES:
+            raise ValueError("sources must be a list of at most 10 objects")
+        content["sources"] = [_gap_source(item) for item in sources]
+        content_hash = _hash_json(content)
+        request_id = _gap_text(payload.get("request_id"), "request_id", 180)
+        gap_id = _gap_text(payload.get("id"), "id", 100) or _stable_id("wgap", project_id, request_id or content_hash)
+        now = _now()
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT project_id, data_json FROM worker_evidence_gaps WHERE id = ?", (gap_id,)).fetchone()
+            if row and row["project_id"] != project_id:
+                raise ValueError("evidence gap id already belongs to another project")
+            before = _json_loads(row["data_json"], {}) if row else {}
+            # A request token is scoped to the project, including explicitly supplied gap IDs.
+            if request_id:
+                for candidate in conn.execute("SELECT data_json FROM worker_evidence_gaps WHERE project_id = ?", (project_id,)):
+                    previous = _json_loads(candidate["data_json"], {})
+                    receipt = previous.get("request_receipts", {}).get(request_id)
+                    if receipt:
+                        if (payload.get("id") and previous["id"] != gap_id) or receipt["source_hash"] != content_hash:
+                            raise ValueError("request_id already used for different evidence gap content")
+                        return receipt["record"]
+            expected = payload.get("expected_version")
+            if expected is not None and (type(expected) is not int or expected < 1):
+                raise ValueError("expected_version must be a positive integer")
+            if before and before.get("source_hash") == content_hash:
+                if request_id:
+                    before.setdefault("request_receipts", {})[request_id] = {"source_hash": content_hash, "record": self._gap_view(before)}
+                    before["request_receipts"] = dict(list(before["request_receipts"].items())[-MAX_GAP_REQUEST_RECEIPTS:])
+                    conn.execute("UPDATE worker_evidence_gaps SET data_json = ? WHERE id = ?", (json.dumps(before, allow_nan=False), gap_id))
+                return self._gap_view(before)
+            if before and expected != before["version"]:
+                raise ValueError("expected_version does not match current evidence gap")
+            if not before and expected is not None:
+                raise ValueError("expected_version requires an existing evidence gap")
+            if not before and conn.execute("SELECT COUNT(*) FROM worker_evidence_gaps WHERE project_id = ?", (project_id,)).fetchone()[0] >= MAX_EVIDENCE_GAPS:
+                raise ValueError("evidence gap limit reached")
+            record = {**content, "id": gap_id, "project_id": project_id, "version": before.get("version", 0) + 1,
+                      "source_hash": content_hash, "created_at": before.get("created_at", now), "updated_at": now,
+                      "basis": "operator-reported", "semantic_adequacy": "unverified",
+                      "history": (before.get("history", []) + [self._gap_view(before)])[-10:] if before else []}
+            # History is a bounded frozen snapshot, not a recursively nested ledger.
+            for snapshot in record["history"]:
+                snapshot.pop("history", None)
+            record.update(_gap_assessment(content["sources"], project_domain=_domain(project["domain"])))
+            record["recommendation"] = _publisher_recommendation(content["evidence_type"])
+            record["request_receipts"] = dict(before.get("request_receipts", {}))
+            if request_id:
+                record["request_receipts"][request_id] = {"source_hash": content_hash, "record": self._gap_view(record)}
+            record["request_receipts"] = dict(list(record["request_receipts"].items())[-MAX_GAP_REQUEST_RECEIPTS:])
+            conn.execute("INSERT OR REPLACE INTO worker_evidence_gaps VALUES (?, ?, ?)", (gap_id, project_id, json.dumps(record, allow_nan=False)))
+        return self._gap_view(record)
+
+    def prepare_evidence_brief(self, project_id: str, gap_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("brief payload must be a JSON object")
+        self.store.get_project(project_id)
+        # Freeze the gap and insert its brief under one SQLite write transaction.
+        # Other service instances cannot change the version between these operations.
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            gap = self._gap_view(self._gap_from_row(conn, project_id, gap_id))
+            if type(payload.get("expected_version")) is not int or payload["expected_version"] != gap["version"]:
+                raise ValueError("expected_version does not match current evidence gap")
+            return self.create_brief(project_id, {"client_request_id": f"evidence-gap:{gap_id}:v{gap['version']}", "target_url": gap["target_url"], "buyer_intent": gap["buyer_intent"]}, _gap=gap, _conn=conn)
 
     def overview(self, project_id: str) -> dict[str, Any]:
         self.store.get_project(project_id)
@@ -231,7 +459,7 @@ class WorkerIntegrationService:
             )
         return record
 
-    def create_brief(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def create_brief(self, project_id: str, payload: dict[str, Any], *, _gap: dict[str, Any] | None = None, _conn: Any = None) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError("brief payload must be a JSON object")
         project = self.store.get_project(project_id)
@@ -241,7 +469,7 @@ class WorkerIntegrationService:
         target_url = _public_url(payload.get("target_url") or payload.get("url"), allow_path=True, project=project)
         if not _same_project(project, target_url):
             raise ValueError("target_url must match the selected project domain")
-        with closing(self.store._connect()) as conn:
+        with (closing(self.store._connect()) if _conn is None else nullcontext(_conn)) as conn:
             existing = conn.execute("SELECT data_json FROM worker_briefs WHERE project_id = ? AND client_request_id = ?", (project_id, request_id)).fetchone()
             if existing:
                 return self._with_applicability(_json_loads(existing["data_json"], {}))
@@ -260,6 +488,8 @@ class WorkerIntegrationService:
             "topic_decision": topic_decision,
             "component_plan": component_plan,
         }
+        if _gap is not None:
+            source_payload.update({"evidence_request": _gap, "external_evidence": _gap["sources"]})
         now = _now()
         brief = {
             "id": _new_id("wbrief"),
@@ -283,8 +513,13 @@ class WorkerIntegrationService:
             "publication": None,
             "journal": [{"at": now, "event": "brief_created", "data": {"target_url": target_url, "decision": topic_decision["decision"]}}],
         }
-        with self.store._lock, closing(self.store._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
+        if _gap is not None:
+            brief["evidence_request"] = _gap
+            brief["external_evidence"] = [{**item, "id": f"gap-source-{index + 1}", "basis": "operator-reported draft reference; semantic adequacy unverified"} for index, item in enumerate(_gap["sources"])]
+            brief["source_binding"]["evidence_gap"] = {"id": _gap["id"], "version": _gap["version"], "source_hash": _gap["source_hash"]}
+        with self.store._lock, (closing(self.store._connect()) if _conn is None else nullcontext(_conn)) as conn, (conn if _conn is None else nullcontext()):
+            if _conn is None:
+                conn.execute("BEGIN IMMEDIATE")
             count = conn.execute("SELECT COUNT(*) FROM worker_briefs WHERE project_id = ?", (project_id,)).fetchone()[0]
             if count >= MAX_BRIEFS:
                 raise ValueError("worker brief limit reached")
@@ -655,6 +890,7 @@ class WorkerIntegrationService:
     def _cited_quotes(self, brief: dict[str, Any], payload: dict[str, Any]) -> list[str]:
         supplied = {item.get("id"): item.get("quote", "") for item in brief.get("evidence") or [] if isinstance(item, dict)}
         supplied.update({item["id"]: item.get("supporting_quote", "") for item in brief.get("facts") or [] if isinstance(item, dict)})
+        supplied.update({item["id"]: item.get("supporting_quote", "") for item in brief.get("external_evidence") or [] if isinstance(item, dict)})
         refs = payload.get("evidence_refs") or []
         if not refs:
             return []
@@ -905,6 +1141,16 @@ class WorkerIntegrationService:
                 reasons.append(f"Cited fact {fact_id} changed or is no longer approved.")
                 if "fact" not in change_types:
                     change_types.append("fact")
+        gap_binding = binding.get("evidence_gap")
+        if gap_binding:
+            with closing(self.store._connect()) as conn:
+                try:
+                    current_gap = self._gap_from_row(conn, brief["project_id"], gap_binding["id"])
+                except ValueError:
+                    current_gap = {}
+            if any(current_gap.get(key) != gap_binding.get(key) for key in ("version", "source_hash")):
+                reasons.append("Requested evidence gap changed since the brief was captured.")
+                change_types.append("evidence_gap")
         approval = brief.get("approval") or {}
         approval_current = bool(draft) and draft.get("status") != "held" and approval.get("source_hash") == brief.get("source_hash") and approval.get("draft_hash") == draft.get("hash") and approval.get("draft_version") == draft.get("version") and all((approval.get("adequacy_review") or {}).get(key) is True for key in ("buyer_task_satisfied", "evidence_matches_claims", "cta_matches_goal"))
         delivery_available = change_types == ["target_page"] and bool(page.get("fingerprint")) and approval_current
