@@ -163,7 +163,7 @@ def _evidence_url(value: Any, *, project: dict[str, Any] | None = None) -> str:
         if not address.is_global:
             raise ValueError("URL must not use a private or reserved IP literal")
     for name, _ in urllib.parse.parse_qsl(parsed.query):
-        if re.search(r"(?i)(token|credential|password|secret|api.?key|signature|authorization|access.?key)", name):
+        if re.search(r"(?i)(token|credential|password|secret|api.?key|signature|authorization|access.?key)", name) or name.casefold() in {"key", "auth", "jwt", "sig"}:
             raise ValueError("URL must not contain credentials")
     if SECRET_TEXT.search(urllib.parse.unquote(url)):
         raise ValueError("URL appears to contain credential material")
@@ -182,7 +182,7 @@ def _gap_source(value: Any) -> dict[str, Any]:
         source[key] = _gap_text(value.get(key), key, 200)
     date = value.get("date")
     if date not in (None, ""):
-        if not isinstance(date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?", date):
+        if not isinstance(date, str) or len(date) > 80 or not re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?)?", date):
             raise ValueError("source date must be an ISO date or datetime")
         try:
             dt.datetime.fromisoformat(date.replace("Z", "+00:00"))
@@ -466,13 +466,22 @@ class WorkerIntegrationService:
         request_id = _clean(payload.get("client_request_id"), 180)
         if not request_id:
             raise ValueError("client_request_id is required")
+        if _gap is None and request_id.startswith("evidence-gap:"):
+            raise ValueError("client_request_id uses the reserved evidence-gap namespace")
         target_url = _public_url(payload.get("target_url") or payload.get("url"), allow_path=True, project=project)
         if not _same_project(project, target_url):
             raise ValueError("target_url must match the selected project domain")
         with (closing(self.store._connect()) if _conn is None else nullcontext(_conn)) as conn:
             existing = conn.execute("SELECT data_json FROM worker_briefs WHERE project_id = ? AND client_request_id = ?", (project_id, request_id)).fetchone()
             if existing:
-                return self._with_applicability(_json_loads(existing["data_json"], {}))
+                frozen = _json_loads(existing["data_json"], {})
+                if _gap is not None:
+                    expected_gap = {key: _gap[key] for key in ("id", "version", "source_hash")}
+                    binding = (frozen.get("source_binding") or {}).get("evidence_gap")
+                    request = frozen.get("evidence_request") or {}
+                    if binding != expected_gap or any(request.get(key) != _gap[key] for key in ("id", "version", "source_hash", "target_url")) or frozen.get("target_url") != _gap["target_url"]:
+                        raise ValueError("reserved evidence brief request id conflicts with the frozen evidence gap")
+                return self._with_applicability(frozen)
         facts = [fact for fact in self._facts(project_id) if fact.get("status") == "approved"]
         evidence = self._evidence_for(project, target_url)
         buyer_intent = _clean(payload.get("buyer_intent") or payload.get("intent"), 1000)
@@ -908,7 +917,7 @@ class WorkerIntegrationService:
     def _draft_checks(self, brief: dict[str, Any], draft_text: str, cited_quotes: list[str]) -> list[dict[str, str]]:
         checks = [
             {"id": "source_hash", "status": "pass", "message": "Draft was checked against the current brief source hash."},
-            {"id": "evidence_refs", "status": "pass" if cited_quotes else ("fail" if brief.get("evidence") else "warn"), "message": "Evidence quotes were matched to frozen page evidence." if cited_quotes else "No draft evidence references were supplied; claims need human review."},
+            {"id": "evidence_refs", "status": "pass" if cited_quotes else ("fail" if brief.get("evidence") else "warn"), "message": ("Evidence quotes were matched to frozen draft references; semantic adequacy remains unverified." if brief.get("external_evidence") else "Evidence quotes were matched to frozen page evidence.") if cited_quotes else "No draft evidence references were supplied; claims need human review."},
         ]
         unsupported = _unsupported_numeric_claims(draft_text, cited_quotes)
         checks.append({"id": "unsupported_numbers", "status": "fail" if unsupported else "pass", "message": "Unsupported numerical claims: " + ", ".join(unsupported[:5]) if unsupported else "No unsupported numerical claims detected."})

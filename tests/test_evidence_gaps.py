@@ -1,4 +1,5 @@
 import copy
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -81,7 +82,7 @@ class EvidenceGapTests(unittest.TestCase):
         for url in ("https://user:pass@source.example/", "http://localhost/", "http://127.0.0.2/", "http://10.1.2.3/", "http://169.254.169.254/", "http://[::1]/", "http://[fc00::1]/", "http://2130706433/", "http://127.1/", "http://0x7f000001/", "http://source.local/", "https://source.example/?access_token=abc", "https://source.example/?api_key=abc", "https://source.example:invalid/", "file:///etc/passwd"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 self.save(sources=[self.source(source_url=url)])
-        for updates in ({"relationship": "trusted"}, {"stance": "yes"}, {"date": "2026-02-30"}, {"date": "yesterday"}, {"date": 20261018}, {"supporting_quote": ""}, {"source_url": []}, {"engine_citation": True}):
+        for updates in ({"relationship": "trusted"}, {"stance": "yes"}, {"date": "2026-02-30"}, {"date": "yesterday"}, {"date": "2026-10-18T12:30:00+12:99"}, {"date": 20261018}, {"supporting_quote": ""}, {"source_url": []}, {"engine_citation": True}):
             with self.subTest(updates=updates), self.assertRaises(ValueError):
                 self.save(sources=[self.source(**updates)])
         gap = self.save(sources=[self.source(date="2026-10-18T12:30:00Z"), self.source("other.example", date="2026-10-18")])
@@ -183,6 +184,7 @@ class EvidenceGapTests(unittest.TestCase):
         self.assertEqual(brief["external_evidence"][0]["supporting_quote"], gap["sources"][0]["supporting_quote"])
         quotes = self.service._cited_quotes(brief, {"evidence_refs": [{"id": "gap-source-1", "supporting_quote": "Controlled deployments"}]})
         self.assertEqual(quotes, ["Controlled deployments"])
+        self.assertEqual(self.service._current_source_hash(brief), brief["source_hash"])
         self.assertEqual(brief["id"], self.service.prepare_evidence_brief(self.project_id, gap["id"], {"expected_version": 1})["id"])
         normal = self.service.create_brief(self.project_id, {**self.payload, "client_request_id": "normal-brief"})
         self.assertNotIn("evidence_request", normal)
@@ -193,6 +195,7 @@ class EvidenceGapTests(unittest.TestCase):
         old = self.service.get_brief(self.project_id, brief["id"])
         self.assertEqual(old["evidence_request"], frozen)
         self.assertEqual(old["applicability"]["change_types"], ["evidence_gap"])
+        self.assertNotEqual(self.service._current_source_hash(old), old["source_hash"])
         self.assertEqual(self.service.get_brief(self.project_id, normal["id"])["applicability"]["status"], "current")
         with self.assertRaisesRegex(ValueError, "expected_version"):
             self.service.prepare_evidence_brief(self.project_id, gap["id"], {"expected_version": 1})
@@ -202,6 +205,39 @@ class EvidenceGapTests(unittest.TestCase):
         self.assertEqual(newer["evidence_request"]["version"], gap2["version"])
         self.assertNotEqual(newer["source_hash"], brief["source_hash"])
         self.assertNotEqual(newer["id"], brief["id"])
+
+    def test_normal_brief_cannot_use_reserved_evidence_request_namespace(self):
+        gap = self.save()
+        with self.assertRaisesRegex(ValueError, "reserved evidence-gap namespace"):
+            self.service.create_brief(self.project_id, {**self.payload, "client_request_id": f"evidence-gap:{gap['id']}:v1"})
+        self.assertEqual(self.service.overview(self.project_id)["briefs"], [])
+
+    def test_legacy_request_collision_cannot_return_unbound_brief(self):
+        gap = self.save()
+        normal = self.service.create_brief(self.project_id, {**self.payload, "client_request_id": "legacy-normal"})
+        reserved = f"evidence-gap:{gap['id']}:v1"
+        normal["client_request_id"] = reserved
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("UPDATE worker_briefs SET client_request_id = ?, data_json = ? WHERE id = ?", (reserved, json.dumps(normal), normal["id"]))
+        with self.assertRaisesRegex(ValueError, "conflicts with the frozen evidence gap"):
+            self.service.prepare_evidence_brief(self.project_id, gap["id"], {"expected_version": 1})
+        stored = self.service.get_brief(self.project_id, normal["id"])
+        self.assertNotIn("evidence_request", stored)
+
+    def test_replay_rejects_mismatched_frozen_gap_context(self):
+        gap = self.save()
+        brief = self.service.prepare_evidence_brief(self.project_id, gap["id"], {"expected_version": 1})
+        for key, bad_value in (("id", "another-gap"), ("version", 2), ("source_hash", "mismatched"), ("target_url", "https://brand.example/another-page")):
+            with self.subTest(key=key):
+                corrupt = copy.deepcopy(brief)
+                corrupt["evidence_request"][key] = bad_value
+                with self.store._lock, closing(self.store._connect()) as conn, conn:
+                    conn.execute("UPDATE worker_briefs SET data_json = ? WHERE id = ?", (json.dumps(corrupt), brief["id"]))
+                with self.assertRaisesRegex(ValueError, "conflicts with the frozen evidence gap"):
+                    self.service.prepare_evidence_brief(self.project_id, gap["id"], {"expected_version": 1})
+        with self.store._lock, closing(self.store._connect()) as conn, conn:
+            conn.execute("UPDATE worker_briefs SET data_json = ? WHERE id = ?", (json.dumps(brief), brief["id"]))
+        self.assertEqual(self.service.prepare_evidence_brief(self.project_id, gap["id"], {"expected_version": 1})["id"], brief["id"])
 
     def test_prepare_holds_write_lock_until_frozen_brief_is_inserted(self):
         gap = self.save()

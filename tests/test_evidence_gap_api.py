@@ -77,6 +77,14 @@ class EvidenceGapApiTests(unittest.TestCase):
         no_csrf = self.request("POST", self.endpoint(), None)
         self.assertEqual(no_csrf.status, 403)
 
+    def test_normal_worker_api_cannot_reserve_an_evidence_gap_brief_identity(self):
+        gap = self.post(self.endpoint(), self.payload()).json
+        response = self.post(f"/api/projects/{self.project['id']}/workers/briefs", {"target_url": HOME_INSURANCE_URL, "buyer_intent": "Unrelated task", "client_request_id": f"evidence-gap:{gap['id']}:v{gap['version']}"})
+        self.assertEqual(response.status, 400, response.json)
+        prepared = self.post(self.endpoint() + f"/{gap['id']}/brief", {"expected_version": gap['version']})
+        self.assertEqual(prepared.status, 200, prepared.json)
+        self.assertEqual(prepared.json['evidence_request']['id'], gap['id'])
+
     def test_private_source_and_unproven_engine_citation_are_not_imported(self):
         private = self.post(self.endpoint(), self.payload(sources=[{"source_url": "http://127.0.0.1/private", "supporting_quote": "local-only"}]))
         self.assertEqual(private.status, 400)
