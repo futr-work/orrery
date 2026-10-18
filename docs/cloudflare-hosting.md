@@ -19,6 +19,8 @@ checkpoint before returning success. API reads also checkpoint current state,
 and active jobs checkpoint at bounded 30-second intervals. Restore waits for any
 prior checkpoint write and refuses recovery if durable state is unconfirmed.
 Missing required state fails closed instead of silently creating a fresh account.
+Checkpoint writes are serialized and spaced at least 1.1 seconds apart to respect
+R2's limit for a single object key. Bursts can wait in that queue.
 
 An unexpected restart can interrupt an active crawl or research job. Recovery
 preserves captured evidence and marks interrupted work honestly; it does not
@@ -68,11 +70,17 @@ Install the internal token using Wrangler secret storage, never a tracked file.
 The configured Access audience must match the app for this exact hostname.
 Preview URLs are disabled. Do not switch accounts, clear required state, or copy
 a development database over the live R2 object during a routine redeploy.
+Worker upload success does not prove that all Durable Object instances already
+run the new code. Wait for hosted acceptance readbacks before declaring a change
+live; this account exhibited deferred code propagation during deployment.
 
 The initial migration used SQLite's backup API: six projects, eleven missions,
 fourteen site scans, eight growth cycles and two worker briefs. BirthVerse's
 438-page saved crawl retains the native analysis and readable HTML export.
 The cloud instance also has a BirthVerse project created for restart verification.
+The subsequent native cloud crawl (`scan_f31f424d7d464f4c`) completed all 438
+discovered pages in 620.7 seconds with zero fetch failures and three native review
+proposals. The earlier imported scan remains available independently.
 
 ## Verification evidence
 

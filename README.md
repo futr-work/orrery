@@ -11,8 +11,8 @@ Access using Walter's authorized email. The application, crawler and readable
 reports run in Walter's Cloudflare account. Saved history is restored from a
 private R2 checkpoint; the Mac and its localhost server are not required.
 
-The existing BirthVerse report is available at
-https://orrery.walterhudson462.workers.dev/api/site-scans/scan_2423f07871514197/export?format=html
+The fresh BirthVerse cloud scan report is available at
+https://orrery.walterhudson462.workers.dev/api/site-scans/scan_f31f424d7d464f4c/export?format=html
 behind the same login. See [Cloudflare hosting](docs/cloudflare-hosting.md) for
 deployment, persistence and operational limits.
 
