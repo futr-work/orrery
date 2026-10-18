@@ -523,6 +523,41 @@
           </div>
         </section>
 
+        <section id="evidence-gap-panel" class="growth-panel" aria-labelledby="evidence-gap-title">
+          <div class="section-head compact">
+            <div>
+              <h2 id="evidence-gap-title">Evidence gaps</h2>
+              <p>Record what a buyer needs to know and the sources available to support your claim.</p>
+            </div>
+            <button id="evidence-add-criterion" class="button button-secondary" type="button">Add buyer criterion</button>
+          </div>
+          <p class="help-text">Operator-reported evidence. Source relationships and group counts are declarations; semantic adequacy is unverified. Saving a source does not establish a search-engine citation.</p>
+          <div id="evidence-gap-error" class="inline-alert" role="alert" hidden></div>
+          <p id="evidence-gap-status" class="help-text" role="status" aria-live="polite" hidden></p>
+          <div id="evidence-gap-list" class="growth-list empty">No buyer criteria recorded yet. Add a criterion to document its evidence gap.</div>
+          <form id="evidence-gap-form" class="worker-card" hidden>
+            <h3 id="evidence-form-title">Add buyer criterion</h3>
+            <div class="worker-grid">
+              <label><span>Target URL</span><input id="evidence-target-url" name="target_url" type="url" required /></label>
+              <label><span>Buyer question</span><textarea id="evidence-buyer-intent" name="buyer_intent" rows="2" required></textarea></label>
+              <label><span>Buyer criterion</span><input id="evidence-criterion" name="criterion" type="text" required /></label>
+              <label><span>Claimed value / claim</span><textarea id="evidence-claim" name="claim" rows="2" required></textarea></label>
+              <label><span>Qualification (optional)</span><textarea id="evidence-qualification" name="qualification" rows="2"></textarea></label>
+              <label><span>Evidence type</span><select id="evidence-type" name="evidence_type"><option value="case_study">Case study</option><option value="capability">Capability</option><option value="comparison">Comparison</option><option value="award">Award</option><option value="research">Research</option></select></label>
+            </div>
+            <div>
+              <h4>Declared sources</h4>
+              <p class="help-text">You can save a gap without sources. Add exact quotes and disclose each source's relationship to the brand. Unknown is the default.</p>
+            </div>
+            <div id="evidence-sources" class="worker-stack"></div>
+            <div class="report-actions">
+              <button id="evidence-add-source" class="button button-secondary" type="button">Add source</button>
+              <button id="evidence-save" class="button button-primary" type="submit">Save criterion</button>
+              <button id="evidence-cancel" class="button button-secondary" type="button">Cancel</button>
+            </div>
+          </form>
+        </section>
+
         <section id="worker-handoff-panel" class="growth-panel worker-panel" aria-labelledby="worker-handoff-title">
           <div class="section-head compact">
             <div>

@@ -17,6 +17,10 @@
     projectId: null,
     data: null,
     workerData: null,
+    evidenceData: null,
+    evidenceDrafts: {},
+    evidenceEpoch: 0,
+    evidenceBusy: false,
     workerEdits: {},
     selectedOpportunityId: "",
     selectedCycleId: "",
@@ -230,6 +234,11 @@
     state.selectedWorkerBriefId = "";
     state.customOpportunity = null;
     state.workerData = null;
+    state.evidenceData = null;
+    state.evidenceEpoch += 1;
+    state.evidenceBusy = false;
+    if (els.evidenceForm) { els.evidenceForm.hidden = true; delete els.evidenceForm.dataset.projectId; }
+    setEvidenceMessage();
     sessionStorage.removeItem("orrery.growthDraft");
     if (els.sourceDomain) {
       els.sourceDomain.value = text(project && project.domain, "");
@@ -749,6 +758,183 @@
     }
   }
 
+
+  const evidenceFields = { target_url: "evidence-target-url", buyer_intent: "evidence-buyer-intent", criterion: "evidence-criterion", claim: "evidence-claim", qualification: "evidence-qualification", evidence_type: "evidence-type" };
+  const relationshipLabels = { owned: "Owned", controlled: "Controlled", customer_partner: "Customer / partner", sponsored: "Sponsored", independent_editorial: "Independent editorial (declared)", unknown: "Unknown" };
+
+  function setEvidenceMessage(message = "", error = false) {
+    if (els.evidenceError) { els.evidenceError.hidden = !error || !message; els.evidenceError.textContent = error ? message : ""; }
+    if (els.evidenceStatus) { els.evidenceStatus.hidden = error || !message; els.evidenceStatus.textContent = error ? "" : message; els.evidenceStatus.dataset.tone = "good"; }
+  }
+
+  function evidenceGaps() {
+    return state.evidenceData?.project_id === state.projectId ? (state.evidenceData.gaps || []).filter(gap => gap.project_id === state.projectId) : [];
+  }
+
+  function evidenceCurrent(projectId, epoch) {
+    return activeProject()?.id === projectId && state.projectId === projectId && state.evidenceEpoch === epoch;
+  }
+
+  function rememberEvidenceDraft() {
+    const draft = state.evidenceDrafts[state.projectId];
+    if (!draft || els.evidenceForm?.hidden || els.evidenceForm?.dataset.projectId !== state.projectId) return null;
+    for (const [key, id] of Object.entries(evidenceFields)) draft[key] = field(`#${id}`)?.value || "";
+    draft.sources = Array.from(els.evidenceSources.querySelectorAll("[data-evidence-source]")).map(card => Object.fromEntries(Array.from(card.querySelectorAll("[data-source-field]")).map(input => [input.dataset.sourceField, input.value])));
+    return draft;
+  }
+
+  function evidenceSelect(options, value, attrs = {}) {
+    return el("select", attrs, Object.entries(options).map(([key, label]) => el("option", { value: key, text: label, selected: key === value })));
+  }
+
+  function renderEvidenceSources(draft) {
+    els.evidenceSources.replaceChildren(...draft.sources.map((source, index) => {
+      const control = (label, key, type = "text") => el("label", {}, [el("span", { text: label }), el(type === "textarea" ? "textarea" : "input", { "data-source-field": key, type: type === "textarea" ? null : type, value: type === "textarea" ? null : text(source[key]), rows: type === "textarea" ? "3" : null, required: ["source_url", "supporting_quote"].includes(key), "aria-label": `Source ${index + 1} ${label}` }, type === "textarea" ? text(source[key]) : [])]);
+      return el("div", { class: "evidence-source", "data-evidence-source": index }, [
+        el("div", { class: "evidence-source-head" }, [el("h4", { text: `Source ${index + 1}` }), el("button", { type: "button", class: "button button-secondary", "data-remove-source": index, text: "Remove source", "aria-label": `Remove source ${index + 1}`, onClick: () => { const current = rememberEvidenceDraft(); if (!current || state.evidenceBusy) return; current.sources.splice(index, 1); renderEvidenceSources(current); } })]),
+        control("Source URL", "source_url", "url"), control("Exact supporting quote", "supporting_quote", "textarea"),
+        el("div", { class: "worker-grid" }, [
+          el("label", {}, [el("span", { text: "Source relationship" }), evidenceSelect(relationshipLabels, source.relationship || "unknown", { "data-source-field": "relationship", "aria-label": `Source ${index + 1} relationship` })]),
+          el("label", {}, [el("span", { text: "Support stance" }), evidenceSelect({ unknown: "Unknown", support: "Supports claim", contradict: "Contradicts claim" }, source.stance || "unknown", { "data-source-field": "stance", "aria-label": `Source ${index + 1} support stance` })]),
+        ]),
+        el("details", { class: "scan-details" }, [el("summary", { text: "Optional source disclosures" }), el("div", { class: "worker-stack" }, [control("Publisher group", "publisher_group"), control("Origin group", "origin_group"), control("Source date (ISO date or datetime)", "date")])]),
+      ]);
+    }));
+    field("#evidence-add-source").disabled = draft.sources.length >= 10 || state.evidenceBusy;
+  }
+
+  function openEvidenceForm(gap = null) {
+    const project = activeProject();
+    if (!project || state.evidenceBusy) return;
+    let draft = gap ? { ...gap, request_id: state.clientRequestId(), requestPayload: "", sources: (gap.sources || []).map(source => ({ ...source })) } : state.evidenceDrafts[project.id];
+    if (!draft) {
+      const brief = selectedWorkerBrief();
+      const opportunity = state.selectedOpportunityId ? selectedOpportunity() : null;
+      draft = { target_url: opportunity?.page_url || opportunity?.url || brief?.target_url || "", buyer_intent: opportunity?.buyer_intent || brief?.buyer_intent || "", criterion: "", claim: "", qualification: "", evidence_type: "case_study", sources: [], request_id: state.clientRequestId() };
+    }
+    state.evidenceDrafts[project.id] = draft;
+    els.evidenceForm.dataset.projectId = project.id;
+    els.evidenceForm.hidden = false;
+    field("#evidence-form-title").textContent = draft.id ? `Edit buyer criterion · revision ${draft.version}` : "Add buyer criterion";
+    for (const [key, id] of Object.entries(evidenceFields)) field(`#${id}`).value = text(draft[key]);
+    renderEvidenceSources(draft);
+    setEvidenceMessage();
+    field("#evidence-criterion")?.focus({ preventScroll: true });
+  }
+
+  function renderEvidenceGaps() {
+    if (!els.evidenceList) return;
+    const project = activeProject();
+    field("#evidence-add-criterion").disabled = !project || state.evidenceBusy;
+    const gaps = evidenceGaps();
+    if (!gaps.length) {
+      els.evidenceList.className = "growth-list empty";
+      els.evidenceList.textContent = !project ? "Choose a saved brand to record evidence gaps." : state.evidenceData?.error ? `Evidence gaps unavailable: ${state.evidenceData.error}` : "No buyer criteria recorded yet. Add a criterion to document its evidence gap.";
+    } else {
+      els.evidenceList.className = "evidence-table-wrap";
+      const cell = children => el("td", {}, children);
+      const table = el("table", { class: "evidence-table" }, [
+        el("thead", {}, el("tr", {}, ["Buyer criterion", "Brand claim", "Evidence", "Source relationship", "Next action"].map(label => el("th", { scope: "col", text: label })))),
+        el("tbody", {}, gaps.map(gap => el("tr", { "data-evidence-gap": gap.id }, [
+          cell([el("strong", { text: gap.criterion }), el("p", { text: gap.buyer_intent }), sourceLink(gap.target_url, "Target page")]),
+          cell([el("p", { text: gap.claim }), gap.qualification ? el("p", { class: "help-text", text: gap.qualification }) : null]),
+          cell([el("p", { text: plainLabel(gap.evidence_type) }), el("p", { text: `${(gap.sources || []).length} declared sources · semantic adequacy unverified` }), el("p", { class: "help-text", text: `${gap.metrics?.distinct_declared_groups ?? "Unknown"} declared groups · ${gap.metrics?.independent_editorial_groups ?? "Unknown"} declared independent editorial groups` })]),
+          cell((gap.sources || []).length ? (gap.sources || []).map(source => el("p", {}, [sourceLink(source.source_url, relationshipLabels[source.relationship] || "Unknown"), ` · ${plainLabel(source.stance || "unknown")}`])) : el("p", { text: "No sources declared" })),
+          cell([el("p", { text: gap.recommendation?.why || "Document proof needed for this criterion." }), el("p", { class: "help-text", text: `${gap.recommendation?.publisher_type || "Publisher undecided"} · ${gap.recommendation?.format || "Format undecided"}` }), el("div", { class: "report-actions" }, [
+            el("button", { type: "button", class: "button button-secondary", "data-edit-gap": gap.id, disabled: state.evidenceBusy, text: "Edit", onClick: () => openEvidenceForm(gap) }),
+            el("button", { type: "button", class: "button button-secondary", "data-brief-gap": gap.id, disabled: state.evidenceBusy, text: "Create evidence brief", onClick: () => createEvidenceBrief(gap) }),
+          ])]),
+        ]))),
+      ]);
+      els.evidenceList.replaceChildren(table);
+    }
+    if (!project) { els.evidenceForm.hidden = true; return; }
+    if (els.evidenceForm.dataset.projectId !== project.id) {
+      els.evidenceForm.hidden = true;
+      if (state.evidenceDrafts[project.id]) openEvidenceForm();
+    }
+    els.evidenceForm.querySelectorAll("input, textarea, select, button").forEach(input => { input.disabled = state.evidenceBusy || (input.id === "evidence-add-source" && (state.evidenceDrafts[project.id]?.sources.length || 0) >= 10); });
+  }
+
+  async function saveEvidenceGap(event) {
+    event.preventDefault();
+    const project = activeProject();
+    const draft = rememberEvidenceDraft();
+    if (!project || !draft || state.evidenceBusy) return;
+    const epoch = state.evidenceEpoch;
+    const body = Object.fromEntries(Object.keys(evidenceFields).map(key => [key, draft[key]]));
+    body.sources = draft.sources.map(source => Object.fromEntries(Object.entries(source).filter(([, value]) => value !== "")));
+    if (draft.id) { body.id = draft.id; body.expected_version = draft.version; }
+    const fingerprint = JSON.stringify(body);
+    if (!draft.request_id || (draft.requestPayload && draft.requestPayload !== fingerprint)) draft.request_id = state.clientRequestId();
+    draft.requestPayload = fingerprint;
+    body.request_id = draft.request_id;
+    state.evidenceBusy = true;
+    setEvidenceMessage();
+    renderEvidenceGaps();
+    try {
+      const result = await api(workerEndpoint(project, "/evidence-gaps"), { method: "POST", body });
+      if (!evidenceCurrent(project.id, epoch)) return;
+      const gap = result.gap || result;
+      if (gap.project_id !== project.id) throw new Error("The saved criterion did not match this brand.");
+      state.evidenceData = { ...(state.evidenceData || {}), project_id: project.id, gaps: [gap, ...evidenceGaps().filter(item => item.id !== gap.id)] };
+      delete state.evidenceDrafts[project.id];
+      els.evidenceForm.hidden = true;
+      setEvidenceMessage("Buyer criterion saved as operator-reported evidence. Semantic adequacy remains unverified.");
+    } catch (error) {
+      if (evidenceCurrent(project.id, epoch)) setEvidenceMessage(error.message, true);
+    } finally {
+      if (evidenceCurrent(project.id, epoch)) { state.evidenceBusy = false; renderEvidenceGaps(); }
+    }
+  }
+
+  async function createEvidenceBrief(gap) {
+    const project = activeProject();
+    if (!project || gap.project_id !== project.id || state.evidenceBusy) return;
+    const epoch = state.evidenceEpoch;
+    state.evidenceBusy = true;
+    setEvidenceMessage();
+    renderEvidenceGaps();
+    try {
+      const result = await api(workerEndpoint(project, `/evidence-gaps/${encodeURIComponent(gap.id)}/brief`), { method: "POST", body: { expected_version: gap.version } });
+      if (!evidenceCurrent(project.id, epoch)) return;
+      const brief = result.brief || result;
+      if (brief.project_id !== project.id) throw new Error("The evidence brief did not match this brand.");
+      await loadGrowth({ force: true });
+      if (!evidenceCurrent(project.id, epoch)) return;
+      replaceWorkerBrief(brief);
+      els.workerPanel?.scrollIntoView({ behavior: "smooth", block: "start" });
+      els.workerBriefSelect?.focus({ preventScroll: true });
+      setEvidenceMessage("Evidence request opened in Worker handoff. Review the frozen proof request and limitations before drafting.");
+    } catch (error) {
+      if (evidenceCurrent(project.id, epoch)) setEvidenceMessage(error.message, true);
+    } finally {
+      if (evidenceCurrent(project.id, epoch)) { state.evidenceBusy = false; renderEvidenceGaps(); }
+    }
+  }
+
+  function renderEvidenceRequest(brief) {
+    const request = brief.evidence_request;
+    if (!request) return null;
+    const recommendation = request.recommendation || request;
+    const describe = value => Array.isArray(value) ? value.join(" · ") : typeof value === "object" && value ? JSON.stringify(value) : text(value);
+    return el("section", { class: "worker-card", id: "worker-evidence-request", "aria-label": "Frozen evidence request" }, [
+      el("h4", { text: "Frozen evidence request" }),
+      el("p", { text: `Buyer criterion: ${text(request.criterion, "Review saved criterion")} · revision ${text(request.version, "unknown")}` }),
+      el("p", { text: `Brand claim: ${text(request.claim, "No claim recorded")}` }),
+      request.qualification ? el("p", { class: "help-text", text: request.qualification }) : null,
+      el("p", { text: `Recommended publisher: ${describe(recommendation.publisher_type) || "Undecided"} · Format: ${describe(recommendation.format) || "Undecided"}` }),
+      el("p", { text: `Proof needed: ${describe(recommendation.evidence_needed) || "Review the saved buyer criterion and declared sources."}` }),
+      el("p", { text: `Acceptance criteria: ${describe(recommendation.acceptance_criteria) || "Human review required."}` }),
+      describe(request.limitations) ? el("p", { class: "help-text", text: describe(request.limitations) }) : null,
+      el("p", { class: "help-text", text: "Operator-reported sources and group counts. Semantic adequacy is unverified; this request does not establish a search-engine citation or a measured outcome." }),
+      el("details", { class: "scan-details" }, [el("summary", { text: "Frozen declared sources" }),
+        ...(request.sources || []).map(source => el("div", { class: "citation-row" }, [sourceLink(source.source_url), el("p", { text: `${relationshipLabels[source.relationship] || "Unknown"} · ${plainLabel(source.stance || "unknown")}` }), el("blockquote", { text: source.supporting_quote })])),
+        !(request.sources || []).length ? el("p", { text: "No sources were declared for this revision." }) : null,
+      ]),
+    ]);
+  }
+
   function workerBriefs() {
     return (state.workerData && state.workerData.briefs) || [];
   }
@@ -945,6 +1131,7 @@
         ]),
         el("a", { class: "button button-secondary", href: workerEndpoint(project, `/briefs/${encodeURIComponent(brief.id)}`), text: "Brief JSON" }),
       ]),
+      renderEvidenceRequest(brief),
       !isCurrent ? el("div", { class: "inline-alert" }, [
         el("p", { text: `Evidence ${text(brief.applicability?.status, "legacy")}: ${(brief.applicability?.reasons || ["Recapture source evidence before advancing this brief."]).join("; ")}` }),
         el("button", { id: "worker-recapture", class: "button button-secondary", type: "button", text: "Recapture page evidence", onClick: recaptureWorkerBrief }),
@@ -1049,13 +1236,15 @@
     const requestId = ++state.requestId;
     setStatus("Loading Improve pages data…");
     try {
-      const [data, workerData] = await Promise.all([
+      const [data, workerData, evidenceData] = await Promise.all([
         api(`/api/projects/${encodeURIComponent(project.id)}/growth`),
         api(`/api/projects/${encodeURIComponent(project.id)}/workers`),
+        api(workerEndpoint(project, "/evidence-gaps")),
       ]);
       if (requestId !== state.requestId || state.projectId !== project.id) return null;
       state.data = data || { imports: [], opportunities: [], cycles: [], limits: {} };
       state.workerData = workerData || { facts: [], briefs: [], topic_decisions: [], limits: {} };
+      state.evidenceData = evidenceData?.project_id === project.id ? evidenceData : { project_id: project.id, gaps: [], limits: {}, error: "Evidence gaps response did not match this brand." };
       setStatus("", "neutral");
       renderAll();
       return state.data;
@@ -1063,6 +1252,7 @@
       if (requestId === state.requestId && state.projectId === project.id) {
         state.data = { imports: [], opportunities: [], cycles: [], limits: {}, error: error.message };
         state.workerData = { facts: [], briefs: [], topic_decisions: [], limits: {}, error: error.message };
+        state.evidenceData = { project_id: project.id, gaps: [], limits: {}, error: error.message };
         setStatus("Improve pages data unavailable: " + error.message, "bad");
         renderAll();
       }
@@ -1077,6 +1267,7 @@
     renderLimits();
     renderImports();
     renderOpportunities();
+    renderEvidenceGaps();
     renderWorkerHandoff();
     renderCycles();
     renderActiveImprovement();
@@ -1553,6 +1744,12 @@
       draftButton: field("#growth-draft-button"),
       cycleList: field("#growth-cycle-list"),
       cyclePanel: field("#growth-cycle-panel"),
+      evidencePanel: field("#evidence-gap-panel"),
+      evidenceForm: field("#evidence-gap-form"),
+      evidenceList: field("#evidence-gap-list"),
+      evidenceSources: field("#evidence-sources"),
+      evidenceError: field("#evidence-gap-error"),
+      evidenceStatus: field("#evidence-gap-status"),
       workerPanel: field("#worker-handoff-panel"),
       workerFactForm: field("#worker-fact-form"),
       workerFactClaim: field("#worker-fact-claim"),
@@ -1575,6 +1772,23 @@
     });
     els.importForm?.addEventListener("submit", handleImport);
     els.draftForm?.addEventListener("submit", prepareDraft);
+    field("#evidence-add-criterion")?.addEventListener("click", () => openEvidenceForm());
+    field("#evidence-cancel")?.addEventListener("click", () => {
+      if (state.evidenceBusy) return;
+      delete state.evidenceDrafts[state.projectId];
+      els.evidenceForm.hidden = true;
+      setEvidenceMessage();
+    });
+    els.evidenceForm?.addEventListener("submit", saveEvidenceGap);
+    els.evidenceForm?.addEventListener("input", rememberEvidenceDraft);
+    els.evidenceForm?.addEventListener("change", rememberEvidenceDraft);
+    field("#evidence-add-source")?.addEventListener("click", () => {
+      const draft = rememberEvidenceDraft();
+      if (!draft || draft.sources.length >= 10 || state.evidenceBusy) return;
+      draft.sources.push({ source_url: "", supporting_quote: "", relationship: "unknown", stance: "unknown" });
+      renderEvidenceSources(draft);
+      els.evidenceSources.lastElementChild?.querySelector("input")?.focus();
+    });
     els.workerFactForm?.addEventListener("submit", saveWorkerFact);
     els.workerBriefForm?.addEventListener("submit", createWorkerBrief);
     els.workerBriefPanel?.addEventListener("input", rememberWorkerEdit);

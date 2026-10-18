@@ -1752,3 +1752,18 @@ dialog::backdrop {
 .adequacy-option { display: flex; align-items: flex-start; gap: 10px; margin: 10px 0; }
 .adequacy-option input { flex: 0 0 20px; width: 20px; min-height: 20px; height: 20px; padding: 0; margin-top: 2px; }
 #growth-active-improvement { overflow-wrap: anywhere; }
+
+/* Evidence gaps use the Improve pages panel and form tokens. */
+#evidence-gap-form[hidden] { display: none; }
+.evidence-table-wrap { overflow-x: auto; }
+.evidence-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; }
+.evidence-table th, .evidence-table td { padding: 12px 10px; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; min-width: 140px; }
+.evidence-table th { color: var(--secondary); font-weight: 600; }
+.evidence-table td:first-child { padding-left: 0; }
+.evidence-table td p { margin: 6px 0; }
+.evidence-table .report-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.evidence-source { padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); }
+.evidence-source > * + * { margin-top: 12px; }
+.evidence-source-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+#evidence-gap-status[data-tone="good"] { color: var(--success); }
+#evidence-gap-status[data-tone="bad"] { color: var(--danger); }
