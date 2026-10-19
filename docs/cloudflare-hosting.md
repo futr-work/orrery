@@ -70,6 +70,29 @@ behavior by default. No external posting worker was activated by this deployment
 
 ## Deploy
 
+For interface-only changes, use the Worker/R2 publisher after pinning `UI_VERSION`:
+
+```sh
+bin/aw run orrery -- python3 scripts/deploy_cloudflare_ui.py --cf-cli /Users/admin/orca/workspaces/agent-workspace/operator-live/bin/cf --dry-run
+bin/aw run orrery -- python3 scripts/deploy_cloudflare_ui.py --cf-cli /Users/admin/orca/workspaces/agent-workspace/operator-live/bin/cf
+```
+
+It stages the four public files under the private `ui/<version>/` R2 prefix,
+then atomically activates a Worker version with that prefix. Access verification
+precedes asset lookup. Native API/report requests retain the existing container
+route, and bootstrap reports the delivered interface version. Missing interface
+objects fail closed; no database object is served as an asset.
+
+The UI publisher omits container provisioning and preserves the existing
+`containers: [{"class_name":"OrreryContainer"}]` Worker upload metadata through
+Wrangler's metadata pass-through. This is compatible with the installed 4.77
+CLI but is an experimental Wrangler field; revalidate it on a CLI upgrade.
+It cannot initialize a new container deployment. A completed upload must still
+pass hosted API and report checks. The October 19 interface release passed
+these checks with the original container image and all sixteen scans retained.
+
+Full runtime or container-image changes still use the normal deployment below.
+
 Use the canonical operator root and Walter's brokered credentials:
 
 ```sh
