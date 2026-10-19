@@ -1,5 +1,14 @@
 # Cloudflare hosting
 
+## Finding a saved report
+
+Open **Saved reports → Website reports**. Every finished scan has a **Read report**
+link that opens its native HTML report directly, plus **View findings** to open
+the recorded results and focus the recommendations. Cards show captured page
+counts and retain partial/failed status. Opening these records runs no crawl or
+model request. **AI answer research** is separate saved history; its empty state
+does not mean that website findings are absent.
+
 Orrery runs at https://orrery.walterhudson462.workers.dev in Walter's account
 (`8d72c542df9a473124b81ca5cb2c1369`). This deployment hosts Orrery and its reports.
 It does not migrate or publish the websites being scanned.
