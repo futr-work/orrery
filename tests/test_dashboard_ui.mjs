@@ -199,7 +199,7 @@ function loadApp(fetchImpl) {
   };
   context.globalThis = context;
   const expose = `\nglobalThis.__app = {\n    state, els, api,\n    showWorkspace: typeof showWorkspace === "undefined" ? undefined : showWorkspace,\n    handleScanSubmit: typeof handleScanSubmit === "undefined" ? undefined : handleScanSubmit,\n    handleMissionSubmit: typeof handleMissionSubmit === "undefined" ? undefined : handleMissionSubmit,\n    useScanQuestion: typeof useScanQuestion === "undefined" ? undefined : useScanQuestion,\n    loadScan: typeof loadScan === "undefined" ? undefined : loadScan,\n    loadMission: typeof loadMission === "undefined" ? undefined : loadMission,\n    renderScanResult: typeof renderScanResult === "undefined" ? undefined : renderScanResult,\n    renderMission: typeof renderMission === "undefined" ? undefined : renderMission,\n    renderSources: typeof renderSources === "undefined" ? undefined : renderSources,\n    renderProjects: typeof renderProjects === "undefined" ? undefined : renderProjects,\n    setActiveProject: typeof setActiveProject === "undefined" ? undefined : setActiveProject,\n    renderCapabilities: typeof renderCapabilities === "undefined" ? undefined : renderCapabilities,\n    renderScanFinding: typeof renderScanFinding === "undefined" ? undefined : renderScanFinding,\n    inspectAnswer: typeof inspectAnswer === "undefined" ? undefined : inspectAnswer,\n    inspectSource: typeof inspectSource === "undefined" ? undefined : inspectSource,\n    inspectFinding: typeof inspectFinding === "undefined" ? undefined : inspectFinding,\n    preparePassageTest: typeof preparePassageTest === "undefined" ? undefined : preparePassageTest,\n    applyCrawlModeDefaults: typeof applyCrawlModeDefaults === "undefined" ? undefined : applyCrawlModeDefaults,\n    loadRecommendationsForActiveProject: typeof loadRecommendationsForActiveProject === "undefined" ? undefined : loadRecommendationsForActiveProject,\n    renderRecommendations: typeof renderRecommendations === "undefined" ? undefined : renderRecommendations,\n    selectRecommendation: typeof selectRecommendation === "undefined" ? undefined : selectRecommendation,\n    sampleQuestion: typeof sampleQuestion === "undefined" ? undefined : sampleQuestion,\n    bindEvents: typeof bindEvents === "undefined" ? undefined : bindEvents\n  };\n`;
-  vm.runInNewContext(appSource.replace(/\ninit\(\);\s*$/, expose), context, { filename: "public/app.js" });
+  vm.runInNewContext(appSource.replace(/\ninit\(\);\s*$/, expose + "\nglobalThis.__app.renderScanHistory = renderScanHistory; globalThis.__app.renderMissionList = renderMissionList;"), context, { filename: "public/app.js" });
   context.__app.state.csrfToken = "csrf-test";
   context.__app.document = document;
   return context.__app;
@@ -429,10 +429,64 @@ await test("opening cached scan navigates to Website via GET only", async () => 
   });
   requireFunction(app, "showWorkspace");
 
-  await app.loadScan("scan_saved");
+  let scrolled = false;
+  app.els.scanResult.scrollIntoView = () => { scrolled = true; };
+  await app.loadScan("scan_saved", { showView: true });
 
   assert.deepEqual(currentCalls(calls), ["GET /api/site-scans/scan_saved"]);
   assert.equal(app.document.querySelector("#view-website").hidden, false);
+  assert.equal(app.document.activeElement, app.els.scanResult);
+  assert.equal(app.els.scanResult.getAttribute("tabindex"), "-1");
+  assert.equal(scrolled, true);
+});
+
+await test("saved report cards expose captured pages and a direct internal human report", () => {
+  const app = loadApp(() => { throw new Error("Rendering history must not start requests"); });
+  app.state.scans = [{ id: "saved/id", url: "https://birthverse.example/", status: "completed", crawl_mode: "full", coverage: { complete: true, checked: 438, remaining: 0 }, pages: [], created_at: "2026-10-19T17:31:00Z" }];
+  app.renderScanHistory();
+  assert.match(app.els.scanHistory.allText(), /438 pages checked/);
+  assert.match(app.els.scanHistory.allText(), /View findings/);
+  assert.match(app.els.scanHistory.allText(), /Read report/);
+  const link = descendants(app.els.scanHistory).find(node => node.tag === "a");
+  assert.equal(link.href, "/api/site-scans/saved%2Fid/export?format=html");
+  assert.equal(link.getAttribute("target"), "_blank");
+  assert.match(link.getAttribute("rel"), /noreferrer/);
+  assert.ok(!link.href.includes("birthverse.example"), "Read report must not navigate to the scanned website");
+});
+
+await test("active saved scans offer progress without presenting a finished report", () => {
+  const app = loadApp(() => { throw new Error("Rendering must not make requests"); });
+  app.state.scans = [{ id: "running", url: "https://example.com/", status: "running", pages: [], progress: { pages_scanned: 8 } }];
+  app.renderScanHistory();
+  assert.match(app.els.scanHistory.allText(), /View progress/);
+  assert.equal(descendants(app.els.scanHistory).filter(node => node.tag === "a").length, 0);
+});
+
+await test("failed saved report opening shows a visible error and leaves the card usable", async () => {
+  const calls = [];
+  const app = loadApp(async (url, options = {}) => {
+    calls.push({ url, method: options.method || "GET" });
+    return jsonResponse({ error: "Report is temporarily unavailable" }, false, 503);
+  });
+  app.state.scans = [{ id: "saved", url: "https://example.com/", status: "completed", pages: [] }];
+  app.renderScanHistory();
+  const button = descendants(app.els.scanHistory).find(node => node.tag === "button");
+  await button.events.click({ currentTarget: button });
+  assert.deepEqual(currentCalls(calls), ["GET /api/site-scans/saved"]);
+  assert.match(app.els.toast.textContent, /Could not open the saved scan: Report is temporarily unavailable/);
+  assert.equal(button.disabled, false);
+  assert.equal(button.getAttribute("aria-busy"), null);
+  assert.equal(app.state.activeScan, null);
+});
+
+await test("empty AI research explains that website reports remain available", () => {
+  const app = loadApp(() => { throw new Error("No automatic research"); });
+  app.state.projects = [{ id: "birthverse", name: "BirthVerse", brand: "BirthVerse" }];
+  app.state.activeProjectId = "birthverse";
+  app.renderMissionList();
+  assert.match(app.els.missionList.allText(), /No AI answer research saved for BirthVerse/);
+  assert.match(app.els.missionList.allText(), /website.*reports.*above/i);
+  assert.doesNotMatch(app.els.missionList.allText(), /No missions/);
 });
 
 await test("saved scan report shows native analysis scope and readable export", () => {

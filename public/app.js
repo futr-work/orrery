@@ -628,14 +628,14 @@ function renderMissionList() {
   els.missionList.replaceChildren();
   if (!project) {
     els.missionList.className = "list-stack empty";
-    els.missionList.textContent = "Select a project to view missions.";
+    els.missionList.textContent = "Select a brand to view saved AI answer research.";
     return;
   }
 
   const missions = state.missionsByProject.get(project.id) || [];
   if (!missions.length) {
     els.missionList.className = "list-stack empty";
-    els.missionList.textContent = "No missions saved for this project.";
+    els.missionList.textContent = `No AI answer research saved for ${text(project.brand || project.name, "this brand")} yet. Your website scan findings and reports are available above.`;
     return;
   }
 
@@ -1749,14 +1749,32 @@ function renderScanHistory() {
   els.scanHistory.className = "list-stack";
   for (const scan of state.scans) {
     const selected = state.activeScan && state.activeScan.id === scan.id;
-    els.scanHistory.append(el("button", {
+    const active = ACTIVE_STATUSES.has(scan.status);
+    const checked = coverageCount(scan, "checked", scan.progress?.pages_scanned ?? scan.pages?.length ?? 0);
+    const date = formatDate(scan.updated_at || scan.created_at);
+    const button = el("button", {
       class: `list-item ${selected ? "selected" : ""}`,
       type: "button",
-      onClick: () => loadScan(scan.id, { showView: true }),
+      dataset: { scanId: scan.id },
+      onClick: async (event) => {
+        const current = event.currentTarget;
+        current.disabled = true;
+        current.setAttribute("aria-busy", "true");
+        try { await loadScan(scan.id, { showView: true }); }
+        catch (error) { toast(`Could not open the saved scan: ${error.message}`, "bad"); }
+        finally { current.disabled = false; current.removeAttribute("aria-busy"); }
+      },
     }, [
       el("span", { class: "item-title", text: text(scan.url, "unknown URL") }),
-      el("span", { class: "item-meta", text: `${text(scan.collection_mode, "public-html")} | ${formatDate(scan.updated_at || scan.created_at)}` }),
+      el("span", { class: "item-meta", text: `${checked} pages checked · ${date}` }),
       el("span", { class: `mini-pill ${statusClass(scan.status)}`, text: scanStatusLabel(scan) }),
+      el("span", { class: "saved-scan-open", text: active ? "View progress →" : "View findings →" }),
+    ]);
+    els.scanHistory.append(el("article", { class: `saved-scan-card${selected ? " selected" : ""}` }, [
+      button,
+      !active ? el("div", { class: "saved-scan-actions" }, [
+        el("a", { class: "button button-primary", href: `/api/site-scans/${encodeURIComponent(scan.id)}/export?format=html`, target: "_blank", rel: "noopener noreferrer", text: "Read report", "aria-label": `Read report for ${text(scan.url, "website")} saved ${date}` }),
+      ]) : null,
     ]));
   }
 }
@@ -2156,7 +2174,12 @@ async function loadScan(scanId, options = {}) {
   upsertScan(scan);
   renderScan();
   startScanPollingIfNeeded();
-  if (options.showView) showWorkspace("website");
+  if (options.showView) {
+    showWorkspace("website");
+    els.scanResult.setAttribute("tabindex", "-1");
+    els.scanResult.focus({ preventScroll: true });
+    els.scanResult.scrollIntoView({ behavior: motionBehavior(), block: "start" });
+  }
 }
 
 function upsertScan(scan) {

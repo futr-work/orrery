@@ -101,6 +101,34 @@ try {
   assert.equal(saved.recommendations.actions.length, 3, "native proposals reach the prioritized recommendation list");
 
   await page.goto(origin, { waitUntil: "domcontentloaded" });
+  await id("nav-reports").click();
+  const savedCard = page.locator(`.saved-scan-card:has(button[data-scan-id="${before.complete_id}"])`);
+  await savedCard.waitFor({ state: "visible" });
+  assert.match(await savedCard.innerText(), /17 pages checked/);
+  assert.match(await savedCard.innerText(), /View findings/);
+  assert.match(await id("mission-list").innerText(), /No AI answer research saved.*website scan findings and reports are available above/s);
+  const directReport = savedCard.getByRole("link", { name: /^Read report for/ });
+  assert.equal(await directReport.getAttribute("href"), `${scanUrl}/export?format=html`);
+  const directPopup = context.waitForEvent("page");
+  await directReport.click();
+  report = await directPopup;
+  await report.waitForLoadState("domcontentloaded");
+  assert.equal(report.url(), origin + scanUrl + "/export?format=html");
+  assert.match(await report.locator("body").innerText(), /What Orrery checked/);
+  await report.close(); report = undefined;
+  checks.push("Saved reports exposes a direct native HTML report and explains empty AI research without requiring a scan click");
+  for (const width of [1280, 390, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    await noClipping(page, `Saved reports ${width}px`);
+    await directReport.scrollIntoViewIfNeeded();
+    assert.equal(await directReport.isVisible(), true);
+    await page.screenshot({ path: path.join(artifacts, `saved-reports-${width}.png`), fullPage: false });
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await savedCard.locator("button").click();
+  await waitFor(async () => await page.evaluate(() => document.activeElement?.id === "scan-result" && Math.abs(document.querySelector("#scan-result").getBoundingClientRect().top - 20) < 5), "saved findings receive focus and scroll into view");
+  assert.equal(await id("view-website").isVisible(), true);
+  checks.push("View findings opens the recorded scan and puts keyboard focus and viewport on results, without new work");
   await id("nav-website").click();
   await page.locator(".scan-analysis-depth").waitFor({ state: "visible" });
   await id("load-scan-history").click();
