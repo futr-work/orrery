@@ -497,6 +497,27 @@ test('Access JWT verifies the native RS256 signature and expected issuer and aud
   assert.equal(delegated, true);
 });
 
+test('edge UI objects require a verified Access signature and do not wake the container', async () => {
+  const signed = await accessRequest();
+  let reads = 0;
+  const env = { ...accessEnv, UI_VERSION: '0123456789abcdef', UI_ASSETS_PREFIX: 'ui/0123456789abcdef', ORRERY_STATE: {
+    get: async key => { reads++; assert.equal(key, 'ui/0123456789abcdef/index.html'); return { size: 26, text: async () => '__ORRERY_UI_VERSION__' }; },
+  }, ORRERY_CONTAINER: { idFromName() { throw new Error('Static UI cannot wake the container'); } } };
+  assert.equal((await handleWorkerRequest(signed, env, authDependencies)).status, 200);
+  assert.equal(reads, 1);
+  assert.equal((await handleWorkerRequest(new Request(origin + '/'), env, authDependencies)).status, 401);
+  assert.equal(reads, 1);
+});
+
+test('edge UI bootstrap preserves native project and CSRF data while reporting the delivered UI version', async () => {
+  const signed = await accessRequest();
+  const env = { ...accessEnv, UI_VERSION: '0123456789abcdef', UI_ASSETS_PREFIX: 'ui/0123456789abcdef', ORRERY_CONTAINER: {
+    idFromName: () => 'singleton', get: () => ({ fetch: async () => Response.json({ ui_version: 'old-container-ui', csrf_token: 'native-csrf', projects: [{ id: 'existing-project' }], capabilities: { hosting: 'cloudflare' } }) }),
+  } };
+  const response = await handleWorkerRequest(new Request(origin + '/api/bootstrap', { headers: signed.headers }), env, authDependencies);
+  assert.deepEqual(await response.json(), { ui_version: env.UI_VERSION, csrf_token: 'native-csrf', projects: [{ id: 'existing-project' }], capabilities: { hosting: 'cloudflare' } });
+});
+
 test('authenticated UI version polling stays at the edge and still requires Access', async () => {
   const signed = await accessRequest();
   const request = new Request(`${origin}/api/ui-version`, { headers: signed.headers });

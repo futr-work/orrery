@@ -1,3 +1,5 @@
+import { serveUI } from './ui.mjs';
+
 // Platform-independent controller; platform bindings are injected for Node tests.
 const STATE_KEY = 'state/orrery.sqlite3';
 const MAX_DATABASE_BYTES = 64 * 1024 * 1024;
@@ -158,8 +160,16 @@ export async function handleWorkerRequest(request, env, dependencies = {}) {
   if (request.method === 'GET' && new URL(request.url).pathname === '/api/ui-version' && env.UI_VERSION) {
     return json({ version: env.UI_VERSION });
   }
+  const ui = await serveUI(request, env);
+  if (ui) return ui;
   const id = env.ORRERY_CONTAINER.idFromName('orrery-singleton');
-  return env.ORRERY_CONTAINER.get(id).fetch(request);
+  const response = await env.ORRERY_CONTAINER.get(id).fetch(request);
+  if (env.UI_ASSETS_PREFIX && request.method === 'GET' && new URL(request.url).pathname === '/api/bootstrap' && response.ok) {
+    const headers = new Headers(response.headers);
+    headers.delete('Content-Length'); headers.delete('Content-Encoding');
+    return Response.json({ ...await response.json(), ui_version: env.UI_VERSION }, { status: response.status, headers });
+  }
+  return response;
 }
 
 async function secretMatches(actual, expected, cryptoImpl) {
