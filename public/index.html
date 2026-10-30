@@ -490,6 +490,68 @@
           </details>
         </section>
 
+        <details id="discovery-details" class="growth-panel discovery-panel">
+          <summary>Discover growth opportunities</summary>
+          <p class="help-text">Find relevant places where customers can discover your brand. Review evidence before preparing a manual submission handoff.</p>
+          <p id="discovery-status" class="help-text" role="status" aria-live="polite"></p>
+          <div id="discovery-error" class="inline-alert" role="alert" hidden></div>
+          <form id="discovery-query-form" class="discovery-form">
+            <h3>1. Find relevant prospects</h3>
+            <div class="discovery-grid">
+              <label for="discovery-topic"><span>Product or customer topic</span><input id="discovery-topic" maxlength="160" placeholder="Home insurance comparison" required /></label>
+              <label for="discovery-market"><span>Market or audience (optional)</span><input id="discovery-market" maxlength="100" placeholder="United States homeowners" /></label>
+            </div>
+            <button class="button button-secondary" type="submit">Build search queries</button>
+            <p class="help-text">Creates search links for you to open. It does not run searches or promise backlinks or rankings.</p>
+          </form>
+          <div id="discovery-queries" class="discovery-query-list"></div>
+          <details id="discovery-catalog-details" class="scan-details">
+            <summary>Browse directory candidates (unverified)</summary>
+            <p class="help-text">A historical, pinned directory list is a starting point for research. Inclusion does not establish relevance, current availability or quality.</p>
+            <form id="discovery-catalog-form" class="discovery-grid">
+              <label for="discovery-catalog-query"><span>Filter candidate domains</span><input id="discovery-catalog-query" maxlength="100" placeholder="Search by domain" /></label>
+              <button class="button button-secondary" type="submit">Find candidates</button>
+            </form>
+            <div id="discovery-catalog" class="discovery-query-list"></div>
+          </details>
+          <form id="discovery-prospect-form" class="discovery-form">
+            <h3>2. Save a prospect</h3>
+            <div class="discovery-grid">
+              <label for="discovery-url"><span>Prospect URL</span><input id="discovery-url" type="url" placeholder="https://directory.example/submit" maxlength="2048" required /></label>
+              <label for="discovery-kind"><span>Opportunity type</span><select id="discovery-kind"><option value="directory">Product directory</option><option value="resource">Resource page</option><option value="guest_post">Guest contribution</option><option value="community">Community</option></select></label>
+              <label for="discovery-account"><span>Account alias (optional)</span><input id="discovery-account" maxlength="100" placeholder="Work account name, not a password" /></label>
+              <label for="discovery-notes"><span>Why this prospect fits</span><input id="discovery-notes" maxlength="2000" placeholder="Audience and relevance notes" /></label>
+            </div>
+            <button class="button button-secondary" type="submit">Save prospect</button>
+          </form>
+          <div class="discovery-form">
+            <div class="section-head compact"><h3>3. Review quality and record outcomes</h3><div id="discovery-exports" class="report-actions"></div></div>
+            <p class="help-text">Seven checks cover relevance, real discovery value, governance, paid-link offers, network quality, automation terms and reciprocal links. Unknown checks do not pass.</p>
+            <label for="discovery-reviewer"><span>Reviewer name</span><input id="discovery-reviewer" maxlength="100" autocomplete="name" placeholder="Who reviewed the evidence?" /></label>
+            <div id="discovery-list" class="discovery-list empty">Open this panel to load this brand's saved prospects.</div>
+            <p id="discovery-selection" class="help-text">0 selected of 10 maximum.</p>
+            <div class="form-actions"><button id="discovery-inspect" class="button button-secondary" type="button" disabled>Check selected pages</button></div>
+            <p class="help-text">Checking pages makes at most ten read-only page requests. A reachable page does not establish listing quality or permission to submit.</p>
+            <label class="adequacy-option"><input id="discovery-acknowledge" type="checkbox" /><span>I reviewed the selected sites. Prepare a manual handoff only; this does not submit forms, create accounts, accept terms or make payments.</span></label>
+            <button id="discovery-approve" class="button button-secondary" type="button" disabled>Approve selected manual handoffs</button>
+          </div>
+          <details class="scan-details discovery-import">
+            <summary>Compare imported market signals</summary>
+            <p class="help-text">Bring your own Columbus or other provider export. These are user-imported estimates; no Columbus API is connected. Payment-intent visits are not verified revenue.</p>
+            <form id="discovery-snapshot-form" class="discovery-form">
+              <div class="discovery-grid">
+                <label for="discovery-source"><span>Source URL</span><input id="discovery-source" type="url" maxlength="2048" placeholder="https://columbus.tools/" required /></label>
+                <label for="discovery-date"><span>Observation date</span><input id="discovery-date" type="date" required /></label>
+                <label for="discovery-metric"><span>Metric</span><select id="discovery-metric"><option value="estimated_visits">Estimated visits</option><option value="keyword_volume">Keyword search volume</option><option value="referring_domains">Referring domains</option><option value="payment_intent_visits">Payment-intent visits (not revenue)</option></select></label>
+              </div>
+              <label for="discovery-csv"><span>Signal CSV: domain,value,keyword (keyword optional)</span><textarea id="discovery-csv" rows="4" spellcheck="false" placeholder="domain,value,keyword&#10;example.com,1200," required></textarea></label>
+              <p class="help-text">Maximum 50KB and 200 rows. Comparisons require compatible sources and metrics; zero baselines have no percentage-growth estimate.</p>
+              <button class="button button-secondary" type="submit">Import market signals</button>
+            </form>
+            <div id="discovery-snapshots" class="growth-list empty">No imported market signals.</div>
+          </details>
+        </details>
+
         <section id="growth-active-improvement" class="growth-panel" aria-label="Active improvement"></section>
 
         <section class="growth-panel" aria-labelledby="growth-queue-title">

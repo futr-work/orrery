@@ -21,6 +21,13 @@
     evidenceDrafts: {},
     evidenceEpoch: 0,
     evidenceBusy: false,
+    discoveryData: null,
+    discoveryEpoch: 0,
+    discoveryBusy: false,
+    discoveryLoading: false,
+    discoverySelection: new Set(),
+    discoveryQueries: [],
+    discoveryCatalog: null,
     workerEdits: {},
     selectedOpportunityId: "",
     selectedCycleId: "",
@@ -237,6 +244,7 @@
     state.evidenceData = null;
     state.evidenceEpoch += 1;
     state.evidenceBusy = false;
+    resetDiscovery();
     if (els.evidenceForm) { els.evidenceForm.hidden = true; delete els.evidenceForm.dataset.projectId; }
     setEvidenceMessage();
     sessionStorage.removeItem("orrery.growthDraft");
@@ -360,6 +368,8 @@
     ].filter(Boolean));
     renderDraftPanel();
     renderActiveImprovement();
+    renderDiscovery();
+    loadDiscovery();
   }
 
   function selectCapturedPage(page) {
@@ -1226,6 +1236,300 @@
     try { sessionStorage.setItem("orrery.growthDraft", JSON.stringify({ cycleId: cycle.id, revisedText: textarea.value })); } catch { /* storage optional */ }
   }
 
+  const DISCOVERY_GATES = {
+    relevance: "Audience relevance",
+    discovery: "Real discovery value",
+    governance: "Editorial governance",
+    paid: "No paid ranking-link requirement",
+    network: "Network quality",
+    automation: "Automation allowed",
+    reciprocal: "No required reciprocal link",
+  };
+
+  function discoveryEndpoint(project, path = "") {
+    return `/api/projects/${encodeURIComponent(project.id)}/discovery${path}`;
+  }
+
+  function discoveryMessage(message = "", bad = false) {
+    const error = field("#discovery-error");
+    const status = field("#discovery-status");
+    if (error) { error.textContent = bad ? message : ""; error.hidden = !bad; }
+    if (status) status.textContent = bad ? "" : message;
+  }
+
+  function resetDiscovery() {
+    state.discoveryEpoch += 1;
+    state.discoveryData = null;
+    state.discoveryBusy = false;
+    state.discoveryLoading = false;
+    state.discoverySelection.clear();
+    state.discoveryQueries = [];
+    state.discoveryCatalog = null;
+    field("#discovery-catalog-form")?.reset();
+    field("#discovery-catalog")?.replaceChildren();
+    ["#discovery-query-form", "#discovery-prospect-form", "#discovery-snapshot-form"].forEach(selector => field(selector)?.reset());
+    const acknowledgement = field("#discovery-acknowledge");
+    if (acknowledgement) acknowledgement.checked = false;
+    discoveryMessage();
+    renderDiscovery();
+  }
+
+  function discoveryCurrent(project, epoch) {
+    return activeProject()?.id === project.id && state.discoveryEpoch === epoch;
+  }
+
+  function discoveryBusy(busy) {
+    state.discoveryBusy = busy;
+    field("#discovery-details")?.querySelectorAll("button, input, select, textarea").forEach(node => { node.disabled = busy || !activeProject(); });
+    updateDiscoverySelection();
+  }
+
+  async function loadDiscovery({ force = false } = {}) {
+    const project = activeProject();
+    if (!project) { renderDiscovery(); return; }
+    if (!field("#discovery-details")?.open) return;
+    if (state.discoveryLoading || (!force && state.discoveryData?.project_id === project.id)) return;
+    const epoch = state.discoveryEpoch;
+    state.discoveryLoading = true;
+    discoveryMessage("Loading saved growth opportunities…");
+    try {
+      const data = await api(discoveryEndpoint(project));
+      if (!discoveryCurrent(project, epoch)) return;
+      if (data.project_id && data.project_id !== project.id) throw new Error("Opportunity data belongs to another brand. Refresh this panel.");
+      state.discoveryData = { ...data, project_id: project.id };
+      discoveryMessage();
+      renderDiscovery();
+    } catch (error) {
+      if (discoveryCurrent(project, epoch)) discoveryMessage(error.message, true);
+    } finally {
+      if (discoveryCurrent(project, epoch)) state.discoveryLoading = false;
+    }
+  }
+
+  async function discoveryMutate(path, body, message, onSuccess) {
+    const project = activeProject();
+    if (!project) { discoveryMessage("Choose a saved brand first.", true); return; }
+    if (state.discoveryBusy) return;
+    const epoch = state.discoveryEpoch;
+    discoveryBusy(true);
+    discoveryMessage("Saving…");
+    try {
+      const result = await api(discoveryEndpoint(project, path), { method: "POST", body });
+      if (!discoveryCurrent(project, epoch)) return;
+      if (onSuccess) onSuccess(result);
+      if (path !== "/queries") await loadDiscovery({ force: true });
+      if (discoveryCurrent(project, epoch)) discoveryMessage(message);
+    } catch (error) {
+      if (discoveryCurrent(project, epoch)) discoveryMessage(error.message, true);
+    } finally {
+      if (discoveryCurrent(project, epoch)) discoveryBusy(false);
+    }
+  }
+
+  function discoveryValue(form, name) {
+    return text(new FormData(form).get(name)).trim();
+  }
+
+  function discoveryField(label, name, value = "", type = "text") {
+    return el("label", {}, [el("span", { text: label }), el("input", { name, type, value: text(value), maxlength: type === "url" ? 2048 : 2000 })]);
+  }
+
+  function discoverySelect(label, name, value, options) {
+    return el("label", {}, [el("span", { text: label }), el("select", { name }, options.map(([key, title]) => el("option", { value: key, selected: key === value, text: title })))]);
+  }
+
+  function discoveryReviewer() {
+    return text(field("#discovery-reviewer")?.value).trim();
+  }
+
+  function updateDiscoverySelection() {
+    const count = state.discoverySelection.size;
+    const selection = field("#discovery-selection");
+    if (selection) selection.textContent = `${count} selected of 10 maximum.`;
+    const inspect = field("#discovery-inspect");
+    const approve = field("#discovery-approve");
+    const disabled = state.discoveryBusy || !activeProject() || count === 0 || count > 10;
+    if (inspect) inspect.disabled = disabled;
+    if (approve) approve.disabled = disabled || !field("#discovery-acknowledge")?.checked || !discoveryReviewer();
+  }
+
+  function selectedDiscoveryItems() {
+    return (state.discoveryData?.prospects || []).filter(p => state.discoverySelection.has(p.id)).map(p => ({ id: p.id, expected_version: p.version }));
+  }
+
+  function renderDiscoveryQueries() {
+    const container = field("#discovery-queries");
+    if (!container) return;
+    container.replaceChildren(...state.discoveryQueries.map(query => el("div", { class: "discovery-query" }, [
+      el("strong", { text: text(query.label || query.kind, "Search query") }),
+      sourceLink(query.url, text(query.query, "Open search")),
+      query.manual_only ? el("small", { text: "Manual research only. A comment box is not permission to promote your product." }) : null,
+    ])));
+  }
+
+  function renderDiscoveryReview(prospect) {
+    const form = el("form", { "data-discovery-review": prospect.id, class: "discovery-form" });
+    form.append(el("p", { class: "help-text", text: "Each pass or fail needs an evidence URL and a reason. These are your recorded reviews, not independent verification." }));
+    Object.entries(DISCOVERY_GATES).forEach(([key, label]) => {
+      const gate = prospect.gates?.[key] || {};
+      const options = [["unknown", "Unknown - review required"], ["pass", "Pass"], ["fail", "Fail"]];
+      if (key === "automation") options.push(["manual_only", "Manual only"]);
+      form.append(el("fieldset", { class: "discovery-gate", "data-gate": key }, [
+        el("legend", { text: label }),
+        discoverySelect("Review result", `${key}.status`, gate.status || "unknown", options),
+        discoveryField("Evidence URL", `${key}.evidence_url`, gate.evidence_url, "url"),
+        discoveryField("Reason / supporting evidence", `${key}.note`, gate.note),
+      ]));
+    });
+    form.append(el("button", { class: "button button-secondary", type: "submit", text: "Save quality review" }));
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const gates = {};
+      for (const key of Object.keys(DISCOVERY_GATES)) gates[key] = { status: discoveryValue(form, `${key}.status`), evidence_url: discoveryValue(form, `${key}.evidence_url`), note: discoveryValue(form, `${key}.note`) };
+      if (!discoveryReviewer()) { discoveryMessage("Enter the reviewer name above the prospect list.", true); field("#discovery-reviewer")?.focus(); return; }
+      discoveryMutate(`/prospects/${encodeURIComponent(prospect.id)}/review`, { expected_version: prospect.version, reviewer: discoveryReviewer(), gates }, "Quality review saved. Approval must match this revision.");
+    });
+    return form;
+  }
+
+  function renderDiscoveryOutcome(prospect) {
+    const form = el("form", { "data-discovery-outcome": prospect.id, class: "discovery-form" });
+    const outcomes = [["submitted", "Submitted"], ["awaiting_approval", "Awaiting editorial approval"], ["awaiting_email_verification", "Awaiting email verification"], ["published", "Published listing"], ["outcome_unknown", "Outcome unknown - do not resubmit"], ["failed", "Failed"], ["removed", "Removed"]];
+    form.append(el("p", { class: "help-text", text: "Journal an action performed elsewhere. A saved outcome is user-reported; Orrery does not submit forms or verify that a listing is live." }),
+      discoverySelect("Outcome", "status", outcomes.some(([key]) => key === prospect.status) ? prospect.status : "submitted", outcomes),
+      discoveryField("Receipt or evidence URL", "evidence_url", "", "url"),
+      discoveryField("Evidence note", "note"),
+      discoveryField("Public listing URL (required when published)", "public_url", prospect.public_url || "", "url"),
+      el("div", { class: "discovery-grid" }, [discoveryField("Observed link anchor", "anchor", prospect.anchor), discoveryField("Observed rel attributes (use none for no rel)", "rel", prospect.rel)]),
+      discoveryField("Next check date (optional)", "next_check", "", "date"),
+      el("button", { class: "button button-secondary", type: "submit", text: "Record outcome" }));
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const body = { expected_version: prospect.version };
+      for (const key of ["status", "evidence_url", "note", "public_url", "anchor", "rel", "next_check"]) body[key] = discoveryValue(form, key);
+      discoveryMutate(`/prospects/${encodeURIComponent(prospect.id)}/outcome`, body, "Outcome saved as a user report. No submission was sent.");
+    });
+    return form;
+  }
+
+  function renderDiscoveryProspect(prospect) {
+    const eligibility = typeof prospect.eligibility === "object" ? prospect.eligibility : { status: prospect.eligible ? "eligible" : "requires_review" };
+    const checkbox = el("input", { type: "checkbox", class: "discovery-select", "aria-label": `Select ${text(prospect.url)}`, checked: state.discoverySelection.has(prospect.id) });
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked && state.discoverySelection.size >= 10) { checkbox.checked = false; discoveryMessage("Select at most ten prospects per batch.", true); return; }
+      if (checkbox.checked) state.discoverySelection.add(prospect.id); else state.discoverySelection.delete(prospect.id);
+      updateDiscoverySelection();
+    });
+    const inspection = prospect.inspection || {};
+    const events = prospect.events || prospect.history || [];
+    return el("article", { class: "discovery-prospect", "data-discovery-prospect": prospect.id }, [
+      el("div", { class: "discovery-prospect-head" }, [checkbox, el("div", {}, [
+        sourceLink(prospect.url), el("p", { class: "item-meta", text: `${text(prospect.kind, "Prospect").replace(/_/g, " ")} · ${text(prospect.status, "not attempted").replace(/_/g, " ")} · revision ${text(prospect.version, "unknown")}` }),
+      ])]),
+      el("p", { class: "help-text", text: `Quality: ${text(eligibility.status, "requires review").replace(/_/g, " ")}${eligibility.reason ? ` · ${eligibility.reason}` : ""}` }),
+      prospect.notes ? el("p", { text: prospect.notes }) : null,
+      inspection.status || inspection.status_code ? el("p", { class: "help-text", text: `Last page check: ${text(inspection.status || inspection.classification, "observed")} ${text(inspection.status_code)}${inspection.final_url ? ` · ${inspection.final_url}` : ""}` }) : null,
+      el("details", { class: "scan-details" }, [el("summary", { text: "Review seven quality checks" }), renderDiscoveryReview(prospect)]),
+      el("details", { class: "scan-details" }, [el("summary", { text: "Record a manual submission outcome" }), renderDiscoveryOutcome(prospect)]),
+      events.length ? el("details", { class: "scan-details" }, [el("summary", { text: `Saved activity (${events.length})` }), ...events.map(event => el("p", { class: "help-text", text: `${text(event.recorded_at || event.at || event.created_at)} · ${text(event.type || event.action || event.status, "event")} ${text(event.note || event.message)}` }))]) : null,
+    ]);
+  }
+
+  function renderDiscoverySnapshots() {
+    const target = field("#discovery-snapshots");
+    if (!target) return;
+    const snapshots = state.discoveryData?.snapshots || [];
+    target.classList.toggle("empty", !snapshots.length);
+    if (!snapshots.length) { target.textContent = "No imported market signals."; return; }
+    target.replaceChildren(...snapshots.map(snapshot => {
+      const rows = snapshot.rows || [];
+      const comparison = snapshot.comparison || {};
+      return el("details", { class: "scan-details discovery-snapshot" }, [
+        el("summary", { text: `${text(snapshot.metric_kind, "Market estimate").replace(/_/g, " ")} · ${text(snapshot.observed_at, "date unknown")} · ${rows.length} rows` }),
+        sourceLink(snapshot.source_url, "Imported source"),
+        el("p", { class: "help-text", text: "User-imported estimate. Traffic and payment-intent signals do not establish revenue or causal growth." }),
+        ...rows.map(row => el("p", { text: `${text(row.domain)}${row.keyword ? ` · ${row.keyword}` : ""}: ${text(row.value, "unknown")}` })),
+        comparison.baseline_id ? el("p", { class: "help-text", text: `Compared with compatible snapshot ${comparison.baseline_id}` }) : el("p", { class: "help-text", text: "No compatible earlier snapshot; change is unknown." }),
+        ...(comparison.items || []).map(row => el("p", { class: "help-text", text: `${text(row.domain)}${row.keyword ? ` · ${row.keyword}` : ""}: ${text(row.before, "unknown")} → ${text(row.after, "unknown")} · change ${text(row.delta, "unknown")} · ${row.percent_change === null || row.percent_change === undefined ? "percentage change unknown" : `${Number(row.percent_change).toFixed(1)}%`}` })),
+      ]);
+    }));
+  }
+
+  function renderDiscovery() {
+    const project = activeProject();
+    const target = field("#discovery-list");
+    if (!target) return;
+    const prospects = state.discoveryData?.project_id === project?.id ? state.discoveryData.prospects || [] : [];
+    const known = new Set(prospects.map(p => p.id));
+    state.discoverySelection = new Set([...state.discoverySelection].filter(id => known.has(id)));
+    target.classList.toggle("empty", !prospects.length);
+    if (!prospects.length) target.textContent = project ? "No saved prospects yet. Build a search query, review a result and save its URL." : "Choose a saved brand to discover relevant growth opportunities.";
+    else target.replaceChildren(...prospects.map(renderDiscoveryProspect));
+    const exports = field("#discovery-exports");
+    if (exports) exports.replaceChildren(...(project ? ["json", "markdown"].map(format => el("a", { class: "button button-secondary", href: discoveryEndpoint(project, `/export?format=${format}`), text: format === "json" ? "Export JSON" : "Export ledger" })) : []));
+    renderDiscoveryQueries();
+    renderDiscoverySnapshots();
+    discoveryBusy(state.discoveryBusy);
+  }
+
+  async function loadDiscoveryCatalog(event) {
+    event?.preventDefault();
+    const project = activeProject();
+    if (!project || state.discoveryBusy) return;
+    const epoch = state.discoveryEpoch;
+    const query = text(field("#discovery-catalog-query")?.value).trim();
+    discoveryBusy(true);
+    discoveryMessage("Loading historical candidates…");
+    try {
+      const result = await api(discoveryEndpoint(project, `/catalog?q=${encodeURIComponent(query)}`));
+      if (!discoveryCurrent(project, epoch)) return;
+      state.discoveryCatalog = result;
+      const target = field("#discovery-catalog");
+      target.replaceChildren(
+        el("p", { class: "help-text", text: `${text(result.total, "Unknown")} matching candidates · showing up to ${text(result.limit, "10")} · historical and unverified` }),
+        sourceLink(result.source_url, "Source directory list"),
+        el("p", { class: "help-text", text: `Pinned source revision: ${text(result.source_commit, "unknown")}` }),
+        ...(result.candidates || []).map(candidate => el("div", { class: "discovery-query" }, [
+          sourceLink(candidate.url, candidate.domain || candidate.url),
+          el("button", { type: "button", class: "button button-secondary", text: "Use this candidate", onClick: () => {
+            field("#discovery-url").value = text(candidate.url);
+            field("#discovery-kind").value = "directory";
+            field("#discovery-url").focus();
+            discoveryMessage("Candidate selected for review. Save it to start its evidence ledger.");
+          } }),
+        ])),
+      );
+      discoveryMessage("Historical candidates loaded. No directory pages were fetched.");
+    } catch (error) {
+      if (discoveryCurrent(project, epoch)) discoveryMessage(error.message, true);
+    } finally {
+      if (discoveryCurrent(project, epoch)) discoveryBusy(false);
+    }
+  }
+
+  function bindDiscovery() {
+    field("#discovery-catalog-form")?.addEventListener("submit", loadDiscoveryCatalog);
+    field("#discovery-details")?.addEventListener("toggle", () => loadDiscovery());
+    field("#discovery-query-form")?.addEventListener("submit", event => {
+      event.preventDefault();
+      discoveryMutate("/queries", { topic: field("#discovery-topic").value.trim(), market: field("#discovery-market").value.trim() }, "Search links prepared. Open and review the results yourself.", result => { state.discoveryQueries = result.queries || []; renderDiscoveryQueries(); });
+    });
+    field("#discovery-prospect-form")?.addEventListener("submit", event => {
+      event.preventDefault();
+      discoveryMutate("/prospects", { url: field("#discovery-url").value.trim(), kind: field("#discovery-kind").value, account_alias: field("#discovery-account").value.trim(), notes: field("#discovery-notes").value.trim(), client_request_id: state.clientRequestId() }, "Prospect saved. Review the seven quality checks before approval.", () => field("#discovery-prospect-form")?.reset());
+    });
+    field("#discovery-reviewer")?.addEventListener("input", updateDiscoverySelection);
+    field("#discovery-acknowledge")?.addEventListener("change", updateDiscoverySelection);
+    field("#discovery-inspect")?.addEventListener("click", () => discoveryMutate("/inspect", { items: selectedDiscoveryItems() }, "Read-only page checks saved. Re-review any changed evidence before approval."));
+    field("#discovery-approve")?.addEventListener("click", () => discoveryMutate("/approve", { items: selectedDiscoveryItems(), reviewer: discoveryReviewer(), acknowledge: Boolean(field("#discovery-acknowledge")?.checked) }, "Manual handoff approval saved. No forms were submitted.", () => { state.discoverySelection.clear(); field("#discovery-acknowledge").checked = false; }));
+    field("#discovery-snapshot-form")?.addEventListener("submit", event => {
+      event.preventDefault();
+      const csv = field("#discovery-csv").value;
+      if (new TextEncoder().encode(csv).length > MAX_CSV_BYTES) { discoveryMessage("Signal CSV exceeds 50KB. Import a smaller export.", true); return; }
+      discoveryMutate("/snapshots", { csv_text: csv, source_url: field("#discovery-source").value.trim(), observed_at: field("#discovery-date").value, metric_kind: field("#discovery-metric").value, client_request_id: state.clientRequestId() }, "Market signals imported as estimates. No provider was connected.", () => { field("#discovery-csv").value = ""; });
+    });
+  }
+
   async function loadGrowth(options = {}) {
     const project = activeProject();
     state.projectId = project && project.id;
@@ -1814,6 +2118,7 @@
     Object.assign(state, options);
     cacheDom();
     bindEvents();
+    bindDiscovery();
     renderProjectSelect();
     updateImportFieldVisibility();
     renderAll();
@@ -1841,6 +2146,7 @@
     const project = activeProject();
     renderProjectSelect();
     if (project && !state.data) loadGrowth({ force: true });
+    loadDiscovery();
   }
 
   window.OrreryGrowth = { init, onBootstrap, onProjectChange, onViewShown, getDraft, restoreDraft };

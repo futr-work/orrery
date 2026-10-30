@@ -1857,3 +1857,38 @@ dialog::backdrop {
   .evidence-table .report-actions { align-items: stretch; }
   .evidence-table .button { max-width: 100%; white-space: normal; }
 }
+
+
+/* External growth research stays inside the existing Improve pages workflow. */
+.discovery-panel > summary { cursor: pointer; font-size: 18px; font-weight: 700; }
+.discovery-panel > summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 5px; }
+.discovery-panel, .discovery-panel * { min-width: 0; }
+.discovery-panel { overflow-wrap: anywhere; }
+.discovery-panel[open] > summary { margin-bottom: 16px; }
+.discovery-form { display: grid; gap: 12px; padding: 16px 0; border-top: 1px solid var(--border); }
+.discovery-form h3 { margin: 0; }
+.discovery-form > button { justify-self: start; white-space: normal; }
+.discovery-form label, .discovery-grid label { display: grid; gap: 6px; }
+.discovery-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: end; }
+.discovery-query-list, .discovery-list { display: grid; gap: 12px; }
+.discovery-query { display: grid; gap: 6px; padding: 12px; background: #f8fafc; border: 1px solid var(--border); border-radius: var(--radius-control); }
+.discovery-query .button { justify-self: start; }
+.discovery-query a, .discovery-prospect a { overflow-wrap: anywhere; }
+.discovery-prospect { padding: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-control); }
+.discovery-prospect > * + * { margin-top: 10px; }
+.discovery-prospect-head { display: flex; gap: 12px; align-items: flex-start; }
+.discovery-select { width: 20px; min-height: 20px; height: 20px; flex: 0 0 20px; margin-top: 3px; padding: 0; }
+.discovery-prospect-head .item-meta { margin-top: 5px; }
+.discovery-gate { display: grid; grid-template-columns: minmax(130px, 0.7fr) minmax(0, 1fr); gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-control); }
+.discovery-gate legend { font-size: 13px; font-weight: 600; padding: 0 4px; }
+.discovery-gate label:last-child { grid-column: 1 / -1; }
+.discovery-panel .adequacy-option { display: flex; }
+.discovery-panel .button { max-width: 100%; }
+.discovery-snapshot { padding: 12px 0; }
+@media (max-width: 720px) {
+  .discovery-grid, .discovery-gate { grid-template-columns: minmax(0, 1fr); }
+  .discovery-gate label:last-child { grid-column: auto; }
+  .discovery-panel .section-head { align-items: flex-start; flex-direction: column; }
+  .discovery-panel .form-actions { align-items: stretch; }
+  .discovery-form > button { justify-self: stretch; }
+}
