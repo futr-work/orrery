@@ -73,6 +73,25 @@ class CloudflareRuntimeTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/__cloud/restore", b"", {"X-Orrery-Empty-State": "1"}, internal=True)[0], 409)
         self.assertEqual(json.loads(self.request("GET", "/__cloud/health", internal=True)[2])["boot_id"], health["boot_id"])
 
+    def test_discovery_records_survive_cloud_checkpoint_restore(self):
+        self.empty_restore()
+        project = self.server.store.list_projects()[0]
+        before_projects = self.server.store.list_projects()
+        prospect = self.server.discovery.save_prospect(project["id"], {
+            "url": "https://directory.example/submit", "kind": "directory"})
+        snapshot = self.server.discovery.import_snapshot(project["id"], {
+            "client_request_id": "cloud-discovery", "source_url": "https://columbus.tools/",
+            "observed_at": "2026-10-01", "metric_kind": "estimated_visits",
+            "csv_text": "domain,value\ncompetitor.example,40\n"})
+        checkpoint = self.server.checkpoint()
+        restored = self.start_server("discovery-restore")
+        restored.restore(checkpoint)
+        self.assertEqual(restored.store.list_projects(), before_projects)
+        overview = restored.discovery.overview(project["id"])
+        self.assertEqual(overview["prospects"][0], prospect)
+        self.assertEqual(overview["snapshots"][0], snapshot)
+        self.assertFalse(overview["capabilities"]["automatic_submission"])
+
     def test_invalid_restore_is_fail_closed_and_temporary_files_removed(self):
         cases = [
             (b"", {}),
