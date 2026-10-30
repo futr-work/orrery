@@ -1299,8 +1299,10 @@
       state.discoveryData = { ...data, project_id: project.id };
       discoveryMessage();
       renderDiscovery();
+      return true;
     } catch (error) {
       if (discoveryCurrent(project, epoch)) discoveryMessage(error.message, true);
+      return false;
     } finally {
       if (discoveryCurrent(project, epoch)) state.discoveryLoading = false;
     }
@@ -1317,8 +1319,8 @@
       const result = await api(discoveryEndpoint(project, path), { method: "POST", body });
       if (!discoveryCurrent(project, epoch)) return;
       if (onSuccess) onSuccess(result);
-      if (path !== "/queries") await loadDiscovery({ force: true });
-      if (discoveryCurrent(project, epoch)) discoveryMessage(message);
+      const refreshed = path === "/queries" || await loadDiscovery({ force: true });
+      if (refreshed !== false && discoveryCurrent(project, epoch)) discoveryMessage(message);
     } catch (error) {
       if (discoveryCurrent(project, epoch)) discoveryMessage(error.message, true);
     } finally {
@@ -1394,13 +1396,14 @@
 
   function renderDiscoveryOutcome(prospect) {
     const form = el("form", { "data-discovery-outcome": prospect.id, class: "discovery-form" });
+    const outcome = prospect.outcome || {};
     const outcomes = [["submitted", "Submitted"], ["awaiting_approval", "Awaiting editorial approval"], ["awaiting_email_verification", "Awaiting email verification"], ["published", "Published listing"], ["outcome_unknown", "Outcome unknown - do not resubmit"], ["failed", "Failed"], ["removed", "Removed"]];
     form.append(el("p", { class: "help-text", text: "Journal an action performed elsewhere. A saved outcome is user-reported; Orrery does not submit forms or verify that a listing is live." }),
       discoverySelect("Outcome", "status", outcomes.some(([key]) => key === prospect.status) ? prospect.status : "submitted", outcomes),
       discoveryField("Receipt or evidence URL", "evidence_url", "", "url"),
       discoveryField("Evidence note", "note"),
-      discoveryField("Public listing URL (required when published)", "public_url", prospect.public_url || "", "url"),
-      el("div", { class: "discovery-grid" }, [discoveryField("Observed link anchor", "anchor", prospect.anchor), discoveryField("Observed rel attributes (use none for no rel)", "rel", prospect.rel)]),
+      discoveryField("Public listing URL (required when published)", "public_url", outcome.public_url || "", "url"),
+      el("div", { class: "discovery-grid" }, [discoveryField("Observed link anchor", "anchor", outcome.anchor), discoveryField("Observed rel attributes (use none for no rel)", "rel", outcome.rel)]),
       discoveryField("Next check date (optional)", "next_check", "", "date"),
       el("button", { class: "button button-secondary", type: "submit", text: "Record outcome" }));
     form.addEventListener("submit", event => {
@@ -1422,16 +1425,19 @@
     });
     const inspection = prospect.inspection || {};
     const events = prospect.events || prospect.history || [];
+    const outcome = prospect.outcome || {};
     return el("article", { class: "discovery-prospect", "data-discovery-prospect": prospect.id }, [
       el("div", { class: "discovery-prospect-head" }, [checkbox, el("div", {}, [
         sourceLink(prospect.url), el("p", { class: "item-meta", text: `${text(prospect.kind, "Prospect").replace(/_/g, " ")} · ${text(prospect.status, "not attempted").replace(/_/g, " ")} · revision ${text(prospect.version, "unknown")}` }),
       ])]),
       el("p", { class: "help-text", text: `Quality: ${text(eligibility.status, "requires review").replace(/_/g, " ")}${eligibility.reason ? ` · ${eligibility.reason}` : ""}` }),
       prospect.notes ? el("p", { text: prospect.notes }) : null,
+      outcome.public_url ? sourceLink(outcome.public_url, "Reported public listing") : null,
+      outcome.note ? el("p", { class: "help-text", text: `Latest user-reported outcome: ${outcome.note}${outcome.next_check ? ` · Next manual check: ${outcome.next_check}` : ""}` }) : null,
       inspection.status || inspection.status_code ? el("p", { class: "help-text", text: `Last page check: ${text(inspection.status || inspection.classification, "observed")} ${text(inspection.status_code)}${inspection.final_url ? ` · ${inspection.final_url}` : ""}` }) : null,
       el("details", { class: "scan-details" }, [el("summary", { text: "Review seven quality checks" }), renderDiscoveryReview(prospect)]),
       el("details", { class: "scan-details" }, [el("summary", { text: "Record a manual submission outcome" }), renderDiscoveryOutcome(prospect)]),
-      events.length ? el("details", { class: "scan-details" }, [el("summary", { text: `Saved activity (${events.length})` }), ...events.map(event => el("p", { class: "help-text", text: `${text(event.recorded_at || event.at || event.created_at)} · ${text(event.type || event.action || event.status, "event")} ${text(event.note || event.message)}` }))]) : null,
+      events.length ? el("details", { class: "scan-details" }, [el("summary", { text: `Saved activity (${events.length})` }), ...events.map(event => el("p", { class: "help-text", text: `${text(event.recorded_at || event.at || event.created_at)} · ${text(event.type || event.action || event.status, "event")} ${text(event.note || event.message || (typeof event.detail === "string" ? event.detail : event.detail?.note))}` }))]) : null,
     ]);
   }
 
