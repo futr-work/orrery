@@ -21,7 +21,7 @@ import urllib.parse
 from typing import Any
 
 from orrery import (
-    GrowthService, Handler, MissionRunner, MissionStore, NvidiaChatProvider,
+    DiscoveryService, GrowthService, Handler, MissionRunner, MissionStore, NvidiaChatProvider,
     OpenAIResponsesProvider, OrreryHTTPServer, ProcessConfig, WorkerIntegrationService,
 )
 
@@ -58,6 +58,7 @@ def _prepare_state(data_dir: Path, *, empty: bool) -> MissionStore:
     store._lock = threading.RLock()
     store._init_db()
     growth = GrowthService(store)
+    DiscoveryService(store)
     WorkerIntegrationService(store, growth)
     if empty:
         store._seed_projects()

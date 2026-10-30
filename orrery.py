@@ -27,6 +27,7 @@ from nvidia import NVIDIA_MODEL_NAME, NvidiaChatProvider
 from swarm import MissionRunner, iso_now, new_id
 from sitescan import SiteScanner, compare_scans, normalize_scan_url, normalize_scan_limits
 from growth import GrowthService
+from discovery import DiscoveryService
 from worker_integration import WorkerIntegrationService
 
 
@@ -879,6 +880,7 @@ class OrreryHTTPServer(ThreadingHTTPServer):
         self.config = config
         self.scan_runner = scan_runner or SiteScanManager(store)
         self.growth = GrowthService(store, getattr(runner, "nvidia", None))
+        self.discovery = DiscoveryService(store)
         self.workers = WorkerIntegrationService(store, self.growth)
         self.csrf_token = secrets.token_urlsafe(32)
         host, port = self.server_address
@@ -1066,6 +1068,7 @@ class Handler(BaseHTTPRequestHandler):
                         "site_scan_available": True,
                         "recommendations_available": True,
                         "growth_available": True,
+                        "discovery_available": True,
                         "worker_handoff_available": True,
                         "reviewed_guidance_available": knowledge_summary()["status"] == "active",
                         "live_unavailable_reason": None if self.server.config.openai_configured() else "openai_key_missing",
@@ -1078,6 +1081,34 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/projects":
             self.json_response(self.server.store.list_projects())
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/discovery/catalog", path)
+        if match:
+            self.server.store.get_project(match.group(1))
+            query = (urllib.parse.parse_qs(parsed.query).get("q") or [""])[0].strip().lower()
+            if len(query) > 120:
+                raise ValueError("catalog query is limited to 120 characters")
+            catalog_path = Path(__file__).resolve().parent / "docs/research/directory-discovery/candidates.json"
+            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            candidates = [row for row in catalog["candidates"]
+                          if query in row["domain"].lower() or query in row["url"].lower()]
+            self.json_response({"candidates": candidates[:10], "total": len(candidates),
+                                "limit": 10, "status": "historical_unverified",
+                                "source_url": catalog["source_url"], "source_commit": catalog["source_commit"]})
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/discovery(/export)?", path)
+        if match:
+            project_id = match.group(1)
+            if not match.group(2):
+                self.json_response(self.server.discovery.overview(project_id))
+                return
+            fmt = (urllib.parse.parse_qs(parsed.query).get("format") or ["json"])[0]
+            if fmt == "markdown":
+                self.download_bytes(self.server.discovery.export_markdown(project_id).encode("utf-8"), "text/markdown; charset=utf-8", "orrery-growth-opportunities.md")
+            elif fmt == "json":
+                self.download_bytes(json.dumps(self.server.discovery.overview(project_id), indent=2).encode("utf-8"), "application/json; charset=utf-8", "orrery-growth-opportunities.json")
+            else:
+                raise ValueError("format must be json or markdown")
             return
         match = re.fullmatch(r"/api/projects/([^/]+)/workers/evidence-gaps", path)
         if match:
@@ -1178,6 +1209,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def route_post(self, path: str) -> None:
         payload = self.read_json_body()
+        match = re.fullmatch(r"/api/projects/([^/]+)/discovery/(queries|prospects|approve|inspect|snapshots)", path)
+        if match:
+            actions = {"queries": self.server.discovery.queries,
+                       "prospects": self.server.discovery.save_prospect,
+                       "approve": self.server.discovery.approve,
+                       "inspect": self.server.discovery.inspect,
+                       "snapshots": self.server.discovery.import_snapshot}
+            self.json_response(actions[match.group(2)](match.group(1), payload))
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/discovery/prospects/([^/]+)/(review|outcome)", path)
+        if match:
+            action = self.server.discovery.review if match.group(3) == "review" else self.server.discovery.outcome
+            self.json_response(action(match.group(1), match.group(2), payload))
+            return
         match = re.fullmatch(r"/api/projects/([^/]+)/workers/evidence-gaps", path)
         if match:
             self.json_response(self.server.workers.save_evidence_gap(match.group(1), payload))
