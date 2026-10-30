@@ -41,6 +41,6 @@
     "ACCESS_TEAM_DOMAIN": "redcloud-ops.cloudflareaccess.com",
     "ACCESS_AUD": "0348ee21794b76c9e70696be4fd5521a066c594b75fe15cfb54b62778dff5046",
     "STATE_REQUIRED": "true",
-    "UI_VERSION": "1dafa40a6e087183"
+    "UI_VERSION": "0bfc06d91b9bf695"
   }
 }

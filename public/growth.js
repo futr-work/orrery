@@ -35,6 +35,7 @@
     customOpportunity: null,
     loading: false,
     requestId: 0,
+    draftRequestId: 0,
     manualSourceDomainProjectId: null,
     draftRestored: null,
   };
@@ -235,6 +236,10 @@
   }
 
   function resetProjectScopedState(project) {
+    state.requestId += 1;
+    state.draftRequestId += 1;
+    state.loading = false;
+    if (els.draftButton) els.draftButton.disabled = false;
     state.data = null;
     state.selectedOpportunityId = "";
     state.selectedCycleId = "";
@@ -1572,7 +1577,7 @@
       }
       return null;
     } finally {
-      state.loading = false;
+      if (requestId === state.requestId && state.projectId === project.id) state.loading = false;
     }
   }
 
@@ -1612,6 +1617,7 @@
     const project = activeProject();
     if (!project || !id) return;
     const requestId = ++state.requestId;
+    state.loading = false;
     try {
       const cycle = await api(`/api/projects/${encodeURIComponent(project.id)}/growth/cycles/${encodeURIComponent(id)}`);
       if (requestId !== state.requestId || state.projectId !== project.id) return;
@@ -1668,6 +1674,11 @@
     if (!project || !opportunity) { setError("Select an opportunity first."); return; }
     const mode = currentMode();
     if (mode === "nvidia" && !nvidiaReady()) { setError("NVIDIA draft mode requires a configured NVIDIA key. Choose manual draft or connect NVIDIA in AI answers."); return; }
+    const draftRequestId = ++state.draftRequestId;
+    const current = () => draftRequestId === state.draftRequestId && activeProject()?.id === project.id && state.projectId === project.id;
+    // A pre-mutation overview must not overwrite the new cycle after this POST.
+    state.requestId += 1;
+    state.loading = false;
     setError("");
     els.draftButton.disabled = true;
     try {
@@ -1675,10 +1686,15 @@
         method: "POST",
         body: { opportunity_id: opportunity.id && !opportunity.id.startsWith("captured:") ? opportunity.id : undefined, page_url: opportunity.page_url || opportunity.url, mode, client_request_id: state.clientRequestId() },
       });
+      if (!current()) return;
       if (cycle && cycle.status === "drafting" && cycle.id) {
         setStatus("Draft is already being prepared. Refreshing once for the latest saved cycle…", "neutral");
         cycle = await pollCycleOnce(project.id, cycle.id);
       }
+      if (!current()) return;
+      // Also fence an overview requested while the draft was being prepared.
+      state.requestId += 1;
+      state.loading = false;
       const cycles = (state.data && state.data.cycles) || [];
       state.data = { ...(state.data || {}), cycles: [cycle, ...cycles.filter((item) => item.id !== cycle.id)] };
       state.selectedCycleId = cycle.id;
@@ -1687,9 +1703,9 @@
       else if (cycle.status === "drafting") setStatus("Draft is still being prepared. Refresh the cycle before approval.", "neutral");
       else setStatus(mode === "nvidia" ? "NVIDIA draft prepared from imported evidence. Review before approval." : "Manual draft workspace prepared.", "good");
     } catch (error) {
-      setError(error.message);
+      if (current()) setError(error.message);
     } finally {
-      els.draftButton.disabled = false;
+      if (current()) els.draftButton.disabled = false;
     }
   }
 

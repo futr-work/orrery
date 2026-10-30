@@ -151,12 +151,13 @@ async function importMetricsViaUi(page, { sourceKind, start, end, csv, requestId
   await expectVisible(page.locator("#growth-opportunity-list").filter({ hasText: /quoteotter\.example|Home Insurance|captured|performance/i }).first(), `${sourceKind} import result`);
 }
 
-async function prepareApprovePublishAndEvaluate(page) {
+async function prepareApprovePublishAndEvaluate(page, afterDraftCreated = async () => {}) {
   const opportunity = page.locator("#growth-opportunity-list button").filter({ hasText: /home-insurance-quotes|Home Insurance/i }).first();
   await expectVisible(opportunity, "growth opportunity for captured guide");
   await opportunity.click();
   await clickId(page, "growth-draft-button", "Prepare draft");
   await expectVisible(page.locator("#growth-revised-text").first(), "growth draft editor");
+  await afterDraftCreated();
   const editor = page.locator("#growth-revised-text").first();
   const draftText = await editor.inputValue();
   assert.match(draftText, /human review|Evidence notes|captured|Frozen baseline/i, "draft is evidence scoped and human reviewed");
@@ -246,7 +247,37 @@ test("user imports metrics, prepares a draft, approves, publishes, evaluates, an
   const beforeExternal = externalModelOrPublishRequests().length;
   await importMetricsViaUi(page, { sourceKind: "gsc", start: "2026-09-01", end: "2026-09-14", csv: gscBaseline, requestId: "ui-gsc-base" });
   await importMetricsViaUi(page, { sourceKind: "posthog", start: "2026-09-01", end: "2026-09-14", csv: phBaseline, requestId: "ui-ph-base" });
-  await prepareApprovePublishAndEvaluate(page);
+  // Freeze an older zero-cycle overview until a newer draft is visible. This
+  // reproduces the real refresh/mutation race rather than depending on timing.
+  const growthUrl = `${baseUrl}/api/projects/${projectId}/growth`;
+  let releaseOldRead;
+  let oldReadCaptured;
+  const held = new Promise(resolve => { releaseOldRead = resolve; });
+  const captured = new Promise(resolve => { oldReadCaptured = resolve; });
+  const delayOldRead = async route => {
+    const response = await route.fetch();
+    const body = await response.json();
+    assert.equal(body.cycles.length, 0, "captured overview precedes draft creation");
+    oldReadCaptured();
+    await held;
+    await route.fulfill({response});
+  };
+  await page.route(growthUrl, delayOldRead, {times:1});
+  await page.locator('#growth-refresh').click();
+  await captured;
+  try {
+    await prepareApprovePublishAndEvaluate(page, async () => {
+      const draft = await page.locator('#growth-revised-text').inputValue();
+      const response = page.waitForResponse(r => r.url() === growthUrl && r.request().method() === 'GET');
+      releaseOldRead();
+      await (await response).finished();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await page.locator('#growth-revised-text').inputValue(), draft, 'late metrics overview must preserve the newly created draft');
+    });
+  } finally {
+    releaseOldRead();
+    await page.unroute(growthUrl, delayOldRead);
+  }
   cycleId = await readCurrentCycleId(page);
 
   const exportedResponse = await page.request.get(`${baseUrl}/api/projects/${projectId}/growth/cycles/${cycleId}/export?format=json`);
