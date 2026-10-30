@@ -1470,7 +1470,7 @@
     const project = activeProject();
     const target = field("#discovery-list");
     if (!target) return;
-    const prospects = state.discoveryData?.project_id === project?.id ? state.discoveryData.prospects || [] : [];
+    const prospects = project && state.discoveryData?.project_id === project.id ? state.discoveryData.prospects || [] : [];
     const known = new Set(prospects.map(p => p.id));
     state.discoverySelection = new Set([...state.discoverySelection].filter(id => known.has(id)));
     target.classList.toggle("empty", !prospects.length);

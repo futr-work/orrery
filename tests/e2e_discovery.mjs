@@ -37,7 +37,24 @@ try {
   page.on('console',m=>{if(m.type()==='error'&&!m.text().startsWith('Failed to load resource:'))errors.push(m.text());});
   page.on('request',r=>requests.push({method:r.method(),url:r.url()}));
   await page.route('**/*',route=>{if(!route.request().url().startsWith(origin)) {external.push(route.request().url());return route.abort();}return route.continue();});
-  await page.goto(origin);
+  await check('Improve pages opens safely while initial brand data is still loading',async()=>{
+    let releaseBootstrap;
+    let capturedBootstrap;
+    const held=new Promise(resolve=>{releaseBootstrap=resolve;});
+    const captured=new Promise(resolve=>{capturedBootstrap=resolve;});
+    const holdBootstrap=async route=>{
+      const response=await route.fetch();capturedBootstrap();await held;await route.fulfill({response});
+    };
+    await page.route(origin+'/api/bootstrap',holdBootstrap,{times:1});
+    try {
+      await page.goto(origin,{waitUntil:'domcontentloaded'});
+      await captured;
+      await page.locator('#nav-improve').click();
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+      assert.deepEqual(errors,[], 'early workspace navigation must not dereference a missing project or ledger');
+    } finally {releaseBootstrap();await page.unroute(origin+'/api/bootstrap',holdBootstrap);}
+    await page.locator('#growth-project-select option').first().waitFor({state:'attached'});
+  });
   const bootstrap=await (await page.request.get(origin+'/api/bootstrap')).json();
   const project=bootstrap.projects.find(p=>p.domain==='quoteotter.example');assert.ok(project);
   const endpoint=origin+`/api/projects/${project.id}/discovery`;
