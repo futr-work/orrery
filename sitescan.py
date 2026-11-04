@@ -473,6 +473,10 @@ class PageHTMLParser(HTMLParser):
         self.h1: list[str] = []
         self.h2: list[str] = []
         self.scripts: list[str] = []
+        self.images: list[dict[str, Any]] = []
+        self.heading_levels: list[int] = []
+        self.has_js_container: bool = False
+        self.has_bot_challenge: bool = False
         self._capture: str | None = None
         self._script_type = ""
         self._buffer: list[str] = []
@@ -485,11 +489,31 @@ class PageHTMLParser(HTMLParser):
         lower = tag.lower()
         if self._anchor_href and lower not in CONTENT_VOID_TAGS:
             self._anchor_depth += 1
-        if lower == "title":
+        if lower == "img":
+            src = attr.get("src", "")
+            alt_val = attr.get("alt")
+            self.images.append({
+                "src": src,
+                "alt": alt_val or "",
+                "has_alt": alt_val is not None,
+            })
+        elif lower in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            try:
+                self.heading_levels.append(int(lower[1]))
+            except ValueError:
+                pass
+            if lower in {"h1", "h2"}:
+                self._capture = lower
+                self._buffer = []
+        elif lower in {"div", "main", "section"}:
+            tag_id = (attr.get("id") or "").lower()
+            if tag_id in {"root", "__next", "app", "main-app"}:
+                self.has_js_container = True
+            tag_class = (attr.get("class") or "").lower()
+            if "cf-browser-verification" in tag_class or "cf-challenge" in tag_class:
+                self.has_bot_challenge = True
+        elif lower == "title":
             self._capture = "title"
-            self._buffer = []
-        elif lower in {"h1", "h2"}:
-            self._capture = lower
             self._buffer = []
         elif lower == "script":
             self._script_type = attr.get("type", "").lower()
@@ -516,6 +540,9 @@ class PageHTMLParser(HTMLParser):
             self._anchor_buffer.append(data)
         if self._capture:
             self._buffer.append(data)
+        low = data.lower()
+        if "cloudflare ray id" in low or "checking your browser" in low or "cf-browser-verification" in low:
+            self.has_bot_challenge = True
 
     def handle_endtag(self, tag: str) -> None:
         lower = tag.lower()
@@ -1385,6 +1412,16 @@ def page_from_document(
     recorded_hrefs = {record.get("href", "") for record in anchor_records}
     anchor_records.extend({"href": href, "anchor_text": ""} for href in parsed.anchors if href not in recorded_hrefs)
     links, excluded_links, links_truncated, link_edges = extract_link_evidence(raw_html, final_url, allowed_hosts, allowed_ports or {80, 443}, anchor_records)
+    images_count = len(parsed.images)
+    images_missing_alt = sum(1 for img in parsed.images if not img.get("has_alt") or not img.get("alt", "").strip())
+    heading_skips: list[tuple[int, int]] = []
+    for prev, curr in zip(parsed.heading_levels, parsed.heading_levels[1:]):
+        if curr > prev + 1:
+            heading_skips.append((prev, curr))
+    word_count = len(re.findall(r"\b\w+\b", text))
+    status_code = int(document.get("status_code") or 0)
+    is_js_rendering_suspected = bool(parsed.has_js_container and word_count < 30 and len(links) == 0)
+    is_bot_blocked = bool(parsed.has_bot_challenge or status_code in {403, 429})
     return {
         "id": f"page_{index:03d}",
         "url": final_url,
@@ -1398,7 +1435,12 @@ def page_from_document(
         "h2": parsed.h2[:12],
         "schema_types": types,
         "jsonld_errors": jsonld_errors,
-        "word_count": len(re.findall(r"\b\w+\b", text)),
+        "word_count": word_count,
+        "images_count": images_count,
+        "images_missing_alt_count": images_missing_alt,
+        "heading_skips": [f"H{prev}->H{curr}" for prev, curr in heading_skips],
+        "is_js_rendering_suspected": is_js_rendering_suspected,
+        "is_bot_blocked": is_bot_blocked,
         "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
         "text_excerpt": short_words(text, 45),
         "content_evidence": content_evidence,
@@ -1801,6 +1843,218 @@ def build_findings(pages: list[dict[str, Any]], warnings: list[str]) -> list[dic
                 "Re-scan and verify schema types appear in raw HTML.",
             )
         )
+    server_error_pages = [page for page in pages if int(page.get("status_code") or 0) >= 500]
+    if server_error_pages:
+        findings.append(
+            finding(
+                "technical",
+                "Server error responses (5xx) observed",
+                "critical",
+                f"{len(server_error_pages)} captured page(s) returned a 5xx server error.",
+                page_evidence(server_error_pages, "status_code", None),
+                "Investigate server logs and fix underlying runtime errors causing 5xx responses.",
+                "Re-scan and verify the affected URLs return 200 OK responses.",
+            )
+        )
+    blocked_pages = [page for page in pages if page.get("is_bot_blocked") or int(page.get("status_code") or 0) in {403, 429}]
+    if blocked_pages:
+        findings.append(
+            finding(
+                "technical",
+                "Crawler was blocked or rate limited",
+                "high",
+                f"{len(blocked_pages)} captured page(s) returned bot challenge, 403, or 429 responses.",
+                page_evidence(blocked_pages, "status_code", None),
+                "Allowlist the crawler user agent or configure crawler access in your WAF/CDN.",
+                "Re-scan and confirm pages are reachable without access challenges.",
+            )
+        )
+    status_by_url = {page.get("url"): int(page.get("status_code") or 0) for page in pages if page.get("url")}
+    status_by_key = {url_key(page.get("url", "")): int(page.get("status_code") or 0) for page in pages if page.get("url")}
+    broken_link_pages: list[dict[str, Any]] = []
+    broken_link_evidence: list[dict[str, Any]] = []
+    for page in pages:
+        page_broken = []
+        for target in page.get("internal_links", []):
+            target_status = status_by_url.get(target) or status_by_key.get(url_key(target), 0)
+            if target_status >= 400:
+                page_broken.append((target, target_status))
+        if page_broken:
+            broken_link_pages.append(page)
+            for target, code in page_broken[:3]:
+                broken_link_evidence.append({
+                    "page_id": page.get("id", ""),
+                    "url": page.get("url", ""),
+                    "field": "internal_links",
+                    "observed": f"Links to {target} (HTTP {code})",
+                })
+    if broken_link_evidence:
+        findings.append(
+            finding(
+                "technical",
+                "Broken internal links observed",
+                "high",
+                f"{len(broken_link_pages)} captured page(s) link to internal URLs returning error status.",
+                broken_link_evidence,
+                "Update broken links to point to valid destination URLs or remove obsolete links.",
+                "Re-scan and confirm internal links return successful HTTP responses.",
+            )
+        )
+    js_rendering_pages = [page for page in pages if page.get("is_js_rendering_suspected")]
+    if js_rendering_pages:
+        findings.append(
+            finding(
+                "technical",
+                "JavaScript rendering suspected on client-side container pages",
+                "medium",
+                f"{len(js_rendering_pages)} captured page(s) appear to require client-side JavaScript execution.",
+                page_evidence(js_rendering_pages, "word_count", None),
+                "Implement server-side rendering or static pre-rendering so crawlers can index content.",
+                "Re-scan and verify static HTML contains readable text and links.",
+            )
+        )
+    multiple_h1_pages = [page for page in pages if len(page.get("h1", [])) > 1]
+    if multiple_h1_pages:
+        findings.append(
+            finding(
+                "content",
+                "Multiple H1 headings observed",
+                "low",
+                f"{len(multiple_h1_pages)} captured page(s) have more than one H1 heading.",
+                page_evidence(multiple_h1_pages, "h1", None),
+                "Retain one primary H1 heading per page and demote secondary headings to H2 or H3.",
+                "Re-scan and verify each page has at most one H1 heading.",
+            )
+        )
+    missing_alt_pages = [page for page in pages if int(page.get("images_missing_alt_count") or 0) > 0]
+    if missing_alt_pages:
+        findings.append(
+            finding(
+                "content",
+                "Images missing alt text observed",
+                "low",
+                f"{len(missing_alt_pages)} captured page(s) contain images without alt attributes.",
+                page_evidence(missing_alt_pages, "images_missing_alt_count", None),
+                "Add descriptive alt text to images to improve accessibility and image search indexing.",
+                "Re-scan and confirm all content images include descriptive alt text.",
+            )
+        )
+    desc_counts: dict[str, list[dict[str, Any]]] = {}
+    for page in pages:
+        desc = normalize_space(str(page.get("meta_description") or "")).lower()
+        if len(desc) > 10:
+            desc_counts.setdefault(desc, []).append(page)
+    duplicate_desc_pages = [page for group in desc_counts.values() if len(group) > 1 for page in group]
+    if duplicate_desc_pages:
+        findings.append(
+            finding(
+                "content",
+                "Duplicate meta descriptions observed",
+                "low",
+                f"{len(duplicate_desc_pages)} captured page(s) share identical meta descriptions.",
+                page_evidence(duplicate_desc_pages, "meta_description", None),
+                "Write unique, compelling meta descriptions tailored to each page's specific topic.",
+                "Re-scan and verify each page has a unique meta description.",
+            )
+        )
+    content_counts: dict[str, list[dict[str, Any]]] = {}
+    for page in pages:
+        chash = page.get("content_hash")
+        words = int(page.get("word_count") or 0)
+        if chash and words >= 20:
+            content_counts.setdefault(chash, []).append(page)
+    duplicate_content_pages = [page for group in content_counts.values() if len(group) > 1 for page in group]
+    if duplicate_content_pages:
+        findings.append(
+            finding(
+                "content",
+                "Duplicate page content observed",
+                "medium",
+                f"{len(duplicate_content_pages)} captured page(s) serve identical visible text across different URLs.",
+                page_evidence(duplicate_content_pages, "content_hash", None),
+                "Consolidate duplicate pages using 301 redirects or specify rel=canonical to the preferred version.",
+                "Re-scan and confirm unique URLs serve distinct content.",
+            )
+        )
+    long_title_pages = [page for page in pages if len(str(page.get("title") or "")) > 60]
+    if long_title_pages:
+        findings.append(
+            finding(
+                "content",
+                "Page titles exceed recommended length",
+                "info",
+                f"{len(long_title_pages)} captured page(s) have titles exceeding 60 characters.",
+                page_evidence(long_title_pages, "title", None),
+                "Shorten titles to roughly 50-60 characters so search results do not truncate them.",
+                "Re-scan and verify titles are within recommended character limits.",
+            )
+        )
+    short_title_pages = [page for page in pages if 0 < len(str(page.get("title") or "").strip()) < 10]
+    if short_title_pages:
+        findings.append(
+            finding(
+                "content",
+                "Page titles shorter than recommended length",
+                "info",
+                f"{len(short_title_pages)} captured page(s) have titles shorter than 10 characters.",
+                page_evidence(short_title_pages, "title", None),
+                "Expand brief titles into descriptive summaries (30-60 characters) stating page purpose.",
+                "Re-scan and verify titles adequately describe each page.",
+            )
+        )
+    long_desc_pages = [page for page in pages if len(str(page.get("meta_description") or "")) > 160]
+    if long_desc_pages:
+        findings.append(
+            finding(
+                "content",
+                "Meta descriptions exceed recommended length",
+                "info",
+                f"{len(long_desc_pages)} captured page(s) have meta descriptions exceeding 160 characters.",
+                page_evidence(long_desc_pages, "meta_description", None),
+                "Trim meta descriptions to 70-160 characters to prevent snippet truncation.",
+                "Re-scan and confirm meta descriptions fit standard search snippet lengths.",
+            )
+        )
+    short_desc_pages = [page for page in pages if 0 < len(str(page.get("meta_description") or "").strip()) < 70]
+    if short_desc_pages:
+        findings.append(
+            finding(
+                "content",
+                "Meta descriptions shorter than recommended length",
+                "info",
+                f"{len(short_desc_pages)} captured page(s) have meta descriptions shorter than 70 characters.",
+                page_evidence(short_desc_pages, "meta_description", None),
+                "Expand short descriptions to 70-160 characters with relevant context and call to action.",
+                "Re-scan and verify descriptions provide sufficient summary detail.",
+            )
+        )
+    skip_pages = [page for page in pages if page.get("heading_skips")]
+    if skip_pages:
+        findings.append(
+            finding(
+                "content",
+                "Heading hierarchy order skips observed",
+                "info",
+                f"{len(skip_pages)} captured page(s) skip heading levels (e.g. H1 followed directly by H3).",
+                page_evidence(skip_pages, "heading_skips", None),
+                "Restructure headings to descend incrementally (H1 -> H2 -> H3) for semantic clarity.",
+                "Re-scan and verify heading levels follow sequential hierarchy.",
+            )
+        )
+    if len(pages) > 1:
+        dead_end_pages = [page for page in pages if int(page.get("status_code") or 0) == 200 and int(page.get("word_count") or 0) >= 20 and not page.get("internal_links")]
+        if dead_end_pages:
+            findings.append(
+                finding(
+                    "technical",
+                    "Pages without outgoing internal links observed",
+                    "info",
+                    f"{len(dead_end_pages)} captured page(s) have no outgoing internal links (dead ends).",
+                    page_evidence(dead_end_pages, "internal_link_count", 0),
+                    "Add internal navigation or contextual links so users and crawlers can continue exploring.",
+                    "Re-scan and confirm pages link to relevant related pages or parent categories.",
+                )
+            )
     return findings
 
 
