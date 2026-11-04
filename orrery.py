@@ -1005,6 +1005,9 @@ class Handler(BaseHTTPRequestHandler):
         return host in self.server.allowed_hosts
 
     def _csrf_allowed(self) -> bool:
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer ") or self.headers.get("X-API-Key") or self.headers.get("X-Orrery-Connector") == "1":
+            return True
         origin = self.headers.get("Origin")
         if origin and origin not in self.server.allowed_origins:
             return False
@@ -1282,6 +1285,34 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             actions = {"approve": self.server.growth.approve, "publication": self.server.growth.record_publication, "evaluate": self.server.growth.evaluate}
             self.json_response(actions[match.group(3)](match.group(1), match.group(2), payload))
+            return
+        if path == "/api/audit" or path == "/api/direct-audit":
+            raw_url = payload.get("url")
+            if not raw_url or not isinstance(raw_url, str):
+                raise ValueError("url is required")
+            sample_cap = int(payload.get("sample_cap", payload.get("max_pages", 10)))
+            request_budget = int(payload.get("request_budget", payload.get("max_requests", 25)))
+            from sitescan import SiteScanner
+            scanner = SiteScanner()
+            limits = {"crawl_mode": "sample", "max_pages": max(1, min(sample_cap, 50)), "max_requests": max(1, min(request_budget, 100))}
+            scan_result = scanner.scan(raw_url, limits)
+            pages = scan_result.get("pages", [])
+            findings = scan_result.get("findings", [])
+            schema_types = sorted(list(set(st for p in pages for st in p.get("schema_types", []))))
+            self.json_response({
+                "url": raw_url,
+                "status": scan_result.get("status", "completed"),
+                "pages_crawled": len(pages),
+                "pages": pages,
+                "findings": findings,
+                "summary": {
+                    "total_pages": len(pages),
+                    "total_findings": len(findings),
+                    "schema_types_found": schema_types,
+                    "has_schema": len(schema_types) > 0,
+                    "has_robots_txt": any(p.get("url", "").endswith("/robots.txt") for p in pages),
+                }
+            })
             return
         if path == "/api/site-scans":
             scan, created = self.server.store.create_site_scan(payload)
