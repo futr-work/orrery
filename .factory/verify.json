@@ -1,0 +1,7 @@
+{
+  "install": [],
+  "verify": [
+    "python3 -m py_compile orrery.py swarm.py providers.py sitescan.py",
+    "python3 -m unittest discover -s tests -v"
+  ]
+}

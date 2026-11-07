@@ -193,6 +193,8 @@ draft workflow. See [the runtime integration](docs/backlinko-runtime.md) for the
 active behavior, source boundaries and remaining roadmap. Inspect the loaded
 catalog with `GET /api/knowledge`; open **Improve pages** for **Why this draft**.
 
+Automated verification commands are declared in `.factory/verify.json` (Python syntax compilation and unit test suite).
+
 ```sh
 python3 -m unittest discover -s tests -v
 python3 -m py_compile orrery.py swarm.py providers.py sitescan.py
