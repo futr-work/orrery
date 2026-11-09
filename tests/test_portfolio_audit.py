@@ -1,4 +1,6 @@
 import unittest
+import json
+from pathlib import Path
 
 from portfolio_audit import build_portfolio_audit
 
@@ -51,6 +53,50 @@ class PortfolioAuditTests(unittest.TestCase):
         item["ai_observations"] = [{"query": "best care navigation"}]
         with self.assertRaisesRegex(ValueError, "AI observations require"):
             build_portfolio_audit({"properties": [item]})
+
+    def test_timestamped_public_observations_create_review_only_issue_drafts(self):
+        item = property_record()
+        item["scan"]["findings"] = []
+        item["observations"] = [{
+            "title": "No organization identity page in captured navigation",
+            "category": "authority", "severity": "medium", "status": "supported_observation",
+            "observed_at": "2026-11-09T13:00:00Z", "evidence_kind": "rendered_browser",
+            "evidence": [{"url": "https://mediwells.example/", "observed": "Captured navigation"}],
+            "proposed_action": "Add an organization identity page.",
+            "verification_plan": "Render the page and inspect navigation.",
+        }]
+        report = build_portfolio_audit({"properties": [item]})
+        self.assertEqual(report["priority_matrix"][0]["evidence_kind"], "rendered_browser")
+        self.assertEqual(report["priority_matrix"][0]["observation_timestamp"], "2026-11-09T13:00:00Z")
+        self.assertEqual(report["issue_drafts"][0]["repository"], "owner/mediwells")
+        self.assertEqual(report["issue_drafts"][0]["status"], "draft_for_operator_review")
+
+    def test_rejects_unreceipted_supplemental_observations(self):
+        item = property_record()
+        item["observations"] = [{"title": "Speculation"}]
+        with self.assertRaisesRegex(ValueError, "observations require observed_at and evidence"):
+            build_portfolio_audit({"properties": [item]})
+
+    def test_checked_in_portfolio_receipts_and_handoff_are_bounded_and_complete(self):
+        root = Path(__file__).resolve().parents[1]
+        receipts = json.loads((root / "docs/audits/evidence-receipts-2026-11-09.json").read_text())
+        report = (root / "docs/audits/portfolio-authority-audit-2026-11-09.md").read_text()
+        self.assertEqual(len(receipts["receipts"]), 6)
+        self.assertEqual({item["id"] for item in receipts["receipts"]}, {
+            "scan_b7081fe33616922c", "scan_f215fdf6209e3eaf", "scan_37c5fc3ce688e052",
+            "scan_aa7e1e32d80c6419", "scan_5cf13bca74ebbbed", "scan_236a5b50b0899208",
+        })
+        self.assertTrue(all(item["status"] == "partial" for item in receipts["receipts"]))
+        callfinix = next(item for item in receipts["receipts"] if item["property"].startswith("CallFinix"))
+        self.assertIsNone(callfinix["canonical_domain"])
+        self.assertIn("not evidence", callfinix["identity_warning"])
+        for domain in ("mediwells.com", "quoteotter.com", "assuredfinalexpense.com", "callexchange.io", "birthverse.com"):
+            self.assertIn(domain, report)
+        for section in ("Cross-portfolio priority matrix", "Bounded AI-answer and citation check",
+                        "Site-specific follow-up issue drafts", "CallFinix"):
+            self.assertIn(section, report)
+        self.assertIn("unresolved: registry", report)
+        self.assertIn("no GitHub issues were opened", report)
 
 
 if __name__ == "__main__":

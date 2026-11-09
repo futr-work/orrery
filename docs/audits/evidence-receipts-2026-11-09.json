@@ -1,0 +1,69 @@
+{
+  "observed_at": "2026-11-09T21:33:07Z",
+  "command": "SiteScanner().scan(url, {\"crawl_mode\":\"full\",\"max_pages\":50,\"max_requests\":100,\"max_seconds\":45})",
+  "environment_result": "Outbound fetches were unavailable; receipts are retained as partial evidence and do not support page-level conclusions.",
+  "receipts": [
+    {
+      "property": "MediWells",
+      "canonical_domain": "mediwells.com",
+      "id": "scan_b7081fe33616922c",
+      "created_at": "2026-11-09T21:32:09Z",
+      "status": "partial",
+      "stopping_reason": "robots_unavailable",
+      "coverage": {"discovered": 1, "checked": 0, "remaining": 1, "failed": 0, "blocked": 0, "sitemaps_checked": 0},
+      "resource": {"type": "robots", "url": "https://mediwells.com/robots.txt", "status": "unavailable"}
+    },
+    {
+      "property": "QuoteOtter",
+      "canonical_domain": "quoteotter.com",
+      "id": "scan_f215fdf6209e3eaf",
+      "created_at": "2026-11-09T21:32:09Z",
+      "status": "partial",
+      "stopping_reason": "robots_unavailable",
+      "coverage": {"discovered": 1, "checked": 0, "remaining": 1, "failed": 0, "blocked": 0, "sitemaps_checked": 0},
+      "resource": {"type": "robots", "url": "https://quoteotter.com/robots.txt", "status": "unavailable"}
+    },
+    {
+      "property": "CallFinix (unconfirmed-domain probe only)",
+      "canonical_domain": null,
+      "probed_domain": "callfinix.com",
+      "id": "scan_37c5fc3ce688e052",
+      "created_at": "2026-11-09T21:32:09Z",
+      "status": "partial",
+      "stopping_reason": "robots_unavailable",
+      "coverage": {"discovered": 1, "checked": 0, "remaining": 1, "failed": 0, "blocked": 0, "sitemaps_checked": 0},
+      "resource": {"type": "robots", "url": "https://callfinix.com/robots.txt", "status": "unavailable"},
+      "identity_warning": "This failed probe is not evidence that callfinix.com is the canonical CallFinix domain."
+    },
+    {
+      "property": "Assured Final Expense",
+      "canonical_domain": "assuredfinalexpense.com",
+      "id": "scan_aa7e1e32d80c6419",
+      "created_at": "2026-11-09T21:33:07Z",
+      "status": "partial",
+      "stopping_reason": "robots_unavailable",
+      "coverage": {"discovered": 1, "checked": 0, "remaining": 1, "failed": 0, "blocked": 0, "sitemaps_checked": 0},
+      "resource": {"type": "robots", "url": "https://assuredfinalexpense.com/robots.txt", "status": "unavailable"}
+    },
+    {
+      "property": "CallExchange",
+      "canonical_domain": "callexchange.io",
+      "id": "scan_5cf13bca74ebbbed",
+      "created_at": "2026-11-09T21:33:07Z",
+      "status": "partial",
+      "stopping_reason": "robots_unavailable",
+      "coverage": {"discovered": 1, "checked": 0, "remaining": 1, "failed": 0, "blocked": 0, "sitemaps_checked": 0},
+      "resource": {"type": "robots", "url": "https://callexchange.io/robots.txt", "status": "unavailable"}
+    },
+    {
+      "property": "BirthVerse",
+      "canonical_domain": "birthverse.com",
+      "id": "scan_236a5b50b0899208",
+      "created_at": "2026-11-09T21:33:07Z",
+      "status": "partial",
+      "stopping_reason": "robots_unavailable",
+      "coverage": {"discovered": 1, "checked": 0, "remaining": 1, "failed": 0, "blocked": 0, "sitemaps_checked": 0},
+      "resource": {"type": "robots", "url": "https://birthverse.com/robots.txt", "status": "unavailable"}
+    }
+  ]
+}

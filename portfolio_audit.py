@@ -86,7 +86,13 @@ def build_portfolio_audit(payload: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(observation, dict) or any(not observation.get(key) for key in required):
                 raise ValueError("AI observations require query, surface, observed_at, and evidence_urls")
             observed_queries.add(str(observation["query"]).strip())
-        for finding in scan.get("findings") or []:
+        supplemental = item.get("observations") or []
+        if not isinstance(supplemental, list):
+            raise ValueError("observations must be a list")
+        for observation in supplemental:
+            if not isinstance(observation, dict) or not observation.get("observed_at") or not observation.get("evidence"):
+                raise ValueError("observations require observed_at and evidence")
+        for finding in list(scan.get("findings") or []) + supplemental:
             evidence = finding.get("evidence") or []
             if not evidence:
                 continue
@@ -104,6 +110,8 @@ def build_portfolio_audit(payload: dict[str, Any]) -> dict[str, Any]:
                 "recommendation": str(finding.get("proposed_action") or "Review the captured observation."),
                 "verification": str(finding.get("verification_plan") or "Re-run the saved-site audit."),
                 "impact_status": str(finding.get("impact_status") or "unmeasured"),
+                "observation_timestamp": finding.get("observed_at") or scan["created_at"],
+                "evidence_kind": finding.get("evidence_kind") or "orrery_public_html_scan",
             }
             action["priority_score"] = _priority(action)
             actions.append(action)
@@ -142,12 +150,31 @@ def build_portfolio_audit(payload: dict[str, Any]) -> dict[str, Any]:
                                     else "authority_investment" if action["workstream"] == "entity_authority"
                                     else "long_term_content_opportunity")
         action["issue_draft_status"] = "ready_for_operator_review" if action["owning_repository"] else "blocked_unresolved_repository"
+    issue_drafts = []
+    for prop in normalized:
+        property_actions = [action for action in actions if action["canonical_domain"] == prop["canonical_domain"]]
+        if not prop["owning_repository"] or not property_actions:
+            continue
+        issue_drafts.append({
+            "repository": prop["owning_repository"],
+            "property": prop["name"],
+            "status": "draft_for_operator_review",
+            "title": f"SEO: implement prioritized fixes for {prop['name']}",
+            "body": {
+                "evidence_id": prop["evidence_id"],
+                "canonical_domain": prop["canonical_domain"],
+                "actions": [{key: action[key] for key in ("rank", "title", "recommendation", "verification", "evidence")}
+                            for action in property_actions],
+                "guardrail": "Do not publish or deploy until the operator approves this draft.",
+            },
+        })
     return {
         "schema_version": 1, "target_pod": "authority-seo-pod",
         "synthesis_status": "awaiting_pod_and_operator_review",
         "domain_list": [item["canonical_domain"] for item in normalized], "evidence_ids": evidence_ids,
         "properties": normalized, "priority_matrix": actions,
-        "issue_creation": "not_performed; draft site-specific issues only after operator review",
+        "issue_drafts": issue_drafts,
+        "issue_creation": "not_performed; drafts require operator review",
         "evidence_boundaries": [
             "Public raw-HTML scans do not prove indexing, rendered schema, performance, or AI citations.",
             "No Search Console, analytics, backlink, paid-tool, or customer-outcome data was inferred.",
