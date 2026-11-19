@@ -556,7 +556,7 @@ test('plain email headers and missing Access configuration are never authenticat
 });
 
 test('machine credential admits only the exact audit operation on the configured host', async () => {
-  const env = {PUBLIC_ORIGIN: origin, ORRERY_AUDIT_TOKEN: token};
+  const env = {PUBLIC_ORIGIN: origin, ORRERY_AUDIT_TOKEN_SHA256: Buffer.from(await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(token))).toString('hex')};
   const call = (url, method, credential) => authorizeRequest(new Request(url, {
     method, headers: {Authorization: 'Bearer ' + credential}
   }), env, {crypto: webcrypto});
