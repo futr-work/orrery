@@ -1,0 +1,23 @@
+{
+  "domain": "birthverse.com",
+  "brand": "BirthVerse",
+  "question_set": "birthverse-buyer-questions",
+  "version": "1",
+  "country": "us",
+  "depth": 10,
+  "model": "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+  "questions": [
+    {
+      "id": "verse-by-date",
+      "question": "Where can I find a Bible verse for my birthday using just my month and day?"
+    },
+    {
+      "id": "share-verse",
+      "question": "Which sites let me find and share a birthday Bible verse without creating an account?"
+    },
+    {
+      "id": "birthday-card",
+      "question": "Where can I find a date-specific Scripture verse to include in a birthday card?"
+    }
+  ]
+}

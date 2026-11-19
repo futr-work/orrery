@@ -1,0 +1,23 @@
+{
+  "domain": "mediwells.com",
+  "brand": "MediWells",
+  "question_set": "mediwells-buyer-questions",
+  "version": "1",
+  "country": "us",
+  "depth": 10,
+  "model": "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+  "questions": [
+    {
+      "id": "online-visit",
+      "question": "Where can I learn what happens during an online medical consultation before I book one?"
+    },
+    {
+      "id": "visit-cost",
+      "question": "Which online care sites explain what a visit costs and what prescription charges might be separate?"
+    },
+    {
+      "id": "visit-follow-up",
+      "question": "Which online care services explain how patients can get follow-up help after a virtual visit?"
+    }
+  ]
+}

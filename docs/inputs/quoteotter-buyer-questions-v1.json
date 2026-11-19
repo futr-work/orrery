@@ -1,0 +1,23 @@
+{
+  "domain": "quoteotter.com",
+  "brand": "QuoteOtter",
+  "question_set": "quoteotter-buyer-questions",
+  "version": "1",
+  "country": "us",
+  "depth": 10,
+  "model": "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+  "questions": [
+    {
+      "id": "home-services",
+      "question": "Where can I compare home service quote options by ZIP code before submitting a request?"
+    },
+    {
+      "id": "moving",
+      "question": "Which sites help me compare moving quote options in my area before contacting movers?"
+    },
+    {
+      "id": "multi-service",
+      "question": "Where can I look for home service and insurance quote options in one place?"
+    }
+  ]
+}
