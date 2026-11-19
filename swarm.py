@@ -696,13 +696,18 @@ class MissionRunner:
             and url_matches_domain(source.get("url", ""), project.get("domain", ""))
         )
 
-    def run_forge(self, mission_id: str, finding_id: str, candidate: str | None) -> dict[str, Any]:
+    def run_forge(self, mission_id: str, finding_id: str, candidate: str | None, *, source_id: str = "") -> dict[str, Any]:
         mission = self.store.get_mission(mission_id)
         if mission["status"] not in {"completed", "partial"}:
             raise ValueError(f"Forge is not running for terminal or cancelled mission state: {mission['status']}")
         project = mission.get("project_snapshot") or self.store.get_project(mission["project_id"])
         finding = next((item for item in mission["findings"] if item["id"] == finding_id), None)
-        if not finding:
+        if source_id:
+            if finding_id or not candidate:
+                raise ValueError("Select one captured page and supply candidate copy")
+            # _forge_target validates ownership, captured text and source identity.
+            finding = {"target_source_id": source_id}
+        elif not finding:
             raise ValueError("finding_id was not found on this mission")
         if not mission["answers"] or not mission["sources"]:
             raise ValueError("Forge requires preserved mission answers and sources")

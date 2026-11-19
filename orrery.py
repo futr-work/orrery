@@ -1357,6 +1357,7 @@ class Handler(BaseHTTPRequestHandler):
                 match.group(1),
                 clean_text(payload.get("finding_id"), 80),
                 clean_text(payload.get("candidate"), 4000) or None,
+                source_id=clean_text(payload.get("source_id"), 180),
             )
             self.json_response(mission)
             return
