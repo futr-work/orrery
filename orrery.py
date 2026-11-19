@@ -1005,9 +1005,6 @@ class Handler(BaseHTTPRequestHandler):
         return host in self.server.allowed_hosts
 
     def _csrf_allowed(self) -> bool:
-        auth = self.headers.get("Authorization", "")
-        if auth.startswith("Bearer ") or self.headers.get("X-API-Key") or self.headers.get("X-Orrery-Connector") == "1":
-            return True
         origin = self.headers.get("Origin")
         if origin and origin not in self.server.allowed_origins:
             return False
@@ -1310,7 +1307,7 @@ class Handler(BaseHTTPRequestHandler):
                     "total_findings": len(findings),
                     "schema_types_found": schema_types,
                     "has_schema": len(schema_types) > 0,
-                    "has_robots_txt": any(p.get("url", "").endswith("/robots.txt") for p in pages),
+                    "has_robots_txt": any(r.get("url", "").endswith("/robots.txt") and r.get("status") == 200 for r in scan_result.get("resources", [])),
                 }
             })
             return

@@ -22,7 +22,7 @@ class AuditApiTests(unittest.TestCase):
         req = urllib.request.Request(
             f"{self.base_url}/api/audit",
             data=json.dumps({}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-Orrery-Connector": "1"},
+            headers={"Content-Type": "application/json", "X-CSRF-Token": self.server.csrf_token},
             method="POST",
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -52,7 +52,7 @@ class AuditApiTests(unittest.TestCase):
         req = urllib.request.Request(
             f"{self.base_url}/api/audit",
             data=json.dumps({"url": "https://example.com/", "max_pages": 3}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test-hub-token"},
+            headers={"Content-Type": "application/json", "X-CSRF-Token": self.server.csrf_token},
             method="POST",
         )
         with urllib.request.urlopen(req) as resp:
