@@ -158,3 +158,5 @@ Validation: 343 Python tests passed; the hosted client changes passed a focused
 18-test rerun; 32 controller tests and 47 interface checks passed. The temporary
 deployment Access service token and its test policy are removed after acceptance;
 the Walter operator login remains the entry point.
+
+The Authority SEO Pod uses its existing bearer on `POST /api/audit` through the Orrery service binding. Configure `ORRERY_AUDIT_TOKEN_SHA256` as the lowercase hexadecimal SHA-256 digest of that bearer, with whitespace trimmed before hashing. Rotate the digest when the pod credential rotates.
