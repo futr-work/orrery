@@ -101,6 +101,7 @@ class MeasurementService:
         self.store = store
         self.max_db_bytes = None
         with closing(store._connect()) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS measurement_portfolio (inventory TEXT, domain TEXT, role TEXT, digest TEXT, PRIMARY KEY(inventory,domain))")
             conn.execute("CREATE TABLE IF NOT EXISTS measurement_sources (digest TEXT PRIMARY KEY, content BLOB NOT NULL, extension TEXT NOT NULL)")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS measurement_receipts (
@@ -152,6 +153,8 @@ class MeasurementService:
             domains = PRIORITY_DOMAINS.union(row[0].lower() for row in conn.execute(
                 "SELECT DISTINCT domain FROM projects WHERE domain <> ''")
                 if not row[0].lower().endswith(".example"))
+            membership = {row["domain"]: dict(row) for row in conn.execute("SELECT * FROM measurement_portfolio")}
+            domains.update(membership)
             rows = conn.execute("SELECT * FROM measurement_receipts "
                                 "ORDER BY end_date DESC, start_date DESC, rowid DESC").fetchall()
         by_domain = {domain: {} for domain in domains}
@@ -174,7 +177,7 @@ class MeasurementService:
                                   "delta": value - previous if value is not None and previous is not None else None,
                                   "history": observations})
             missing = sorted(set(METRIC_UNITS) - {key[0] for key in series})
-            properties.append({"domain": domain, "series": summaries, "missing_metrics": missing})
+            properties.append({"domain": domain, "inventory": membership.get(domain), "series": summaries, "missing_metrics": missing})
         return {"properties": properties, "weekly_search": _weekly_search(properties)}
 
 

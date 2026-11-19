@@ -26,3 +26,5 @@ The original bytes and normalized observations share one SQLite transaction. Re-
 ## Interpret coverage
 
 A zero denominator has no rate. A test click, an indexing request, a published page or a completed crawl cannot establish organic traffic or conversions. Use the measurement API for dated URL Inspection observations and verified signup-click numerators and denominators. Keep signup intent distinct from a completed signup. New domains appear when a real project or a validated receipt introduces them.
+
+To reconcile the declared portfolio, run `scripts/import_portfolio_coverage.py` with the Authority Network's current `PORTFOLIO.md` and the target local `--data-dir`. This includes literal hostnames labeled business-product or owned authority plus existing real Orrery projects and measured domains. Ambiguous grouped labels are reported for resolution. Membership is a coverage obligation, not proof of a live website or measured performance.
