@@ -21,7 +21,7 @@ import urllib.parse
 from typing import Any
 
 from orrery import (
-    DiscoveryService, GrowthService, Handler, MissionRunner, MissionStore, NvidiaChatProvider,
+    DiscoveryService, GrowthService, Handler, MeasurementService, MissionRunner, MissionStore, NvidiaChatProvider,
     OpenAIResponsesProvider, OrreryHTTPServer, ProcessConfig, WorkerIntegrationService,
 )
 
@@ -59,6 +59,7 @@ def _prepare_state(data_dir: Path, *, empty: bool) -> MissionStore:
     store._init_db()
     growth = GrowthService(store)
     DiscoveryService(store)
+    MeasurementService(store)
     WorkerIntegrationService(store, growth)
     if empty:
         store._seed_projects()
@@ -84,6 +85,7 @@ class CloudflareHTTPServer(OrreryHTTPServer):
         self.ready = False
         self.boot_id = secrets.token_urlsafe(24)
         super().__init__(server_address, CloudflareHandler, store, runner, config)
+        self.measurement.max_db_bytes = MAX_DATABASE_BYTES
         port = self.server_address[1]
         self.allowed_hosts.add(urllib.parse.urlsplit(public_origin).netloc)
         self.allowed_hosts.add(f"container:{port}")

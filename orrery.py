@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -27,6 +29,7 @@ from nvidia import NVIDIA_MODEL_NAME, NvidiaChatProvider
 from swarm import MissionRunner, iso_now, new_id
 from sitescan import SiteScanner, compare_scans, normalize_scan_url, normalize_scan_limits
 from growth import GrowthService
+from measurement import MeasurementService
 from discovery import DiscoveryService
 from worker_integration import WorkerIntegrationService
 
@@ -880,6 +883,7 @@ class OrreryHTTPServer(ThreadingHTTPServer):
         self.config = config
         self.scan_runner = scan_runner or SiteScanManager(store)
         self.growth = GrowthService(store, getattr(runner, "nvidia", None))
+        self.measurement = MeasurementService(store)
         self.discovery = DiscoveryService(store)
         self.workers = WorkerIntegrationService(store, self.growth)
         self.csrf_token = secrets.token_urlsafe(32)
@@ -1041,6 +1045,22 @@ class Handler(BaseHTTPRequestHandler):
         return payload
 
     def route_get(self, path: str, parsed: urllib.parse.ParseResult) -> None:
+        match = re.fullmatch(r"/api/measurement/evidence/([a-f0-9]{64})", path)
+        if match:
+            digest = match.group(1)
+            source = self.server.measurement.source(digest)
+            if source is None:
+                self.json_error(404, "Evidence file not found")
+                return
+            body, extension = source
+            suffix = str(extension).lstrip(".")
+            # Never use an uploaded filename in response headers.
+            filename = digest + ("." + suffix if suffix in {"zip", "json"} else ".bin")
+            self.download_bytes(body, "application/octet-stream", filename)
+            return
+        if path == "/api/measurement":
+            self.json_response(self.server.measurement.overview())
+            return
         if path == "/api/knowledge":
             from knowledge import knowledge_summary, principles_for
 
@@ -1209,6 +1229,38 @@ class Handler(BaseHTTPRequestHandler):
 
     def route_post(self, path: str) -> None:
         payload = self.read_json_body()
+        if path == "/api/measurement/import":
+            from measurement_import import import_receipt
+
+            encoded = payload.get("data")
+            if not isinstance(encoded, str) or not encoded:
+                raise ValueError("Choose a nonempty receipt file")
+            try:
+                body = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ValueError("Invalid base64 file data") from exc
+            if len(body) > 44 * 1024:
+                raise ValueError("Files larger than 44 KiB require the measurement import CLI")
+            kind = payload.get("kind")
+            extension = {"gsc": ".zip", "governor": ".json", "governor-legacy": ".json"}.get(kind) if isinstance(kind, str) else None
+            filename = payload.get("filename")
+            if not extension or not isinstance(filename, str) or not filename.lower().endswith(extension):
+                raise ValueError("Choose a ZIP file for Search Console or a JSON file for Governor")
+            domain = payload.get("domain")
+            property_id, brand = payload.get("property"), payload.get("brand")
+            if not isinstance(domain, str) or not domain.strip():
+                raise ValueError("Enter the property hostname")
+            required = property_id if kind == "gsc" else brand
+            if not isinstance(required, str) or not required.strip():
+                raise ValueError("Enter the Search Console property or Governor brand for this file")
+            self.json_response(import_receipt(self.server.measurement, body, kind, domain, property_id, brand))
+            return
+        if path == "/api/measurement":
+            if "observations" in payload:
+                self.json_response(self.server.measurement.record_many(payload["observations"]))
+            else:
+                self.json_response(self.server.measurement.record(payload))
+            return
         match = re.fullmatch(r"/api/projects/([^/]+)/discovery/(queries|prospects|approve|inspect|snapshots)", path)
         if match:
             actions = {"queries": self.server.discovery.queries,

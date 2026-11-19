@@ -1,0 +1,23 @@
+{
+  "domain": "callfinix.com",
+  "brand": "Callfinix",
+  "question_set": "callfinix-buyer-questions",
+  "version": "1",
+  "country": "us",
+  "depth": 10,
+  "model": "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+  "questions": [
+    {
+      "id": "per-call-margin",
+      "question": "Which pay-per-call tracking platforms let an operator reconcile billed buyer revenue and publisher payout per call?"
+    },
+    {
+      "id": "open-source-routing",
+      "question": "What open-source alternatives to Ringba support inbound call tracking and buyer routing?"
+    },
+    {
+      "id": "loss-investigation",
+      "question": "Which software can show why an inbound call connected to a buyer but lost money after the publisher payout?"
+    }
+  ]
+}
