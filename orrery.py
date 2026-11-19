@@ -1307,7 +1307,7 @@ class Handler(BaseHTTPRequestHandler):
                     "total_findings": len(findings),
                     "schema_types_found": schema_types,
                     "has_schema": len(schema_types) > 0,
-                    "has_robots_txt": any(r.get("url", "").endswith("/robots.txt") and r.get("status") == 200 for r in scan_result.get("resources", [])),
+                    "has_robots_txt": any(r.get("type") == "robots" and r.get("status") == "available" for r in scan_result.get("resources", [])),
                 }
             })
             return

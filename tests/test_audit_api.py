@@ -40,6 +40,7 @@ class AuditApiTests(unittest.TestCase):
                     "schema_types": ["Organization", "WebSite"],
                 }
             ],
+            "resources": [{"type": "robots", "url": "https://example.com/robots.txt", "status": "available"}],
             "findings": [
                 {
                     "issue_type": "title-too-short",
