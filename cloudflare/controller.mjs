@@ -143,6 +143,10 @@ export async function verifyAccessJWT(request, env, { fetchImpl = fetch, now = D
   return claims;
 }
 
+function isAuditCall(request) {
+  return request.method === 'POST' && new URL(request.url).pathname === '/api/audit';
+}
+
 export async function authorizeRequest(request, env, dependencies = {}) {
   const url = new URL(request.url);
   let origin;
@@ -150,6 +154,10 @@ export async function authorizeRequest(request, env, dependencies = {}) {
   if (origin.protocol !== 'https:' || origin.origin !== env.PUBLIC_ORIGIN) return json({ error: 'Public origin configuration required' }, 503);
   if (url.origin !== origin.origin) return json({ error: 'Host not allowed' }, 403);
   if (privatePath(url.pathname)) return json({ error: 'Not found' }, 404);
+  if (isAuditCall(request)) {
+    const bearer = /^Bearer ([^ ]+)$/.exec(request.headers.get('Authorization') || '');
+    if (bearer && await secretMatches(bearer[1], env.ORRERY_AUDIT_TOKEN, dependencies.crypto || globalThis.crypto)) return null;
+  }
   try { await verifyAccessJWT(request, env, dependencies); } catch { return json({ error: 'Access authentication required' }, 401); }
   return null;
 }
@@ -460,6 +468,19 @@ export class OrreryController {
       headers.delete('X-Orrery-Cloud-Token');
       headers.delete('X-Orrery-Admin-Token');
       headers.delete('Transfer-Encoding');
+      if (isAuditCall(request) && headers.has('Authorization')) {
+        // Never forward a fleet credential to the application process.
+        const bearer = /^Bearer ([^ ]+)$/.exec(headers.get('Authorization'));
+        headers.delete('Authorization');
+        headers.delete('X-Orrery-Connector');
+        if (bearer && await secretMatches(bearer[1], this.env.ORRERY_AUDIT_TOKEN, this.crypto)) {
+          const bootstrap = await this.portFetch('/api/bootstrap', {headers: {Host: url.host}});
+          if (!bootstrap.ok) throw new Error('Audit session unavailable');
+          const session = await bootstrap.json();
+          if (!session.csrf_token) throw new Error('Audit session unavailable');
+          headers.set('X-CSRF-Token', session.csrf_token);
+        }
+      }
       if (body) headers.set('Content-Length', String(body.byteLength));
       // Keep browser Origin/Referer intact so the Python CSRF boundary can
       // reject foreign origins. Only the transport address changes.

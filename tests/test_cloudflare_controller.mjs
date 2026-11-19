@@ -554,3 +554,17 @@ test('plain email headers and missing Access configuration are never authenticat
   assert.equal((await authorizeRequest(request, accessEnv, authDependencies)).status, 401);
   assert.equal((await authorizeRequest(await accessRequest(), { ...accessEnv, ACCESS_AUD: '' }, authDependencies)).status, 401);
 });
+
+test('machine credential admits only the exact audit operation on the configured host', async () => {
+  const env = {PUBLIC_ORIGIN: origin, ORRERY_AUDIT_TOKEN: token};
+  const call = (url, method, credential) => authorizeRequest(new Request(url, {
+    method, headers: {Authorization: 'Bearer ' + credential}
+  }), env, {crypto: webcrypto});
+  assert.equal(await call(origin + '/api/audit', 'POST', token), null);
+  for (const path of ['/api/bootstrap', '/api/config', '/__admin/restart']) {
+    assert.ok(await call(origin + path, 'POST', token));
+  }
+  assert.ok(await call(origin + '/api/audit', 'GET', token));
+  assert.ok(await call(origin + '/api/audit', 'POST', 'invalid'));
+  assert.ok(await call('https://other.example/api/audit', 'POST', token));
+});
