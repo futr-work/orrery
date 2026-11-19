@@ -34,6 +34,7 @@
       <button id="nav-website" type="button" aria-current="page">Website check</button>
       <button id="nav-answers" type="button">AI answers</button>
       <button id="nav-improve" type="button">Improve pages</button>
+      <button id="nav-measurement" type="button">Portfolio metrics</button>
       <button id="nav-reports" type="button">Saved reports</button>
     </nav>
 
@@ -699,6 +700,56 @@
           </div>
         </section>
       </div>
+    </section>
+
+    <section id="view-measurement" class="workspace-view reports-view" aria-labelledby="measurement-title" hidden>
+      <div class="section-head">
+        <div>
+          <h2 id="measurement-title">Portfolio metrics</h2>
+          <p class="help-text">Search performance, buyer-question visibility and conversions by property.</p>
+        </div>
+        <button type="button" class="button button-secondary" id="measurement-refresh">Refresh measurements</button>
+      </div>
+      <details class="scan-details measurement-import">
+        <summary>Import a measurement file</summary>
+        <form id="measurement-import-form">
+          <label>Source
+            <select name="kind" id="measurement-import-kind">
+              <option value="gsc">Google Search Console ZIP</option>
+              <option value="governor">Model Governor benchmark JSON</option>
+              <option value="governor-legacy">Historical Governor results JSON</option>
+            </select>
+          </label>
+          <label>Property hostname
+            <input type="text" name="domain" placeholder="example.com" required maxlength="253" />
+          </label>
+          <label id="measurement-property-field">Exact Search Console property
+            <input type="text" name="property" placeholder="https://example.com/ or sc-domain:example.com" required />
+          </label>
+          <label id="measurement-brand-field" hidden>Brand used in the benchmark
+            <input type="text" name="brand" disabled />
+          </label>
+          <label>Export file
+            <input type="file" name="file" accept=".zip" required aria-describedby="measurement-file-limit" />
+          </label>
+          <p id="measurement-file-limit" class="help-text">Up to 44 KiB. For larger exports use <code>scripts/import_measurements.py</code>.</p>
+          <button class="button button-primary" type="submit">Import measurements</button>
+          <span id="measurement-import-status" role="status"></span>
+        </form>
+      </details>
+      <section id="measurement-weekly" class="rail-section measurement-property" aria-labelledby="measurement-weekly-title">
+        <h3 id="measurement-weekly-title">Weekly search performance</h3>
+        <div id="measurement-weekly-content"></div>
+      </section>
+      <div class="measurement-filters">
+        <label for="measurement-domain">Property
+          <select id="measurement-domain"><option value="">All properties</option></select>
+        </label>
+        <label for="measurement-filter">Find a metric, page or question
+          <input type="search" id="measurement-filter" placeholder="Filter measurements" />
+        </label>
+      </div>
+      <div id="measurement-results" aria-live="polite"></div>
     </section>
 
     <section id="view-reports" class="workspace-view reports-view" aria-labelledby="reports-title" hidden>

@@ -1892,3 +1892,27 @@ dialog::backdrop {
   .discovery-panel .form-actions { align-items: stretch; }
   .discovery-form > button { justify-self: stretch; }
 }
+
+#measurement-results { display: grid; gap: 1rem; min-width: 0; }
+.measurement-property { min-width: 0; }
+.measurement-property h3 { margin: 0 0 .75rem; }
+.measurement-scroll { overflow-x: auto; }
+.measurement-scroll table { width: 100%; border-collapse: collapse; text-align: left; }
+.measurement-scroll th, .measurement-scroll td {
+  padding: .6rem .75rem; border-bottom: 1px solid var(--border); vertical-align: top;
+}
+.measurement-scroll thead th, .measurement-scroll small { color: var(--secondary); }
+.measurement-scroll small { display: block; font-weight: normal; }
+.measurement-scroll th[scope="row"] { min-width: 12rem; }
+.measurement-history { min-width: 6rem; overflow-wrap: anywhere; }
+.measurement-history summary { cursor: pointer; }
+.measurement-history p { font-size: .8rem; }
+
+.measurement-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 1rem; margin-block: 1rem; }
+.measurement-filters label { display: grid; gap: .35rem; }
+.measurement-filters input, .measurement-filters select { max-width: 100%; }
+
+.measurement-import form { display: grid; gap: .8rem; padding-top: .8rem; max-width: 36rem; }
+.measurement-import form label { display: grid; gap: .25rem; }
+.measurement-import form label[hidden] { display: none; }
+.measurement-import form button { justify-self: start; }

@@ -348,6 +348,7 @@ function showWorkspace(view, options = {}) {
     website: { node: els.viewWebsite, nav: els.navWebsite, heading: document.querySelector("#scan-title"), skip: "Skip to website check" },
     answers: { node: els.viewAnswers, nav: els.navAnswers, heading: document.querySelector("#answers-title"), skip: "Skip to AI answers" },
     improve: { node: els.viewImprove, nav: els.navImprove, heading: document.querySelector("#growth-title"), skip: "Skip to Improve pages" },
+    measurement: { node: document.querySelector("#view-measurement"), nav: document.querySelector("#nav-measurement"), heading: document.querySelector("#measurement-title"), skip: "Skip to portfolio metrics" },
     reports: { node: els.viewReports, nav: els.navReports, heading: document.querySelector("#reports-title"), skip: "Skip to saved reports" },
   };
   const selected = views[view] ? view : "website";
@@ -362,6 +363,7 @@ function showWorkspace(view, options = {}) {
   updateHeaderControls();
   const heading = views[selected].heading;
   if (selected === "answers" && state.csrfToken) checkDashboardVersion();
+  if (selected === "measurement") loadMeasurements();
   if (selected === "improve") window.OrreryGrowth?.onViewShown?.();
   heading.setAttribute("tabindex", "-1");
   if (options.focus !== false) {
@@ -372,6 +374,218 @@ function showWorkspace(view, options = {}) {
 }
 
 window.showWorkspace = showWorkspace;
+
+const measurementNames = {
+  gsc_clicks: "Search clicks", gsc_impressions: "Search impressions",
+  gsc_ctr: "Search click-through rate", gsc_position: "Average search position",
+  gsc_indexed: "Inspected pages indexed", aeo_retrieval: "Domain in search results",
+  aeo_mention: "Brand mentioned in answers", aeo_citation: "Domain cited in answers",
+  signup_click_rate: "Signup click rate",
+};
+
+function measurementWindow(window) {
+  if (!window) return "";
+  return window.start_date === window.end_date ? window.start_date : window.start_date + " – " + window.end_date;
+}
+
+function measurementNumber(value, unit, delta = false) {
+  if (value === null || value === undefined) return "—";
+  const number = unit === "fraction" ? 100 * value : value;
+  const suffix = unit === "fraction" ? (delta ? " pp" : "%") : "";
+  return (delta && number > 0 ? "+" : "") + number.toLocaleString(undefined, {maximumFractionDigits: 2}) + suffix;
+}
+
+function measurementEvidence(reference) {
+  const receipt = /^sha256:([a-f0-9]{64})$/.exec(reference);
+  if (receipt) return el("a", {href: "/api/measurement/evidence/" + receipt[1], text: "Download source receipt"});
+  try {
+    const url = new URL(reference);
+    if (url.protocol === "https:" && !url.username && !url.password) {
+      return el("a", {href: url.href, target: "_blank", rel: "noopener noreferrer", text: reference});
+    }
+  } catch { /* Artifact IDs and file references are displayed as text. */ }
+  return el("span", {text: reference});
+}
+
+function measurementHistory(series) {
+  const details = el("details", {class: "measurement-history"}, [
+    el("summary", {text: "Evidence (" + series.history.length + ")"}),
+    el("p", {text: "Method · " + series.method}),
+  ]);
+  details.addEventListener("toggle", () => {
+    if (!details.open || details.dataset.loaded) return;
+    details.dataset.loaded = "true";
+    for (const item of series.history) {
+      const counts = item.denominator == null ? "" : " · " + item.numerator + " / " + item.denominator;
+      details.append(el("p", {}, [
+        el("strong", {text: measurementWindow(item.window) + " · " + measurementNumber(item.value, series.unit) + counts}),
+        el("br"), measurementEvidence(item.evidence), el("br"), el("small", {text: "Run " + item.run_id}),
+      ]));
+    }
+  });
+  return details;
+}
+
+function measurementSection(property, filter) {
+  const panel = el("section", {class: "rail-section measurement-property"}, [el("h3", {text: property.domain})]);
+  if (!property.series.length) {
+    panel.append(el("p", {class: "help-text", text: "No measurement receipts recorded for this property."}));
+    return panel;
+  }
+  const body = el("tbody");
+  const matching = property.series.filter(row => {
+    const terms = [measurementNames[row.metric] || row.metric, row.scope, row.method];
+    return !filter || terms.some(term => String(term).toLowerCase().includes(filter));
+  });
+  // Show property-level KPIs before page, query and question detail.
+  matching.sort((a, b) => Number(b.scope.toLowerCase() === "property") - Number(a.scope.toLowerCase() === "property"));
+  let shown = 0;
+  function nextRows() {
+    const end = Math.min(shown + 20, matching.length);
+    for (; shown < end; shown++) {
+      const row = matching[shown];
+      const current = measurementNumber(row.value, row.unit);
+      const previous = measurementNumber(row.previous, row.unit);
+      body.append(el("tr", {}, [
+        el("th", {scope: "row"}, [el("strong", {text: measurementNames[row.metric] || row.metric}), el("small", {text: row.scope}), el("small", {text: row.method})]),
+        el("td", {}, [current, el("small", {text: measurementWindow(row.window)})]),
+        el("td", {}, [previous, el("small", {text: measurementWindow(row.previous_window) || "No comparable period"})]),
+        el("td", {text: measurementNumber(row.delta, row.unit, true)}),
+        el("td", {}, [measurementHistory(row)]),
+      ]));
+    }
+  }
+  nextRows();
+  const headings = ["Metric and scope", "Latest", "Previous", "Change", "Receipts"];
+  panel.append(el("div", {class: "measurement-scroll"}, [el("table", {"aria-label": property.domain + " measurements"}, [
+    el("thead", {}, [el("tr", {}, headings.map(text => el("th", {scope: "col", text})))]), body,
+  ])]));
+  if (!matching.length) {
+    panel.append(el("p", {class: "help-text", text: "No matching measurements."}));
+  } else if (shown < matching.length) {
+    const more = el("button", {type: "button", class: "button button-secondary"});
+    function updateLabel() {
+      more.textContent = "Show more (" + shown + " of " + matching.length + ")";
+      more.hidden = shown >= matching.length;
+    }
+    updateLabel();
+    more.addEventListener("click", () => { nextRows(); updateLabel(); });
+    panel.append(more);
+  }
+  if (property.missing_metrics.length) {
+    panel.append(el("p", {class: "help-text", text: "Missing coverage · " + property.missing_metrics.map(id => measurementNames[id] || id).join(", ")}));
+  }
+  return panel;
+}
+
+function configureMeasurementImport() {
+  const form = document.querySelector("#measurement-import-form");
+  const isGsc = form.elements.kind.value === "gsc";
+  document.querySelector("#measurement-property-field").hidden = !isGsc;
+  document.querySelector("#measurement-brand-field").hidden = isGsc;
+  form.elements.property.disabled = !isGsc;
+  form.elements.property.required = isGsc;
+  form.elements.brand.disabled = isGsc;
+  form.elements.brand.required = !isGsc;
+  form.elements.file.accept = isGsc ? ".zip" : ".json";
+  form.elements.file.value = "";
+  document.querySelector("#measurement-import-status").textContent = "";
+}
+
+async function importMeasurementFile(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const status = document.querySelector("#measurement-import-status");
+  const button = form.querySelector("button[type=submit]");
+  if (button.disabled) return;
+  const file = form.elements.file.files?.[0];
+  if (!file || !file.size || file.size > 44 * 1024) {
+    status.textContent = "Choose a nonempty file of up to 44 KiB. Use the import CLI for larger files.";
+    return;
+  }
+  button.disabled = true;
+  status.textContent = "Importing…";
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const data = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(""));
+    const result = await api("/api/measurement/import", {method: "POST", body: {
+      kind: form.elements.kind.value, domain: form.elements.domain.value.trim(),
+      property: form.elements.property.disabled ? null : form.elements.property.value.trim(),
+      brand: form.elements.brand.disabled ? null : form.elements.brand.value.trim(),
+      filename: file.name, data,
+    }});
+    status.textContent = result.inserted + " observations added · " + result.duplicates + " already recorded.";
+    form.elements.file.value = "";
+    await loadMeasurements();
+  } catch (error) {
+    status.textContent = "Import failed. " + error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function renderWeeklySearch(week) {
+  const content = document.querySelector("#measurement-weekly-content");
+  if (!week) {
+    content.textContent = "No comparable weekly Search Console property totals have been recorded.";
+    return;
+  }
+  const body = el("tbody");
+  for (const row of week.properties) {
+    body.append(el("tr", {}, [
+      el("th", {scope: "row", text: row.domain}),
+      el("td", {}, [el("strong", {text: row.status}), el("small", {text: row.method || ""})]),
+      ...[row.clicks, row.previous_clicks, row.impressions, row.previous_impressions]
+        .map(value => el("td", {text: measurementNumber(value, "count")})),
+    ]));
+  }
+  const columns = ["Property", "Coverage", "Clicks", "Prior clicks", "Impressions", "Prior impressions"];
+  content.replaceChildren(el("p", {class: "help-text", text: measurementWindow(week) + " · Prior values cover the preceding week."}),
+    el("div", {class: "measurement-scroll"}, [el("table", {"aria-label": "Weekly Search Console property totals"}, [
+      el("thead", {}, [el("tr", {}, columns.map(text => el("th", {scope: "col", text})))]), body,
+    ])]));
+}
+
+let measurementProperties = [];
+function renderMeasurementReport() {
+  const results = document.querySelector("#measurement-results");
+  const domain = document.querySelector("#measurement-domain").value;
+  const filter = document.querySelector("#measurement-filter").value.trim().toLowerCase();
+  const properties = measurementProperties.filter(item => !domain || item.domain === domain);
+  results.replaceChildren(...properties.map(property => measurementSection(property, filter)));
+  if (!properties.length) results.textContent = "No portfolio properties recorded.";
+}
+
+let measurementRequest = 0;
+async function loadMeasurements() {
+  const results = document.querySelector("#measurement-results");
+  const refresh = document.querySelector("#measurement-refresh");
+  const request = ++measurementRequest;
+  refresh.disabled = true;
+  results.setAttribute("aria-busy", "true");
+  try {
+    const report = await api("/api/measurement");
+    if (request !== measurementRequest) return;
+    renderWeeklySearch(report.weekly_search);
+    measurementProperties = report.properties;
+    const selector = document.querySelector("#measurement-domain");
+    const domain = selector.value;
+    selector.replaceChildren(el("option", {value: "", text: "All properties"}),
+      ...measurementProperties.map(item => el("option", {value: item.domain, text: item.domain})));
+    selector.value = measurementProperties.some(item => item.domain === domain) ? domain : "";
+    renderMeasurementReport();
+  } catch (error) {
+    if (request !== measurementRequest) return;
+    document.querySelector("#measurement-weekly-content").textContent = "Weekly measurements unavailable.";
+    results.textContent = "Could not load portfolio measurements. " + error.message;
+  } finally {
+    if (request === measurementRequest) {
+      results.removeAttribute("aria-busy");
+      refresh.disabled = false;
+    }
+  }
+}
+
 
 function toast(message, tone = "neutral") {
   els.toast.textContent = message;
@@ -2718,6 +2932,12 @@ function bindEvents() {
   els.navWebsite.addEventListener("click", () => showWorkspace("website"));
   els.navAnswers.addEventListener("click", () => showWorkspace("answers"));
   els.navImprove?.addEventListener("click", () => showWorkspace("improve"));
+  document.querySelector("#nav-measurement").addEventListener("click", () => showWorkspace("measurement"));
+  document.querySelector("#measurement-import-kind").addEventListener("change", configureMeasurementImport);
+  document.querySelector("#measurement-import-form").addEventListener("submit", importMeasurementFile);
+  document.querySelector("#measurement-domain").addEventListener("change", renderMeasurementReport);
+  document.querySelector("#measurement-filter").addEventListener("input", renderMeasurementReport);
+  document.querySelector("#measurement-refresh").addEventListener("click", loadMeasurements);
   els.navReports.addEventListener("click", () => {
     showWorkspace("reports");
     loadScanHistory().catch((error) => toast(error.message, "bad"));
