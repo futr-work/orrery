@@ -143,6 +143,21 @@ export async function verifyAccessJWT(request, env, { fetchImpl = fetch, now = D
   return claims;
 }
 
+function isAuditCall(request) {
+  return request.method === 'POST' && new URL(request.url).pathname === '/api/audit';
+}
+
+async function hasAuditCredential(request, env, cryptoImpl) {
+  const bearer = /^Bearer ([^ ]+)$/.exec(request.headers.get('Authorization') || '');
+  if (!bearer || !/^[a-f0-9]{64}$/.test(env.ORRERY_AUDIT_TOKEN_SHA256 || '')) return false;
+  const hash = new Uint8Array(await cryptoImpl.subtle.digest('SHA-256', new TextEncoder().encode(bearer[1])));
+  let mismatch = 0;
+  for (let i = 0; i < hash.length; i++) {
+    mismatch |= hash[i] ^ parseInt(env.ORRERY_AUDIT_TOKEN_SHA256.slice(2 * i, 2 * i + 2), 16);
+  }
+  return mismatch === 0;
+}
+
 export async function authorizeRequest(request, env, dependencies = {}) {
   const url = new URL(request.url);
   let origin;
@@ -150,6 +165,9 @@ export async function authorizeRequest(request, env, dependencies = {}) {
   if (origin.protocol !== 'https:' || origin.origin !== env.PUBLIC_ORIGIN) return json({ error: 'Public origin configuration required' }, 503);
   if (url.origin !== origin.origin) return json({ error: 'Host not allowed' }, 403);
   if (privatePath(url.pathname)) return json({ error: 'Not found' }, 404);
+  if (isAuditCall(request)) {
+    if (await hasAuditCredential(request, env, dependencies.crypto || globalThis.crypto)) return null;
+  }
   try { await verifyAccessJWT(request, env, dependencies); } catch { return json({ error: 'Access authentication required' }, 401); }
   return null;
 }
@@ -460,6 +478,18 @@ export class OrreryController {
       headers.delete('X-Orrery-Cloud-Token');
       headers.delete('X-Orrery-Admin-Token');
       headers.delete('Transfer-Encoding');
+      if (isAuditCall(request) && headers.has('Authorization')) {
+        // Never forward a fleet credential to the application process.
+        headers.delete('Authorization');
+        headers.delete('X-Orrery-Connector');
+        if (await hasAuditCredential(request, this.env, this.crypto)) {
+          const bootstrap = await this.portFetch('/api/bootstrap', {headers: {Host: url.host}});
+          if (!bootstrap.ok) throw new Error('Audit session unavailable');
+          const session = await bootstrap.json();
+          if (!session.csrf_token) throw new Error('Audit session unavailable');
+          headers.set('X-CSRF-Token', session.csrf_token);
+        }
+      }
       if (body) headers.set('Content-Length', String(body.byteLength));
       // Keep browser Origin/Referer intact so the Python CSRF boundary can
       // reject foreign origins. Only the transport address changes.

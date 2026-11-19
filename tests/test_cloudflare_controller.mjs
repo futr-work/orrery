@@ -87,6 +87,7 @@ function fixture(options = {}) {
             return new Response(`snapshot-${snapshot}`, { headers: { 'Content-Length': '10', 'X-Orrery-DB-SHA256': hash } });
           }
           assert.equal(ready, true, 'no public traffic before restore');
+          if (options.onPublic) return options.onPublic(request);
           if (options.publicGate) await options.publicGate.promise;
           return Response.json({ ok: true });
         } };
@@ -553,4 +554,37 @@ test('plain email headers and missing Access configuration are never authenticat
   const request = new Request(`${origin}/`, { headers: { 'Cf-Access-Authenticated-User-Email': 'operator@example.com' } });
   assert.equal((await authorizeRequest(request, accessEnv, authDependencies)).status, 401);
   assert.equal((await authorizeRequest(await accessRequest(), { ...accessEnv, ACCESS_AUD: '' }, authDependencies)).status, 401);
+});
+
+test('machine credential admits only the exact audit operation on the configured host', async () => {
+  const env = {PUBLIC_ORIGIN: origin, ORRERY_AUDIT_TOKEN_SHA256: Buffer.from(await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(token))).toString('hex')};
+  const call = (url, method, credential) => authorizeRequest(new Request(url, {
+    method, headers: {Authorization: 'Bearer ' + credential}
+  }), env, {crypto: webcrypto});
+  assert.equal(await call(origin + '/api/audit', 'POST', token), null);
+  for (const path of ['/api/bootstrap', '/api/config', '/__admin/restart']) {
+    assert.ok(await call(origin + path, 'POST', token));
+  }
+  assert.ok(await call(origin + '/api/audit', 'GET', token));
+  assert.ok(await call(origin + '/api/audit', 'POST', 'invalid'));
+  assert.ok(await call('https://other.example/api/audit', 'POST', token));
+});
+
+test('authenticated audit reaches the container with a CSRF session and without the service bearer', async () => {
+  const paths = [];
+  const f = fixture({onPublic(request) {
+    const path = new URL(request.url).pathname;
+    paths.push(path);
+    assert.equal(request.headers.get('Authorization'), null);
+    assert.equal(request.headers.get('X-Orrery-Connector'), null);
+    if (path === '/api/bootstrap') return Response.json({csrf_token: 'test-session'});
+    assert.equal(request.headers.get('X-CSRF-Token'), 'test-session');
+    return Response.json({status: 'completed'});
+  }});
+  f.env.ORRERY_AUDIT_TOKEN_SHA256 = Buffer.from(await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(token))).toString('hex');
+  const response = await f.controller.fetch(new Request(origin + '/api/audit', {
+    method: 'POST', headers: {Authorization: 'Bearer ' + token, 'X-Orrery-Connector': '1'}, body: '{}'
+  }));
+  assert.equal(response.status, 200);
+  assert.deepEqual(paths, ['/api/bootstrap', '/api/audit']);
 });
