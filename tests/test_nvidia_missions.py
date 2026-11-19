@@ -569,6 +569,20 @@ class NvidiaMissionApiTests(unittest.TestCase):
         self.assertNotIn("sandbox", json.dumps(mission).lower())
         self.assertNotIn("api.openai.com", json.dumps(mission).lower())
 
+    def test_forge_can_compare_a_selected_owned_capture(self):
+        project = self.create_project()
+        self.configure_nvidia("test-placeholder")
+        self.seed_scan(project)
+        mission = self.poll_mission(self.create_mission(project, "page-forge").json["id"])
+        source = next(item for item in mission["sources"] if item["kind"] == "owned" and not item["id"].endswith(":summary"))
+        route = f"/api/missions/{mission['id']}/forge"
+        payload = {"source_id": source["id"], "candidate": "Review the call margin for this campaign."}
+        invalid = self.server.post(route, {**payload, "source_id": "missing"})
+        self.assertEqual(invalid.status, 400)
+        result = self.server.post(route, payload)
+        self.assertEqual(result.status, 200, result.body)
+        self.assertEqual(result.json["forge"]["conditions"]["target_source_id"], source["id"])
+
     def test_nvidia_export_and_forge_use_frozen_sources_without_secret_leakage(self):
         project = self.create_project()
         self.configure_nvidia("test-placeholder")
