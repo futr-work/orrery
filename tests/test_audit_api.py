@@ -22,7 +22,7 @@ class AuditApiTests(unittest.TestCase):
         req = urllib.request.Request(
             f"{self.base_url}/api/audit",
             data=json.dumps({}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "X-Orrery-Connector": "1"},
+            headers={"Content-Type": "application/json", "X-CSRF-Token": self.server.csrf_token},
             method="POST",
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -40,6 +40,7 @@ class AuditApiTests(unittest.TestCase):
                     "schema_types": ["Organization", "WebSite"],
                 }
             ],
+            "resources": [{"type": "robots", "url": "https://example.com/robots.txt", "status": "available"}],
             "findings": [
                 {
                     "issue_type": "title-too-short",
@@ -52,7 +53,7 @@ class AuditApiTests(unittest.TestCase):
         req = urllib.request.Request(
             f"{self.base_url}/api/audit",
             data=json.dumps({"url": "https://example.com/", "max_pages": 3}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "Authorization": "Bearer test-hub-token"},
+            headers={"Content-Type": "application/json", "X-CSRF-Token": self.server.csrf_token},
             method="POST",
         )
         with urllib.request.urlopen(req) as resp:
@@ -60,9 +61,14 @@ class AuditApiTests(unittest.TestCase):
             data = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(data["url"], "https://example.com/")
             self.assertEqual(data["pages_crawled"], 1)
+            self.assertIs(data["summary"]["has_robots_txt"], True)
             self.assertEqual(data["summary"]["has_schema"], True)
             self.assertIn("Organization", data["summary"]["schema_types_found"])
             self.assertEqual(len(data["findings"]), 1)
+
+        mock_scan.return_value["resources"][0]["status"] = "missing"
+        with urllib.request.urlopen(req) as response:
+            self.assertIs(json.load(response)["summary"]["has_robots_txt"], False)
 
 
 if __name__ == "__main__":

@@ -146,4 +146,4 @@ scan, enforce call/time caps, save source-referenced model proposals and permit
 one coordinator-selected follow-up. Forge can compare fixed evidence through
 the same provider. NVIDIA analysis does not imply consumer-engine collection,
 verified source authority or published visibility improvement. The default is
-NVIDIA-hosted gpt-oss-20b, with no OpenAI API key requirement.
+NVIDIA-hosted Nemotron Lightning, with no OpenAI API key requirement.

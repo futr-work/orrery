@@ -666,7 +666,7 @@ function renderMission() {
   els.findingsPanel.hidden = !mission || !(mission.findings || []).length;
   els.appShell.classList.toggle("no-results", !mission);
   els.decisionForm.querySelector("button").disabled = !mission;
-  els.forgeForm.querySelector("button").disabled = !mission || !["completed", "partial"].includes(mission.status) || !(mission.findings || []).length;
+  els.forgeForm.querySelector("button").disabled = !mission || !["completed", "partial"].includes(mission.status) || (!(mission.findings || []).length && !forgePages(mission).length);
   renderResultSummary(mission);
   if (!mission) {
     els.missionTitle.textContent = "No mission loaded";
@@ -695,7 +695,7 @@ function renderMission() {
   renderEvents(mission.events || []);
   renderDecision(mission.decision);
   renderForge(mission.forge);
-  renderForgeFindingOptions(mission.findings || []);
+  renderForgeFindingOptions(mission.findings || [], forgePages(mission));
   updateExportLinks();
   els.cancelButton.disabled = !ACTIVE_STATUSES.has(mission.status);
   renderMissionList();
@@ -1951,14 +1951,21 @@ function renderForge(forge) {
   );
 }
 
-function renderForgeFindingOptions(findings) {
+function forgePages(mission) {
+  return (mission.sources || []).filter(source => source.kind === "owned" && source.text && !source.id.endsWith(":summary"));
+}
+
+function renderForgeFindingOptions(findings, pages) {
   els.forgeFinding.replaceChildren();
-  if (!findings.length) {
+  if (!findings.length && !pages.length) {
     els.forgeFinding.append(el("option", { value: "", text: "No findings available" }));
     return;
   }
   for (const finding of findings) {
     els.forgeFinding.append(el("option", { value: finding.id, text: text(finding.title, finding.id) }));
+  }
+  for (const page of pages) {
+    els.forgeFinding.append(el("option", { value: "page:" + page.id, text: page.url }));
   }
 }
 
@@ -2641,7 +2648,7 @@ async function handleForge(event) {
     state.activeMission = await api(`/api/missions/${encodeURIComponent(state.activeMission.id)}/forge`, {
       method: "POST",
       body: {
-        finding_id: findingId,
+        ...(findingId.startsWith("page:") ? {source_id: findingId.slice(5)} : {finding_id: findingId}),
         candidate: els.forgeCandidate.value.trim(),
       },
     });

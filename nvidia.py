@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable
 
-NVIDIA_MODEL_NAME = "openai/gpt-oss-20b"
+NVIDIA_MODEL_NAME = "nvidia/nemotron-3.5-lightning-30b-a3b"
 NVIDIA_CHAT_COMPLETIONS_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 NVIDIA_MAX_INPUT_BYTES = 12_000
 NVIDIA_MAX_OUTPUT_TOKENS = 4096

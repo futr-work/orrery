@@ -2,7 +2,7 @@
 
 The NVIDIA mode performs actual hosted LLM analysis over a frozen subset of the
 saved scan plus a crawl summary. It uses NVIDIA's chat-completions API and the
-currently available free prototype model `openai/gpt-oss-20b`. The OpenAI account
+hosted model `nvidia/nemotron-3.5-lightning-30b-a3b`. The OpenAI account
 and web-search provider remain separate.
 
 ## Contracts
