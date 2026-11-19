@@ -116,7 +116,7 @@ that evidence; they are not measurements of a real answer engine.
 **NVIDIA analysis** uses NVIDIA's free hosted prototype endpoint and a frozen
 snapshot of the selected brand's latest saved website scan. Connect an existing
 NVIDIA key in the local dialog or provide NVIDIA_API_KEY when launching the
-server. The default is NVIDIA-hosted `openai/gpt-oss-20b`; it uses a NVIDIA key,
+server. The default is NVIDIA-hosted `nvidia/nemotron-3.5-lightning-30b-a3b`; it uses a NVIDIA key,
 not an OpenAI account. A bounded coordinator may request one follow-up analysis.
 Model proposals cite provided source IDs and remain subject to verification.
 This mode includes no web search and does not measure consumer engine visibility.
