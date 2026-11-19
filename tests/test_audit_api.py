@@ -61,9 +61,14 @@ class AuditApiTests(unittest.TestCase):
             data = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(data["url"], "https://example.com/")
             self.assertEqual(data["pages_crawled"], 1)
+            self.assertIs(data["summary"]["has_robots_txt"], True)
             self.assertEqual(data["summary"]["has_schema"], True)
             self.assertIn("Organization", data["summary"]["schema_types_found"])
             self.assertEqual(len(data["findings"]), 1)
+
+        mock_scan.return_value["resources"][0]["status"] = "missing"
+        with urllib.request.urlopen(req) as response:
+            self.assertIs(json.load(response)["summary"]["has_robots_txt"], False)
 
 
 if __name__ == "__main__":
