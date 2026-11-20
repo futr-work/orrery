@@ -106,6 +106,32 @@ then click **Compare before and after**. This tests the passage against fixed
 evidence; it does not publish anything. Research limits and the task history are
 available in expandable sections. Download the saved report as Markdown or JSON.
 
+## Portfolio audit handoff
+
+The current bounded portfolio audit, inventory, receipts, priority matrix, and
+review-only follow-up drafts are in
+[`docs/audits/portfolio-authority-audit-2026-11-09.md`](docs/audits/portfolio-authority-audit-2026-11-09.md).
+Its raw Orrery run receipts are retained in
+[`docs/audits/evidence-receipts-2026-11-09.json`](docs/audits/evidence-receipts-2026-11-09.json).
+
+Saved scan exports can be assembled into a bounded cross-property packet without
+new network or model calls. Create a JSON manifest with a `properties` list. Each
+item names `name`, `canonical_domain`, either `owning_repository` or
+`owner_status: "unresolved"`, `priority_queries`, `competitors`, and a saved
+Orrery `scan` export. Optional `ai_observations` retain the query, surface,
+observation timestamp, and evidence URLs.
+
+```sh
+python3 portfolio_audit.py portfolio-manifest.json --output portfolio-receipt.json
+```
+
+The receipt carries the exact domain list and scan evidence IDs for the
+`authority-seo-pod`, ranks observed actions by impact, confidence, effort, and
+dependencies, and blocks issue drafting when ownership is unresolved. Indexing,
+rendered structured data, field performance, backlinks, analytics, and
+unobserved AI queries stay explicitly unknown. Operator review remains required
+before creating site-specific implementation issues.
+
 ## Research modes
 
 **Demo (fictional)** works immediately without keys when explicitly selected. Its authored fictional software,
