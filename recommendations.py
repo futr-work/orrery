@@ -294,6 +294,87 @@ def comparison_promise(page: dict[str, Any]) -> bool:
     return bool(COMPARISON_RE.search(source))
 
 
+AI_CLICHE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("staged_opener", re.compile(r"\b(?:let['’]s\s+(?:dive\s+in|explore|break\s+this\s+down|be\s+honest)|here['’]s\s+what\s+you\s+need\s+to\s+know|without\s+further\s+ado)\b", re.I)),
+    ("inflated_filler", re.compile(r"\b(?:more\s+important\s+than\s+ever|in\s+today['’]s\s+fast[- ]paced|at\s+its\s+core|what\s+really\s+matters|the\s+real\s+question\s+is|it['’]s\s+important\s+to\s+note|game[- ]changer|delve\s+into|navigate\s+the\s+complexities|testament\s+to|rich\s+tapestry)\b", re.I)),
+    ("not_x_but_y", re.compile(r"\bnot\s+(?:just|only|merely)\s+[^.!?\n]{3,60}\bbut\s+(?:also\s+)?", re.I)),
+)
+EDITORIAL_ROUTE_RE = re.compile(r"/(?:resources|guides|blog|articles|learn)/[^/]+", re.I)
+
+
+def analyze_content_humanization(text: str, url: str = "") -> dict[str, Any]:
+    raw = str(text or "")
+    words = re.findall(r"\b[\w'-]+\b", raw)
+    word_count = len(words)
+    em_dashes = raw.count("—") + len(re.findall(r"\s--\s", raw))
+    em_dash_per_100 = round((em_dashes / max(word_count, 1)) * 100, 2)
+    tells: list[str] = []
+    for label, pattern in AI_CLICHE_PATTERNS:
+        for match in pattern.findall(raw):
+            snippet = clean_text(match, 60)
+            if snippet:
+                tells.append(f"{label}: {snippet}")
+    if em_dashes >= 4 and em_dash_per_100 > 2.5:
+        tells.append(f"em_dash_overuse: {em_dashes} em-dashes ({em_dash_per_100}/100 words)")
+    is_editorial = bool(EDITORIAL_ROUTE_RE.search(url_path(url))) if url else False
+    thin_editorial = is_editorial and 0 < word_count < 500
+    score = max(0, 100 - len(tells) * 15 - (25 if thin_editorial else 0))
+    return {
+        "word_count": word_count,
+        "em_dash_count": em_dashes,
+        "em_dash_per_100_words": em_dash_per_100,
+        "ai_tells": tells[:10],
+        "thin_editorial": thin_editorial,
+        "humanization_score": score,
+        "passed": len(tells) == 0 and not thin_editorial,
+    }
+
+
+def humanization_and_depth_actions(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    ai_flagged: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    thin_flagged: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for page in pages:
+        body = body_evidence(page)
+        if not body["available"]:
+            continue
+        url = str(page.get("url") or "")
+        report = analyze_content_humanization(body["text"], url)
+        if report["ai_tells"]:
+            ai_flagged.append((page, report))
+        if report["thin_editorial"]:
+            thin_flagged.append((page, report))
+    actions: list[dict[str, Any]] = []
+    if ai_flagged:
+        urls = [str(page.get("url") or "") for page, _ in ai_flagged]
+        ev = [evidence(page, "humanization", "; ".join(rep["ai_tells"][:3])) for page, rep in ai_flagged[:8]]
+        actions.append(action_record(
+            stable_id("action", "humanize-ai-tells", "|".join(urls)),
+            "Humanize pages with AI-writing tells",
+            f"Captured body copy on {len(ai_flagged)} page(s) contains detectable AI-writing patterns (cliché openers, inflated filler, not-X-but-Y staging, or heavy em-dash density).",
+            "Rewrite flagged passages in plain, direct human prose: replace stock filler phrases, state claims directly instead of not-X-but-Y contrasts, and vary punctuation beyond em-dashes.",
+            "Re-scan and confirm analyze_content_humanization reports zero AI tells on the updated pages.",
+            urls,
+            ev,
+            kind="content_humanization",
+            observation_status="supported_observation",
+        ))
+    if thin_flagged:
+        urls = [str(page.get("url") or "") for page, _ in thin_flagged]
+        ev = [evidence(page, "word_count", f"{rep['word_count']} words (editorial guide < 500 words)") for page, rep in thin_flagged[:8]]
+        actions.append(action_record(
+            stable_id("action", "thin-editorial-depth", "|".join(urls)),
+            "Expand thin editorial guide pages",
+            f"{len(thin_flagged)} editorial/guide page(s) have fewer than 500 captured body words, which can underperform in search and trigger low-value content filters.",
+            "Add concrete examples, comparison or reference tables, step-by-step guidance, and cited sources so each guide answers the full reader intent thoroughly.",
+            "Re-scan and confirm editorial guides exceed 500 body words with concrete supporting structure.",
+            urls,
+            ev,
+            kind="content_depth",
+            observation_status="supported_observation",
+        ))
+    return actions
+
+
 def content_gap_actions(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     affected = []
     for page in pages:
@@ -434,6 +515,7 @@ def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, A
     actions.extend(raw_content_actions(trusted_pages))
     actions.extend(missing_h1_actions(trusted_pages))
     actions.extend(content_gap_actions(trusted_pages))
+    actions.extend(humanization_and_depth_actions(trusted_pages))
     actions.extend(internal_link_actions(scan, trusted_pages, brand, domain))
     actions.extend(finding_actions(scan, trusted_pages))
     for item in native_review.get("findings") or []:
