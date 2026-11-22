@@ -357,6 +357,41 @@ def analyze_content_humanization(text: str, url: str = "") -> dict[str, Any]:
     }
 
 
+DANGLING_CHUNK_RE = re.compile(r"^\s*(?:this|these|those|it|they|as\s+mentioned\s+above|as\s+noted\s+above|in\s+that\s+case)\b", re.I)
+
+
+def analyze_rag_chunkability(html: str, url: str = "") -> dict[str, Any]:
+    """Evaluate how cleanly Sonar/Tavily/Brave/Gemini DR can slice and cite H2 chunks."""
+    raw = str(html or "")
+    sections = re.findall(r"(?is)<h2[^>]*>(.*?)</h2>(.*?)(?=<h2\b|</main>|</article>|$)", raw)
+    chunks = []
+    dangling = []
+    oversized = []
+    for raw_h2, raw_body in sections:
+        heading = clean_text(re.sub(r"<[^>]+>", " ", raw_h2), 120)
+        body_text = clean_text(re.sub(r"<svg[\s\S]*?</svg>|<[^>]+>", " ", raw_body), 8000)
+        words = len(re.findall(r"\b[\w'-]+\b", body_text))
+        if words < 15:
+            continue
+        is_dangling = bool(DANGLING_CHUNK_RE.search(body_text))
+        if is_dangling:
+            dangling.append(heading)
+        if words > 550:
+            oversized.append(f"{heading} ({words}w)")
+        chunks.append({"heading": heading, "words": words, "dangling_opener": is_dangling})
+    has_table = bool(re.search(r"<table\b", raw, re.I))
+    score = max(0, 100 - len(dangling) * 15 - len(oversized) * 10 - (0 if has_table else 10))
+    return {
+        "url": url,
+        "h2_chunks": len(chunks),
+        "dangling_openers": dangling,
+        "oversized_chunks": oversized,
+        "has_extractable_table": has_table,
+        "rag_score": score,
+        "passed": len(dangling) == 0 and len(oversized) == 0 and len(chunks) >= 2,
+    }
+
+
 def content_coverage_gaps(pages: list[dict[str, Any]], domain: str) -> list[dict[str, Any]]:
     """Identify missing BOFU / high-intent AI-citation clusters for a domain."""
     eligible = [p for p in pages if body_evidence(p)["available"]]
