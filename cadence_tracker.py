@@ -24,6 +24,7 @@ import recommendations
 DEFAULT_DB = Path.home() / "Library" / "Application Support" / "Orrery" / "cadence_baselines.sqlite"
 
 DEFAULT_TARGETS: dict[str, list[tuple[str, str]]] = {
+    # Huw Cloudflare account (verified active zones)
     "mediwells.com": [
         ("https://mediwells.com/resources/glp-1-eating-plan-what-to-eat/", "GLP-1 eating plan what to eat"),
         ("https://mediwells.com/resources/protein-and-muscle-preservation-on-glp-1/", "protein and muscle preservation on GLP-1"),
@@ -32,40 +33,57 @@ DEFAULT_TARGETS: dict[str, list[tuple[str, str]]] = {
         ("https://mediwells.com/resources/oral-wegovy-vs-injectable-wegovy/", "oral Wegovy vs injectable Wegovy"),
         ("https://mediwells.com/resources/glp-1-cost-insurance-vs-cash-pay-breakdown/", "GLP-1 weight loss cost insurance vs cash pay"),
     ],
-    "brazenkitchen.com": [
-        ("https://brazenkitchen.com/vitamix-6300-review-is-the-vitamix-6300-good-youll-see/", "Vitamix 6300 review"),
-        ("https://brazenkitchen.com/vitamix-5200-vs-vitamix-7500/", "Vitamix 5200 vs 7500"),
-        ("https://brazenkitchen.com/8-easy-food-blender-tips/", "best blender setup tips"),
-    ],
-    "birthverse.com": [
-        ("https://birthverse.com/", "life path and birth chart calculator"),
-    ],
-    "alltotems.com": [
-        ("https://alltotems.com/", "spirit animal totem meanings"),
-    ],
-    "healingcrystals.org": [
-        ("https://healingcrystals.org/", "healing crystals meaning and guide"),
-    ],
-    "heritagefamilysolutions.com": [
-        ("https://heritagefamilysolutions.com/", "final expense and family life insurance options"),
-    ],
-    "pearlfinancing.com": [
-        ("https://pearlfinancing.com/", "small business and personal financing options"),
-    ],
     "quoteotter.com": [
         ("https://quoteotter.com/", "compare insurance quotes online"),
     ],
     "callexchange.io": [
         ("https://callexchange.io/", "pay per call marketplace TCPA consent verification"),
     ],
-    "futr.work": [
-        ("https://futr.work/", "autonomous AI agent pods and workflows"),
+    "pearlfinancing.com": [
+        ("https://pearlfinancing.com/", "small business and personal financing options"),
+    ],
+    "heritagefamilysolutions.com": [
+        ("https://heritagefamilysolutions.com/", "final expense and family life insurance options"),
     ],
     "assuredfinalexpense.com": [
         ("https://assuredfinalexpense.com/", "final expense life insurance burial coverage quotes"),
     ],
     "healthcoveragepros.com": [
         ("https://healthcoveragepros.com/", "under 65 affordable health insurance plans"),
+    ],
+    "rxrev.com": [
+        ("https://rxrev.com/", "telehealth prescription and pharmacy revenue platform"),
+    ],
+    # Walter Cloudflare account (verified active zones)
+    "brazenkitchen.com": [
+        ("https://brazenkitchen.com/vitamix-6300-review-is-the-vitamix-6300-good-youll-see/", "Vitamix 6300 review"),
+        ("https://brazenkitchen.com/vitamix-5200-vs-vitamix-7500/", "Vitamix 5200 vs 7500"),
+        ("https://brazenkitchen.com/8-easy-food-blender-tips/", "best blender setup tips"),
+    ],
+    "futr.work": [
+        ("https://futr.work/", "autonomous AI agent pods and workflows"),
+    ],
+    "5bestsupplements.com": [
+        ("https://5bestsupplements.com/", "best daily health supplements compared"),
+    ],
+    "golfinggurus.com": [
+        ("https://golfinggurus.com/", "golf clubs and gear buying guides"),
+    ],
+    "nailfungusalert.com": [
+        ("https://nailfungusalert.com/", "toenail fungus treatment options guide"),
+    ],
+    "backflowfittings.com": [
+        ("https://backflowfittings.com/", "backflow preventer testing and fittings guide"),
+    ],
+    "solarpowersurvey.com": [
+        ("https://solarpowersurvey.com/", "residential solar panel eligibility and savings survey"),
+    ],
+    "redcloudventures.co": [
+        ("https://redcloudventures.co/", "Red Cloud Ventures digital portfolio"),
+    ],
+    # Netlify / Walter GSC verified owned
+    "birthverse.com": [
+        ("https://birthverse.com/", "life path and birth chart calculator"),
     ],
 }
 
