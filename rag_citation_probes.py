@@ -13,6 +13,7 @@ ENGINE_ENV_KEYS = {
     "perplexity_sonar": "PERPLEXITY_API_KEY",
     "tavily": "TAVILY_API_KEY",
     "brave": "BRAVE_API_KEY",
+    "exa": "EXA_API_KEY",
     "gemini_grounding": "GEMINI_API_KEY",
 }
 
@@ -172,10 +173,46 @@ def probe_gemini_grounding(question: str, target_domain: str, api_key: str | Non
         return {"engine": "gemini_grounding", "status": "error", "error": str(exc), "cited": False, "citations": []}
 
 
+def probe_exa(question: str, target_domain: str, api_key: str | None = None) -> dict[str, Any]:
+    key = api_key or os.environ.get("EXA_API_KEY", "").strip()
+    if not key:
+        return {"engine": "exa", "status": "not_configured", "env_key": "EXA_API_KEY", "cited": False, "citations": []}
+    try:
+        res = _http_json(
+            "https://api.exa.ai/search",
+            method="POST",
+            headers={"x-api-key": key},
+            payload={
+                "query": question,
+                "type": "auto",
+                "numResults": 10,
+                "contents": {"highlights": {"numSentences": 2}},
+            },
+        )
+        results = res.get("results") or []
+        citations = [str(item.get("url")) for item in results if item.get("url")]
+        matched = _domain_cited(citations, target_domain)
+        excerpt = ""
+        if results:
+            highlights = results[0].get("highlights") or []
+            excerpt = str(highlights[0] if highlights else results[0].get("title") or "")[:300]
+        return {
+            "engine": "exa",
+            "status": "ok",
+            "cited": bool(matched),
+            "matched_urls": matched,
+            "citations": citations[:10],
+            "answer_excerpt": excerpt,
+        }
+    except Exception as exc:
+        return {"engine": "exa", "status": "error", "error": str(exc), "cited": False, "citations": []}
+
+
 PROBES = {
     "perplexity_sonar": probe_perplexity_sonar,
     "tavily": probe_tavily,
     "brave": probe_brave,
+    "exa": probe_exa,
     "gemini_grounding": probe_gemini_grounding,
 }
 
