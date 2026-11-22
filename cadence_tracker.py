@@ -37,6 +37,36 @@ DEFAULT_TARGETS: dict[str, list[tuple[str, str]]] = {
         ("https://brazenkitchen.com/vitamix-5200-vs-vitamix-7500/", "Vitamix 5200 vs 7500"),
         ("https://brazenkitchen.com/8-easy-food-blender-tips/", "best blender setup tips"),
     ],
+    "birthverse.com": [
+        ("https://birthverse.com/", "life path and birth chart calculator"),
+    ],
+    "alltotems.com": [
+        ("https://alltotems.com/", "spirit animal totem meanings"),
+    ],
+    "healingcrystals.org": [
+        ("https://healingcrystals.org/", "healing crystals meaning and guide"),
+    ],
+    "heritagefamilysolutions.com": [
+        ("https://heritagefamilysolutions.com/", "final expense and family life insurance options"),
+    ],
+    "pearlfinancing.com": [
+        ("https://pearlfinancing.com/", "small business and personal financing options"),
+    ],
+    "quoteotter.com": [
+        ("https://quoteotter.com/", "compare insurance quotes online"),
+    ],
+    "callexchange.io": [
+        ("https://callexchange.io/", "pay per call marketplace TCPA consent verification"),
+    ],
+    "futr.work": [
+        ("https://futr.work/", "autonomous AI agent pods and workflows"),
+    ],
+    "assuredfinalexpense.com": [
+        ("https://assuredfinalexpense.com/", "final expense life insurance burial coverage quotes"),
+    ],
+    "healthcoveragepros.com": [
+        ("https://healthcoveragepros.com/", "under 65 affordable health insurance plans"),
+    ],
 }
 
 
@@ -94,17 +124,31 @@ def record_snapshot(conn: sqlite3.Connection, domain: str, label: str, payload: 
 
 
 def run_cadence(domain: str, db_path: Path = DEFAULT_DB, label: str = "weekly") -> dict[str, Any]:
-    targets = DEFAULT_TARGETS.get(domain, [])
+    targets = DEFAULT_TARGETS.get(domain, [(f"https://{domain}/", domain)])
     pages = []
     urls_cited = 0
     engines_probed = 0
+    sitemap_urls = None
+    try:
+        sm_req = urllib.request.Request(f"https://{domain}/sitemap.xml", headers={"User-Agent": "OrreryCadence/1.0"})
+        sm_xml = urllib.request.urlopen(sm_req, timeout=10).read().decode("utf-8", errors="ignore")
+        sitemap_urls = len(re.findall(r"<loc>", sm_xml))
+    except Exception:
+        sitemap_urls = None
+
     for url, query in targets:
-        req = urllib.request.Request(url, headers={"User-Agent": "OrreryCadence/1.0"})
-        html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8")
-        main = re.search(r"<main[^>]*>([\s\S]*?)</main>", html)
-        body = re.sub(r"<[^>]+>", " ", re.sub(r"<svg[\s\S]*?</svg>", " ", main.group(1) if main else html))
-        hum = recommendations.analyze_content_humanization(body, url)
-        rag = recommendations.analyze_rag_chunkability(html, url)
+        hum = {"word_count": 0, "humanization_score": None}
+        rag = {"rag_score": None}
+        fetch_status = "ok"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "OrreryCadence/1.0"})
+            html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="ignore")
+            main = re.search(r"<main[^>]*>([\s\S]*?)</main>", html)
+            body = re.sub(r"<[^>]+>", " ", re.sub(r"<svg[\s\S]*?</svg>", " ", main.group(1) if main else html))
+            hum = recommendations.analyze_content_humanization(body, url)
+            rag = recommendations.analyze_rag_chunkability(html, url)
+        except Exception as exc:
+            fetch_status = f"fetch_error: {exc}"
         probe = rag_citation_probes.probe_rag_citations(query, domain)
         engines_probed = max(engines_probed, probe["engines_probed"])
         if probe["engines_cited"]:
@@ -112,6 +156,7 @@ def run_cadence(domain: str, db_path: Path = DEFAULT_DB, label: str = "weekly") 
         pages.append({
             "url": url,
             "query": query,
+            "fetch_status": fetch_status,
             "words": hum["word_count"],
             "humanize_score": hum["humanization_score"],
             "rag_score": rag["rag_score"],
@@ -125,6 +170,7 @@ def run_cadence(domain: str, db_path: Path = DEFAULT_DB, label: str = "weekly") 
     ).fetchone()
     payload = {
         "domain": domain,
+        "sitemap_urls": sitemap_urls,
         "engines_probed": engines_probed,
         "urls_cited": urls_cited,
         "pages": pages,
@@ -134,6 +180,7 @@ def run_cadence(domain: str, db_path: Path = DEFAULT_DB, label: str = "weekly") 
         "snapshot_id": snap_id,
         "domain": domain,
         "label": label,
+        "sitemap_urls": sitemap_urls,
         "urls_cited": urls_cited,
         "delta_urls_cited": (urls_cited - (prev["urls_cited"] or 0)) if prev else 0,
         "engines_probed": engines_probed,
@@ -141,6 +188,10 @@ def run_cadence(domain: str, db_path: Path = DEFAULT_DB, label: str = "weekly") 
     }
     conn.close()
     return delta
+
+
+def run_portfolio(db_path: Path = DEFAULT_DB, label: str = "weekly") -> list[dict[str, Any]]:
+    return [run_cadence(domain, db_path=db_path, label=label) for domain in DEFAULT_TARGETS]
 
 
 def list_history(domain: str | None = None, db_path: Path = DEFAULT_DB) -> list[dict[str, Any]]:
@@ -180,6 +231,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("domain")
     p_run.add_argument("--label", default="weekly")
 
+    p_all = sub.add_parser("run-all", help="Run live cadence check across the entire active portfolio")
+    p_all.add_argument("--label", default="weekly")
+
     p_hist = sub.add_parser("history", help="Print stored baseline and cadence snapshots")
     p_hist.add_argument("domain", nargs="?")
 
@@ -201,6 +255,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "run":
         print(json.dumps(run_cadence(args.domain, db_path=args.db, label=args.label), indent=2))
+        return 0
+    if args.cmd == "run-all":
+        print(json.dumps(run_portfolio(db_path=args.db, label=args.label), indent=2))
         return 0
     if args.cmd == "history":
         print(json.dumps(list_history(args.domain, db_path=args.db), indent=2))
