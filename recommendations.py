@@ -295,15 +295,20 @@ def comparison_promise(page: dict[str, Any]) -> bool:
 
 
 AI_CLICHE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("staged_opener", re.compile(r"\b(?:let['’]s\s+(?:dive\s+in|explore|break\s+this\s+down|be\s+honest)|here['’]s\s+what\s+you\s+need\s+to\s+know|without\s+further\s+ado)\b", re.I)),
-    ("inflated_filler", re.compile(r"\b(?:more\s+important\s+than\s+ever|in\s+today['’]s\s+fast[- ]paced|at\s+its\s+core|what\s+really\s+matters|the\s+real\s+question\s+is|it['’]s\s+important\s+to\s+note|game[- ]changer|delve\s+into|navigate\s+the\s+complexities|testament\s+to|rich\s+tapestry)\b", re.I)),
+    ("staged_opener", re.compile(r"\b(?:let['’]s\s+(?:dive\s+in|explore|break\s+this\s+down|be\s+honest)|here['’]s\s+what\s+you\s+need\s+to\s+know|without\s+further\s+ado|now\s+let['’]s\s+look\s+at)\b", re.I)),
+    ("inflated_filler", re.compile(r"\b(?:more\s+important\s+than\s+ever|in\s+today['’]s\s+fast[- ]paced|at\s+its\s+core|what\s+really\s+matters|the\s+real\s+question\s+is|it['’]s\s+important\s+to\s+note|it\s+is\s+worth\s+noting|game[- ]changer|delve\s+into|navigate\s+the\s+complexities|testament\s+to|rich\s+tapestry)\b", re.I)),
+    ("stock_ai_vocab", re.compile(r"\b(?:unleash|unlock(?:ing)?\s+the\s+(?:power|potential)|elevate\s+your|holistic\s+approach|seamless(?:ly)?\s+integrat|cutting[- ]edge|paramount|pivotal\s+role|embark\s+on\s+a\s+journey|foster(?:ing)?\s+a\s+sense|in\s+the\s+ever[- ]evolving)\b", re.I)),
     ("not_x_but_y", re.compile(r"\bnot\s+(?:just|only|merely)\s+[^.!?\n]{3,60}\bbut\s+(?:also\s+)?", re.I)),
+    ("one_line_closer", re.compile(r"\b(?:that\s+is\s+the\s+real\s+win|read\s+that\s+again|let\s+that\s+sink\s+in|this\s+shows\s+the\s+importance\s+of)\b", re.I)),
+    ("arguing_with_no_one", re.compile(r"\b(?:this\s+isn['’]t\s+(?:mainly\s+)?about|don['’]t\s+get\s+me\s+wrong|a\s+tempting\s+approach\s+would\s+be|one\s+might\s+be\s+tempted\s+to)\b", re.I)),
+    ("formulaic_closer", re.compile(r"\b(?:in\s+conclusion|to\s+sum\s+up|all\s+in\s+all|ultimately,\s+the\s+choice\s+is\s+yours)\b", re.I)),
 )
+THROAT_CLEARING_RE = re.compile(r"^\s*(?:in\s+today['’]s\s+world|when\s+it\s+comes\s+to|have\s+you\s+ever\s+wondered|whether\s+you['’]re\s+a|managing\s+your\s+\w+\s+can\s+feel\s+overwhelming)\b", re.I)
 EDITORIAL_ROUTE_RE = re.compile(r"/(?:resources|guides|blog|articles|learn)/[^/]+", re.I)
 
 
 def analyze_content_humanization(text: str, url: str = "") -> dict[str, Any]:
-    raw = str(text or "")
+    raw = str(text or "").strip()
     words = re.findall(r"\b[\w'-]+\b", raw)
     word_count = len(words)
     em_dashes = raw.count("—") + len(re.findall(r"\s--\s", raw))
@@ -316,6 +321,25 @@ def analyze_content_humanization(text: str, url: str = "") -> dict[str, Any]:
                 tells.append(f"{label}: {snippet}")
     if em_dashes >= 4 and em_dash_per_100 > 2.5:
         tells.append(f"em_dash_overuse: {em_dashes} em-dashes ({em_dash_per_100}/100 words)")
+
+    # Sentence-length burstiness (std dev of word counts across sentences)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", raw) if len(re.findall(r"\b[\w'-]+\b", s)) >= 3]
+    burstiness_std = 0.0
+    low_burstiness = False
+    if len(sentences) >= 6:
+        lengths = [len(re.findall(r"\b[\w'-]+\b", s)) for s in sentences]
+        mean = sum(lengths) / len(lengths)
+        burstiness_std = round((sum((x - mean) ** 2 for x in lengths) / len(lengths)) ** 0.5, 2)
+        if word_count >= 300 and burstiness_std < 3.5:
+            low_burstiness = True
+            tells.append(f"low_burstiness: sentence length std_dev={burstiness_std} (<3.5)")
+
+    # First-40-words direct-answer check (no throat-clearing opener)
+    first_40 = " ".join(words[:40])
+    throat_clearing = bool(THROAT_CLEARING_RE.search(first_40))
+    if throat_clearing:
+        tells.append("throat_clearing_intro: opening 40 words stall instead of giving a direct answer")
+
     is_editorial = bool(EDITORIAL_ROUTE_RE.search(url_path(url))) if url else False
     thin_editorial = is_editorial and 0 < word_count < 500
     score = max(0, 100 - len(tells) * 15 - (25 if thin_editorial else 0))
@@ -323,11 +347,45 @@ def analyze_content_humanization(text: str, url: str = "") -> dict[str, Any]:
         "word_count": word_count,
         "em_dash_count": em_dashes,
         "em_dash_per_100_words": em_dash_per_100,
-        "ai_tells": tells[:10],
+        "burstiness_std": burstiness_std,
+        "low_burstiness": low_burstiness,
+        "throat_clearing_intro": throat_clearing,
+        "ai_tells": tells[:15],
         "thin_editorial": thin_editorial,
         "humanization_score": score,
         "passed": len(tells) == 0 and not thin_editorial,
     }
+
+
+def content_coverage_gaps(pages: list[dict[str, Any]], domain: str) -> list[dict[str, Any]]:
+    """Identify missing BOFU / high-intent AI-citation clusters for a domain."""
+    eligible = [p for p in pages if body_evidence(p)["available"]]
+    if len(eligible) < 2:
+        return []
+    combined = " ".join(
+        (str(p.get("url") or "") + " " + str(p.get("title") or "")).lower()
+        for p in eligible
+    )
+    clusters = [
+        ("bofu_comparison", r"\b(?:vs|versus|compare|comparison|alternatives)\b", "Evaluate adding a BOFU side-by-side comparison page", "Captured pages lack a dedicated versus/comparison decision guide that AI answer engines and bottom-of-funnel buyers frequently cite."),
+        ("bofu_cost_pricing", r"\b(?:cost|price|pricing|insurance|cash[- ]pay|copay|deductible)\b", "Evaluate adding a BOFU cost and pricing breakdown page", "Captured pages lack a clear pricing/cost breakdown page answering total out-of-pocket buyer questions."),
+        ("bofu_trust_vetting", r"\b(?:how\s+to\s+choose|checklist|vet|review|eligibility|requirements)\b", "Evaluate adding a buyer evaluation checklist page", "Captured pages lack a clear eligibility or provider-vetting checklist page for high-intent buyers."),
+    ]
+    missing = []
+    for cluster_id, pattern, title, reason in clusters:
+        if not re.search(pattern, combined):
+            missing.append(action_record(
+                stable_id("action", "coverage-gap", domain or "site", cluster_id),
+                title,
+                reason,
+                f"Review whether a human-edited BOFU guide covering {cluster_id.replace('_', ' ')} with structured criteria, a direct opening answer, and primary sources fits the site.",
+                "Re-scan after publishing and confirm the new BOFU route appears with structured criteria and primary-source links.",
+                [f"https://{domain}/"] if domain else [],
+                [{"page_id": "", "url": f"https://{domain}/" if domain else "", "field": "content_coverage", "observed": f"missing_cluster={cluster_id}"}],
+                kind="content_coverage",
+                observation_status="structural_review_proposal",
+            ))
+    return missing
 
 
 def humanization_and_depth_actions(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -516,6 +574,7 @@ def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, A
     actions.extend(missing_h1_actions(trusted_pages))
     actions.extend(content_gap_actions(trusted_pages))
     actions.extend(humanization_and_depth_actions(trusted_pages))
+    actions.extend(content_coverage_gaps(trusted_pages, domain))
     actions.extend(internal_link_actions(scan, trusted_pages, brand, domain))
     actions.extend(finding_actions(scan, trusted_pages))
     for item in native_review.get("findings") or []:
