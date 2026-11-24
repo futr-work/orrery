@@ -469,7 +469,7 @@ def run_gsc_oauth_flow(
     client_secret_path: Path | None = None,
     tokens_path: Path = DEFAULT_OAUTH_TOKENS_PATH,
     open_browser: bool = True,
-    timeout_sec: int = 180,
+    timeout_sec: int = 600,
 ) -> dict[str, Any]:
     resolved_client = resolve_oauth_client_path(client_secret_path)
     cfg = load_oauth_client_config(resolved_client)
