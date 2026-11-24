@@ -139,7 +139,12 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
     "birthverse.com": [("https://birthverse.com/", "life path and birth chart calculator")],
     "caryemergencytreeremoval.com": [("https://caryemergencytreeremoval.com/", "emergency tree removal Cary NC")],
     "medsafewaste.com": [("https://medsafewaste.com/", "medical waste disposal compliance quote")],
-    "shredmotoco.com": [("https://shredmotoco.com/", "motocross riding gear reviews")],
+    "shredmotoco.com": [
+        ("https://shredmotoco.com/", "Shred Pegs Harley road racing M8 footpeg brackets"),
+        ("https://shredmotoco.com/guides/m8-shred-brackets-fitment", "M8 Shred Brackets Low Rider S ST footpeg fitment"),
+        ("https://shredmotoco.com/guides/harley-cornering-clearance-and-lean-angle", "how to increase lean angle Harley Low Rider ST Dyna pegs"),
+        ("https://shredmotoco.com/guides/harley-floorboards-vs-mid-pegs-clearance", "Harley floorboards vs mid control pegs cornering clearance"),
+    ],
     "aaa-credit.com": [("https://aaa-credit.com/", "credit repair and score rebuilding guide")],
     "applyforsavings.com": [("https://applyforsavings.com/", "best cash back apps and utility savings")],
     "fractionpath.com": [("https://fractionpath.com/", "FractionPath venture studio portfolio")],
