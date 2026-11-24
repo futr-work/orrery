@@ -64,6 +64,34 @@ class CadenceTrackerTests(unittest.TestCase):
             self.assertIn("Visits from Google went from 719 to 833.", report)
             self.assertIn("1/52 active sites connected.", report)
 
+    def test_oauth_token_store_and_multi_account_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_path = Path(tmp) / "gsc_oauth_tokens.json"
+            cadence_tracker.save_oauth_tokens(
+                {
+                    "walter": {"email": "walterhudson462@gmail.com", "refresh_token": "r1", "client_secret_path": "/tmp/c.json"},
+                    "huw": {"email": "huw@quoteotter.com", "refresh_token": "r2", "client_secret_path": "/tmp/c.json"},
+                    "mediwells": {"email": "huw@mediwells.com", "refresh_token": "r3", "client_secret_path": "/tmp/c.json"},
+                },
+                tok_path,
+            )
+            loaded = cadence_tracker.load_oauth_tokens(tok_path)
+            self.assertEqual(sorted(loaded.keys()), ["huw", "mediwells", "walter"])
+            self.assertEqual(oct(tok_path.stat().st_mode & 0o777), "0o600")
+
+        merged = cadence_tracker.merge_gsc_sources(
+            [
+                ("oauth:walter", "tok_w", {"birthverse.com": "https://birthverse.com/", "brazenkitchen.com": "sc-domain:brazenkitchen.com"}),
+                ("oauth:huw", "tok_h", {"quoteotter.com": "sc-domain:quoteotter.com"}),
+                ("oauth:mediwells", "tok_m", {"mediwells.com": "sc-domain:mediwells.com"}),
+                ("sa:seo-bot", "tok_s", {"birthverse.com": "sc-domain:birthverse.com"}),
+            ]
+        )
+        self.assertEqual(len(merged), 4)
+        self.assertEqual(merged["birthverse.com"][0], "sc-domain:birthverse.com")
+        self.assertEqual(merged["mediwells.com"][2], "oauth:mediwells")
+        self.assertEqual(merged["quoteotter.com"][2], "oauth:huw")
+
 
 if __name__ == "__main__":
     unittest.main()

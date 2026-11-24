@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import glob
+import http.server
 import json
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +24,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -33,6 +37,16 @@ DEFAULT_SA_CANDIDATES = [
     Path.home() / ".config" / "orrery" / "gsc-service-account.json",
     Path.home() / "Downloads" / "birthverse-seo-da4cc4481b13.json",
 ]
+DEFAULT_OAUTH_TOKENS_PATH = Path.home() / ".config" / "orrery" / "gsc_oauth_tokens.json"
+DEFAULT_OAUTH_CLIENT_CANDIDATES = [
+    Path.home() / ".config" / "orrery" / "gsc_client_secret.json",
+    Path.home() / ".config" / "gws" / "client_secret.json",
+]
+KNOWN_GSC_ACCOUNTS: dict[str, str] = {
+    "walter": "walterhudson462@gmail.com",
+    "huw": "huw@quoteotter.com",
+    "mediwells": "huw@mediwells.com",
+}
 
 # Canonical active portfolio map: domain -> {cf_account, gsc_account, chrome_slot}
 # Covers all 52 active/live sites across Walter CF, Netlify/External, and Huw CF.
@@ -85,7 +99,7 @@ PORTFOLIO_ACCOUNT_MAP: dict[str, dict[str, str]] = {
     "healthcoveragepros.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
     "heritagefamilysolutions.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
     "insuranceratesfinder.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
-    "mediwells.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
+    "mediwells.com": {"cf_account": "huw", "gsc_account": "huw@mediwells.com", "chrome_slot": "/u/mediwells"},
     "pearlfinancing.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
     "quoteotter.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
     "rxrev.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
@@ -372,28 +386,273 @@ def compute_gsc_windows(today: date | None = None) -> tuple[tuple[str, str], tup
     return (prev_start.isoformat(), prev_end.isoformat()), (curr_start.isoformat(), curr_end.isoformat())
 
 
+def resolve_oauth_client_path(explicit: Path | None = None) -> Path:
+    if explicit and explicit.exists():
+        return explicit
+    env_path = os.environ.get("GSC_OAUTH_CLIENT_SECRET_PATH")
+    if env_path and Path(env_path).exists():
+        return Path(env_path)
+    for cand in DEFAULT_OAUTH_CLIENT_CANDIDATES:
+        if cand.exists():
+            return cand
+    for pattern in (
+        str(Path.home() / ".config" / "orrery" / "client_secret*.json"),
+        str(Path.home() / ".config" / "claude-google-drive-credentials" / "client_secret*.json"),
+        str(Path.home() / "Downloads" / "client_secret*.json"),
+    ):
+        for match in sorted(glob.glob(pattern)):
+            p = Path(match)
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if "installed" in raw:
+                    return p
+            except Exception:
+                continue
+    raise FileNotFoundError(
+        "No Desktop OAuth client_secret JSON found. Save your Google Cloud OAuth Desktop "
+        f"client JSON to {DEFAULT_OAUTH_CLIENT_CANDIDATES[0]} or pass --client-secret."
+    )
+
+
+def load_oauth_client_config(client_path: Path) -> dict[str, str]:
+    raw = json.loads(client_path.read_text(encoding="utf-8"))
+    cfg = raw.get("installed") or raw.get("web")
+    if not cfg or not cfg.get("client_id") or not cfg.get("client_secret"):
+        raise ValueError(f"Invalid OAuth client JSON: {client_path}")
+    return {
+        "client_id": cfg["client_id"],
+        "client_secret": cfg["client_secret"],
+        "auth_uri": cfg.get("auth_uri", "https://accounts.google.com/o/oauth2/auth"),
+        "token_uri": cfg.get("token_uri", "https://oauth2.googleapis.com/token"),
+        "project_id": cfg.get("project_id", ""),
+    }
+
+
+def load_oauth_tokens(tokens_path: Path = DEFAULT_OAUTH_TOKENS_PATH) -> dict[str, dict[str, Any]]:
+    if not tokens_path.exists():
+        return {}
+    return json.loads(tokens_path.read_text(encoding="utf-8"))
+
+
+def save_oauth_tokens(tokens: dict[str, dict[str, Any]], tokens_path: Path = DEFAULT_OAUTH_TOKENS_PATH) -> None:
+    tokens_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tokens_path.with_suffix(".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(tokens, fh, indent=2, sort_keys=True)
+    os.chmod(str(tmp), 0o600)
+    tmp.replace(tokens_path)
+
+
+def refresh_oauth_access_token(entry: dict[str, Any]) -> str:
+    client_path = Path(entry["client_secret_path"])
+    cfg = load_oauth_client_config(client_path)
+    req = urllib.request.Request(
+        cfg["token_uri"],
+        data=urllib.parse.urlencode(
+            {
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "refresh_token": entry["refresh_token"],
+                "grant_type": "refresh_token",
+            }
+        ).encode(),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode())["access_token"]
+
+
+def run_gsc_oauth_flow(
+    alias: str,
+    email_hint: str | None = None,
+    client_secret_path: Path | None = None,
+    tokens_path: Path = DEFAULT_OAUTH_TOKENS_PATH,
+    open_browser: bool = True,
+    timeout_sec: int = 180,
+) -> dict[str, Any]:
+    resolved_client = resolve_oauth_client_path(client_secret_path)
+    cfg = load_oauth_client_config(resolved_client)
+    state = secrets.token_urlsafe(16)
+    captured: dict[str, str] = {}
+
+    class CallbackHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "code" in qs:
+                captured["code"] = qs["code"][0]
+                captured["state"] = (qs.get("state") or [""])[0]
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(
+                    f"<html><body style='font-family:system-ui;padding:2rem'>"
+                    f"<h2>Orrery GSC OAuth connected ({alias})</h2>"
+                    f"<p>You can close this tab and return to your terminal.</p></body></html>".encode()
+                )
+            else:
+                captured["error"] = (qs.get("error") or ["unknown_error"])[0]
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(f"OAuth failed: {captured['error']}".encode())
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), CallbackHandler)
+    port = server.server_address[1]
+    redirect_uri = f"http://127.0.0.1:{port}/callback"
+    hint = email_hint or KNOWN_GSC_ACCOUNTS.get(alias)
+    params = {
+        "client_id": cfg["client_id"],
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "https://www.googleapis.com/auth/webmasters.readonly",
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    }
+    if hint:
+        params["login_hint"] = hint
+    auth_url = f"{cfg['auth_uri']}?{urllib.parse.urlencode(params)}"
+    print(f"\nAuthorize GSC account '{alias}' ({hint or 'choose account'}) using project '{cfg['project_id']}':")
+    print(f"  {auth_url}\n")
+    if open_browser:
+        try:
+            webbrowser.open(auth_url)
+        except Exception:
+            pass
+
+    server.timeout = 1.0
+    deadline = time.time() + timeout_sec
+    while "code" not in captured and "error" not in captured and time.time() < deadline:
+        server.handle_request()
+    server.server_close()
+
+    if "error" in captured:
+        raise RuntimeError(f"Google OAuth returned error: {captured['error']}")
+    if "code" not in captured:
+        raise TimeoutError(f"Timed out waiting {timeout_sec}s for OAuth callback for '{alias}'.")
+    if captured.get("state") != state:
+        raise RuntimeError("OAuth state mismatch.")
+
+    token_req = urllib.request.Request(
+        cfg["token_uri"],
+        data=urllib.parse.urlencode(
+            {
+                "code": captured["code"],
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            }
+        ).encode(),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with urllib.request.urlopen(token_req, timeout=20) as resp:
+        tok_data = json.loads(resp.read().decode())
+
+    refresh_token = tok_data.get("refresh_token")
+    access_token = tok_data.get("access_token")
+    if not refresh_token:
+        raise RuntimeError("Google did not return a refresh_token (revoke prior app grant or retry with prompt=consent).")
+
+    props = list_gsc_properties(access_token)
+    tokens = load_oauth_tokens(tokens_path)
+    tokens[alias] = {
+        "email": hint or alias,
+        "refresh_token": refresh_token,
+        "client_secret_path": str(resolved_client),
+        "project_id": cfg["project_id"],
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    save_oauth_tokens(tokens, tokens_path)
+    return {
+        "alias": alias,
+        "email": hint or alias,
+        "project_id": cfg["project_id"],
+        "properties_found": len(props),
+        "domains": sorted(props.keys()),
+        "tokens_path": str(tokens_path),
+    }
+
+
+def collect_gsc_auth_sources(
+    sa_path: Path | None = None,
+    tokens_path: Path = DEFAULT_OAUTH_TOKENS_PATH,
+) -> tuple[list[tuple[str, str]], list[dict[str, str]]]:
+    """Return ([(source_label, access_token), ...], errors) across all OAuth accounts + optional SA."""
+    sources: list[tuple[str, str]] = []
+    errors: list[dict[str, str]] = []
+
+    for alias, entry in sorted(load_oauth_tokens(tokens_path).items()):
+        try:
+            tok = refresh_oauth_access_token(entry)
+            sources.append((f"oauth:{alias} ({entry.get('email', alias)})", tok))
+        except Exception as exc:
+            errors.append({"source": f"oauth:{alias}", "error": str(exc)})
+
+    try:
+        resolved_sa = resolve_service_account_path(sa_path)
+        sa_tok, client_email = get_gsc_access_token(resolved_sa)
+        sources.append((f"sa:{client_email}", sa_tok))
+    except FileNotFoundError:
+        if not sources:
+            raise
+    except Exception as exc:
+        errors.append({"source": "service_account", "error": str(exc)})
+
+    return sources, errors
+
+
+def merge_gsc_sources(
+    source_props: list[tuple[str, str, dict[str, str]]],
+) -> dict[str, tuple[str, str, str]]:
+    """Merge {domain: (site_url, access_token, source_label)} preferring sc-domain:."""
+    merged: dict[str, tuple[str, str, str]] = {}
+    for source_label, tok, props in source_props:
+        for domain, site_url in props.items():
+            if domain not in merged or (
+                site_url.startswith("sc-domain:") and not merged[domain][0].startswith("sc-domain:")
+            ):
+                merged[domain] = (site_url, tok, source_label)
+    return merged
+
+
 def sync_gsc_portfolio(
     db_path: Path = DEFAULT_DB,
     sa_path: Path | None = None,
+    tokens_path: Path = DEFAULT_OAUTH_TOKENS_PATH,
     label: str = "gsc-weekly",
 ) -> dict[str, Any]:
-    resolved_sa = resolve_service_account_path(sa_path)
-    token, client_email = get_gsc_access_token(resolved_sa)
-    props = list_gsc_properties(token)
+    sources, errors = collect_gsc_auth_sources(sa_path=sa_path, tokens_path=tokens_path)
+    source_props: list[tuple[str, str, dict[str, str]]] = []
+    per_source_counts: dict[str, int] = {}
+
+    for source_label, tok in sources:
+        try:
+            props = list_gsc_properties(tok)
+            per_source_counts[source_label] = len(props)
+            source_props.append((source_label, tok, props))
+        except Exception as exc:
+            errors.append({"source": source_label, "error": str(exc)})
+
+    merged = merge_gsc_sources(source_props)
     (prev_start, prev_end), (curr_start, curr_end) = compute_gsc_windows()
 
     conn = connect(db_path)
     synced: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
 
-    for domain, site_url in sorted(props.items()):
+    for domain, (site_url, tok, source_label) in sorted(merged.items()):
         try:
-            curr = query_gsc_window(token, site_url, curr_start, curr_end)
-            prev = query_gsc_window(token, site_url, prev_start, prev_end)
+            curr = query_gsc_window(tok, site_url, curr_start, curr_end)
+            prev = query_gsc_window(tok, site_url, prev_start, prev_end)
             sitemap_urls = count_sitemap_urls(domain)
             payload = {
                 "domain": domain,
                 "gsc_property": site_url,
+                "gsc_source": source_label,
                 "sitemap_urls": sitemap_urls,
                 "gsc_found_pages": curr["found_pages"],
                 "gsc_top10_pages": curr["top10_pages"],
@@ -410,16 +669,16 @@ def sync_gsc_portfolio(
             snap_id = record_snapshot(conn, domain, label, payload)
             synced.append({"snapshot_id": snap_id, **payload})
         except Exception as exc:
-            errors.append({"domain": domain, "site_url": site_url, "error": str(exc)})
+            errors.append({"domain": domain, "site_url": site_url, "source": source_label, "error": str(exc)})
 
     conn.close()
-    missing = [d for d in sorted(PORTFOLIO_ACCOUNT_MAP) if d not in props]
+    missing = [d for d in sorted(PORTFOLIO_ACCOUNT_MAP) if d not in merged]
     return {
-        "service_account": client_email,
+        "sources": per_source_counts,
         "window_curr": [curr_start, curr_end],
         "window_prev": [prev_start, prev_end],
-        "authorized_count": len(props),
-        "total_portfolio": len(PORTFOLIO_ACCOUNT_MAP),
+        "authorized_count": len(merged),
+        "total_portfolio": max(len(PORTFOLIO_ACCOUNT_MAP), len(merged)),
         "synced": synced,
         "missing_domains": missing,
         "errors": errors,
@@ -611,15 +870,24 @@ def main(argv: list[str] | None = None) -> int:
     p_hist = sub.add_parser("history", help="Print stored baseline and cadence snapshots")
     p_hist.add_argument("domain", nargs="?")
 
-    p_gsc = sub.add_parser("gsc-sync", help="Sync 7d vs prior-7d GSC KPIs across all authorized properties")
+    p_auth = sub.add_parser("gsc-auth", help="Connect a Google account via OAuth2 (e.g. walter, huw, mediwells)")
+    p_auth.add_argument("alias", help="Account alias (e.g. walter, huw, mediwells)")
+    p_auth.add_argument("--email", default=None, help="Optional Google email login hint")
+    p_auth.add_argument("--client-secret", type=Path, default=None, help="Path to Desktop OAuth client_secret JSON")
+    p_auth.add_argument("--tokens", type=Path, default=DEFAULT_OAUTH_TOKENS_PATH)
+    p_auth.add_argument("--no-browser", action="store_true", help="Print auth URL without auto-opening browser")
+
+    p_gsc = sub.add_parser("gsc-sync", help="Sync 7d vs prior-7d GSC KPIs across all connected OAuth accounts + SA")
     p_gsc.add_argument("--sa", type=Path, default=None, help="Path to GSC service account JSON")
+    p_gsc.add_argument("--tokens", type=Path, default=DEFAULT_OAUTH_TOKENS_PATH)
     p_gsc.add_argument("--label", default="gsc-weekly")
     p_gsc.add_argument("--json", action="store_true", help="Print JSON instead of markdown scorecard")
 
     sub.add_parser("scorecard", help="Render the latest weekly GSC executive scorecard from SQLite")
 
-    p_miss = sub.add_parser("gsc-missing", help="List active portfolio domains missing GSC service-account access")
+    p_miss = sub.add_parser("gsc-missing", help="List active portfolio domains not yet reachable via connected GSC auth")
     p_miss.add_argument("--sa", type=Path, default=None)
+    p_miss.add_argument("--tokens", type=Path, default=DEFAULT_OAUTH_TOKENS_PATH)
 
     args = parser.parse_args(argv)
     if args.cmd == "import-baseline":
@@ -646,37 +914,56 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "history":
         print(json.dumps(list_history(args.domain, db_path=args.db), indent=2))
         return 0
+    if args.cmd == "gsc-auth":
+        res = run_gsc_oauth_flow(
+            alias=args.alias,
+            email_hint=args.email,
+            client_secret_path=args.client_secret,
+            tokens_path=args.tokens,
+            open_browser=not args.no_browser,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
     if args.cmd == "gsc-sync":
-        res = sync_gsc_portfolio(db_path=args.db, sa_path=args.sa, label=args.label)
+        res = sync_gsc_portfolio(db_path=args.db, sa_path=args.sa, tokens_path=args.tokens, label=args.label)
         if args.json:
             print(json.dumps(res, indent=2))
         else:
-            print(format_weekly_scorecard(load_latest_gsc_rows(args.db)))
+            print(format_weekly_scorecard(load_latest_gsc_rows(args.db), total_portfolio=res["total_portfolio"]))
+            if res["sources"]:
+                src_line = " | ".join(f"{k}: {v}" for k, v in res["sources"].items())
+                print(f"\nConnected sources -> {src_line}")
             if res["missing_domains"]:
                 print(
-                    f"\nPending GSC access for `{res['service_account']}`: "
-                    f"{len(res['missing_domains'])}/{res['total_portfolio']} active domains "
-                    "(run `python3 cadence_tracker.py gsc-missing` for the per-account list)."
+                    f"Unconnected active domains: {len(res['missing_domains'])}/{res['total_portfolio']} "
+                    "(run `python3 cadence_tracker.py gsc-auth walter|huw|mediwells` or `gsc-missing`)."
                 )
         return 0
     if args.cmd == "scorecard":
         print(format_weekly_scorecard(load_latest_gsc_rows(args.db)))
         return 0
     if args.cmd == "gsc-missing":
-        resolved_sa = resolve_service_account_path(args.sa)
-        token, client_email = get_gsc_access_token(resolved_sa)
-        props = list_gsc_properties(token)
+        sources, errs = collect_gsc_auth_sources(sa_path=args.sa, tokens_path=args.tokens)
+        source_props = []
+        for label, tok in sources:
+            try:
+                source_props.append((label, tok, list_gsc_properties(tok)))
+            except Exception as exc:
+                errs.append({"source": label, "error": str(exc)})
+        merged = merge_gsc_sources(source_props)
         grouped: dict[str, list[str]] = {}
         for dom, meta in sorted(PORTFOLIO_ACCOUNT_MAP.items()):
-            if dom not in props:
+            if dom not in merged:
                 key = f"{meta['chrome_slot']} ({meta['gsc_account']} / CF:{meta['cf_account']})"
                 grouped.setdefault(key, []).append(dom)
-        print(f"Service account: {client_email}")
-        print(f"Authorized: {len(props)} / {len(PORTFOLIO_ACCOUNT_MAP)}")
+        print(f"Connected sources: {[s[0] for s in sources]}")
+        print(f"Authorized: {len(merged)} / {len(PORTFOLIO_ACCOUNT_MAP)}")
         for group, doms in sorted(grouped.items()):
             print(f"\n{group} — {len(doms)} domains:")
             for dom in doms:
                 print(f"  - {dom}")
+        if errs:
+            print("\nAuth warnings:", errs)
         return 0
     return 1
 
