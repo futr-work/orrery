@@ -35,8 +35,9 @@ To reconcile the declared portfolio, run `scripts/import_portfolio_coverage.py` 
 - **Required server-side environment variables** (never exposed to browser):
   - `ORRERY_MEASUREMENT_AUTHORITY=pod` (default: `local`)
   - `ORRERY_MEASUREMENT_POD_URL=https://measurement-pod.walterhudson462.workers.dev` (`https://` required; loopback `http://` requires explicit `ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP=1`)
-  - `ORRERY_MEASUREMENT_POD_TOKEN=<scoped-tenant-token>`
-  - `ORRERY_MEASUREMENT_RESOURCE_MAP` or `ORRERY_MEASUREMENT_RESOURCE_MAP_FILE` (explicit `{ "<domain>": { "tenantId": "...", "resourceId": "...", "resourceType": "site", "sourceResourceId": "..." } }`)
+  - `ORRERY_MEASUREMENT_POD_TOKEN=<scoped-tenant-token>` (aggregate read/write credential; never grants raw evidence downloads by itself)
+  - `ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN=<dedicated-raw-evidence-token>` (separate credential required alongside per-resource `rawEvidenceAllowed: true` to serve `/api/measurement/evidence/<digest>`)
+  - `ORRERY_MEASUREMENT_RESOURCE_MAP` or `ORRERY_MEASUREMENT_RESOURCE_MAP_FILE` (required explicit `{ "<domain>": { "tenantId": "...", "resourceId": "...", "resourceType": "site", "sourceResourceId": "...", "rawEvidenceAllowed": false } }`; implicit hostname-to-tenant derivation is rejected in both runtime and migration CLI)
   - `ORRERY_MEASUREMENT_POD_VERSION=2026-07-28` (revalidated on every operation boundary; mismatches fail closed with HTTP `503`)
 
 ### Cutover sequence (one authoritative writer)

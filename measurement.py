@@ -176,39 +176,46 @@ class MeasurementService:
             conn.execute(
                 "INSERT INTO measurement_evidence_index (digest, tenant_id, resource_id, evidence_id, committed) "
                 "VALUES (?, ?, ?, ?, ?) "
-                "ON CONFLICT(digest, tenant_id, resource_id) DO UPDATE SET committed = MAX(committed, excluded.committed)",
+                "ON CONFLICT(digest, tenant_id, resource_id) DO UPDATE SET "
+                "evidence_id = excluded.evidence_id, committed = MAX(committed, excluded.committed)",
                 (digest, tenant_id, resource_id, evidence_id, 1 if committed else 0),
             )
 
     def source(self, digest):
         if self.authority == "pod":
             with closing(self.store._connect()) as conn:
-                owners = conn.execute(
-                    "SELECT tenant_id, resource_id, evidence_id FROM measurement_evidence_index "
-                    "WHERE digest = ? AND committed = 1",
-                    (digest,),
-                ).fetchall()
+                # Include both committed=1 and pending committed=0 rows so ambiguous-publish
+                # blobs can reconcile cleanly against the pod on read instead of disappearing.
+                owners = [
+                    dict(r) for r in conn.execute(
+                        "SELECT tenant_id, resource_id, evidence_id, committed FROM measurement_evidence_index "
+                        "WHERE digest = ? ORDER BY committed DESC",
+                        (digest,),
+                    ).fetchall()
+                ]
                 if not owners:
-                    # Fallback for migrated legacy sources: resolve via explicit resource map & historical receipts
                     legacy_domains = [
                         r[0] for r in conn.execute(
                             "SELECT DISTINCT domain FROM measurement_receipts WHERE evidence = ?",
                             (f"sha256:{digest}",),
                         ).fetchall()
                     ]
-                    resolved = []
                     for dom in legacy_domains:
                         try:
                             mapping = self.pod_client.config.resolve_resource(dom)
                         except ValueError:
                             continue
-                        ev_id, _ = evidence_id_for_ref(f"sha256:{digest}")
-                        resolved.append({
+                        ev_id, _ = evidence_id_for_ref(
+                            f"sha256:{digest}",
+                            tenant_id=mapping.tenant_id,
+                            resource_id=mapping.resource_id,
+                        )
+                        owners.append({
                             "tenant_id": mapping.tenant_id,
                             "resource_id": mapping.resource_id,
                             "evidence_id": ev_id,
+                            "committed": 1,
                         })
-                    owners = resolved
                 if not owners:
                     return None
                 row = conn.execute(
@@ -218,9 +225,10 @@ class MeasurementService:
             if not row:
                 return None
 
-            # Enforce narrower server-side evidence:read authorization on the pod before returning raw bytes
+            # Enforce narrower raw-evidence download authorization (explicit rawEvidenceAllowed +
+            # dedicated raw_evidence_token + pod ownership/digest verification).
             last_auth_err = None
-            authorized = False
+            authorized_owner = None
             for owner in owners:
                 try:
                     self.pod_client.authorize_evidence_download(
@@ -229,12 +237,22 @@ class MeasurementService:
                         resource_id=owner["resource_id"],
                         expected_sha256=digest,
                     )
-                    authorized = True
+                    authorized_owner = owner
                     break
                 except MeasurementPodAuthError as exc:
                     last_auth_err = exc
-            if not authorized:
+            if authorized_owner is None:
                 raise (last_auth_err or MeasurementPodAuthError("Evidence download is not authorized"))
+
+            # Read-repair: if this staged row was pending (committed=0) and pod verified it exists, promote it!
+            if authorized_owner.get("committed") == 0:
+                self.register_evidence_ownership(
+                    digest,
+                    tenant_id=authorized_owner["tenant_id"],
+                    resource_id=authorized_owner["resource_id"],
+                    evidence_id=authorized_owner["evidence_id"],
+                    committed=True,
+                )
             return tuple(row)
 
         with closing(self.store._connect()) as conn:
@@ -246,15 +264,21 @@ class MeasurementService:
         if source is None:
             return None
         digest, body, ext = source
-        ev_id, _ = evidence_id_for_ref(f"sha256:{digest}")
         with closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             existed = conn.execute(
                 "SELECT 1 FROM measurement_sources WHERE digest=?", (digest,)
             ).fetchone() is not None
             conn.execute("INSERT OR IGNORE INTO measurement_sources VALUES (?, ?, ?)", (digest, body, ext))
-            inserted_index_keys = []
+            # Track BOTH newly-inserted and pre-existing uncommitted rows for commit recovery (#11)
+            pending_index_keys = []
+            newly_inserted_keys = []
             for m in mappings:
+                ev_id, _ = evidence_id_for_ref(
+                    f"sha256:{digest}",
+                    tenant_id=m.tenant_id,
+                    resource_id=m.resource_id,
+                )
                 prior = conn.execute(
                     "SELECT committed FROM measurement_evidence_index WHERE digest=? AND tenant_id=? AND resource_id=?",
                     (digest, m.tenant_id, m.resource_id),
@@ -265,19 +289,27 @@ class MeasurementService:
                         "VALUES (?, ?, ?, ?, 0)",
                         (digest, m.tenant_id, m.resource_id, ev_id),
                     )
-                    inserted_index_keys.append((digest, m.tenant_id, m.resource_id))
+                    pending_index_keys.append((digest, m.tenant_id, m.resource_id))
+                    newly_inserted_keys.append((digest, m.tenant_id, m.resource_id))
+                elif prior["committed"] == 0:
+                    pending_index_keys.append((digest, m.tenant_id, m.resource_id))
             if self.max_db_bytes is not None:
                 size = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
                 if size >= self.max_db_bytes:
                     raise ValueError("Measurement import would exceed the hosted checkpoint capacity")
-        return {"digest": digest, "existed": existed, "inserted_index_keys": inserted_index_keys}
+        return {
+            "digest": digest,
+            "existed": existed,
+            "pending_index_keys": pending_index_keys,
+            "newly_inserted_keys": newly_inserted_keys,
+        }
 
     def _commit_staged_source(self, staged):
         if not staged:
             return
         with closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            for digest, tid, rid in staged["inserted_index_keys"]:
+            for digest, tid, rid in staged["pending_index_keys"]:
                 conn.execute(
                     "UPDATE measurement_evidence_index SET committed = 1 "
                     "WHERE digest=? AND tenant_id=? AND resource_id=?",
@@ -285,11 +317,12 @@ class MeasurementService:
                 )
 
     def _rollback_staged_source(self, staged):
+        """Remove newly-staged bytes ONLY when publication definitively failed before any commit."""
         if not staged:
             return
         with closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            for digest, tid, rid in staged["inserted_index_keys"]:
+            for digest, tid, rid in staged["newly_inserted_keys"]:
                 conn.execute(
                     "DELETE FROM measurement_evidence_index "
                     "WHERE digest=? AND tenant_id=? AND resource_id=? AND committed=0",
@@ -325,18 +358,22 @@ class MeasurementService:
                 if source is not None:
                     digest, body, ext = source
                     source_meta = {digest: (len(body), ext)}
-                # Stage raw bytes durably BEFORE publishing observations to pod (atomic commit protocol)
+                # Stage raw bytes durably BEFORE publishing observations to pod
                 staged = self._stage_source(source, mappings)
                 try:
-                    # Source receipt imports (GSC ZIP / Governor JSON) may exceed 500 observations;
-                    # direct API batches enforce single atomic envelope (<= batch_size).
                     result = self.pod_client.record_receipts(
                         receipts,
                         source_meta=source_meta,
                         allow_multi_group=(source is not None),
                     )
-                except Exception:
-                    self._rollback_staged_source(staged)
+                except Exception as exc:
+                    # Only delete staged bytes when publication definitively failed BEFORE any pod commit.
+                    # Preserve staged bytes on ambiguous transport/timeout or multi-chunk partial errors
+                    # so committed pod observations NEVER lose their local evidence bytes!
+                    ambiguous = bool(getattr(exc, "_orrery_ambiguous_publish", False))
+                    partial = bool(getattr(exc, "_orrery_partial_publish", False))
+                    if not ambiguous and not partial:
+                        self._rollback_staged_source(staged)
                     raise
                 self._commit_staged_source(staged)
                 return result

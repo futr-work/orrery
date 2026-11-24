@@ -1,16 +1,18 @@
 """Server-side client and translation layer for the shared Measurement Pod HTTP contract.
 
-Browser code never receives the pod token or raw private evidence locator.
-All tenant/resource mappings, API version pinning, redirect blocking, TLS rules,
-timeouts, and response-size bounds are enforced fail-closed on the server side.
+Browser code never receives pod credentials or raw private evidence locators.
+All tenant/resource mappings, raw-evidence authorization separation, API version
+revalidation, redirect blocking, TLS enforcement, timeouts, and response-size
+bounds are enforced fail-closed on the server side.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -33,6 +35,7 @@ MAX_POD_BATCH_OBSERVATIONS = 500
 DEFAULT_PAGE_LIMIT = 500
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SHA256_PREFIX_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
+_OPAQUE_EVIDENCE_RE = re.compile(r"^evidence:ev_[0-9a-f]{32}$")
 
 
 class MeasurementUnavailableError(RuntimeError):
@@ -239,6 +242,7 @@ class ResourceMapping:
     resource_type: str = "site"
     source_resource_id: str = ""
     display_name: str | None = None
+    raw_evidence_allowed: bool = False
 
     def __post_init__(self) -> None:
         if not self.tenant_id.strip():
@@ -282,12 +286,18 @@ def parse_resource_map(raw: str | dict[str, Any], *, default_tenant_id: str) -> 
             resource_type=str(entry.get("resourceType") or "site").strip(),
             source_resource_id=str(entry.get("sourceResourceId") or f"orrery:site:{rid}").strip(),
             display_name=str(entry.get("displayName") or key).strip(),
+            raw_evidence_allowed=bool(entry.get("rawEvidenceAllowed", False)),
         )
     return out
 
 
-def build_explicit_resource_map(domains: set[str] | list[str], *, tenant_id: str = "orrery") -> dict[str, ResourceMapping]:
-    """Construct an explicit per-domain ResourceMapping table (for migration/tests)."""
+def build_explicit_resource_map(
+    domains: set[str] | list[str],
+    *,
+    tenant_id: str = "orrery",
+    raw_evidence_allowed: bool = False,
+) -> dict[str, ResourceMapping]:
+    """Construct an explicit per-domain ResourceMapping table (for migration configs & tests)."""
     out: dict[str, ResourceMapping] = {}
     for dom in sorted({d.strip().lower().rstrip(".") for d in domains if d and d.strip()}):
         out[dom] = ResourceMapping(
@@ -296,6 +306,7 @@ def build_explicit_resource_map(domains: set[str] | list[str], *, tenant_id: str
             resource_type="site",
             source_resource_id=f"orrery:site:{dom}",
             display_name=dom,
+            raw_evidence_allowed=raw_evidence_allowed,
         )
     return out
 
@@ -306,6 +317,7 @@ class MeasurementPodConfig:
     bearer_token: str
     resource_map: dict[str, ResourceMapping]
     tenant_id: str = "orrery"
+    raw_evidence_token: str | None = None
     expected_api_version: str = PINNED_MEASUREMENT_API_VERSION
     timeout_s: float = DEFAULT_TIMEOUT_SECONDS
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
@@ -327,6 +339,8 @@ class MeasurementPodConfig:
                 "Explicit resource_map (ORRERY_MEASUREMENT_RESOURCE_MAP or _FILE) is required; "
                 "hostname-only implicit tenant mapping is disallowed"
             )
+        if self.raw_evidence_token is not None and not self.raw_evidence_token.strip():
+            object.__setattr__(self, "raw_evidence_token", None)
         if self.timeout_s <= 0 or self.timeout_s > 60:
             raise ValueError("timeout_s must be in (0, 60]")
         if self.max_response_bytes < 1024 or self.max_response_bytes > 64 * 1024 * 1024:
@@ -341,6 +355,12 @@ class MeasurementPodConfig:
             raise ValueError(f"Domain '{norm}' is not mapped in ORRERY_MEASUREMENT_RESOURCE_MAP")
         return mapped
 
+    def resolve_by_target(self, tenant_id: str, resource_id: str) -> ResourceMapping | None:
+        for m in self.resource_map.values():
+            if m.tenant_id == tenant_id and m.resource_id == resource_id:
+                return m
+        return None
+
     def all_tenants(self) -> list[str]:
         return sorted({m.tenant_id for m in self.resource_map.values()})
 
@@ -352,6 +372,7 @@ class MeasurementPodConfig:
         source = os.environ if env is None else env
         base_url = source.get("ORRERY_MEASUREMENT_POD_URL", "").strip()
         token = source.get("ORRERY_MEASUREMENT_POD_TOKEN", "").strip()
+        raw_ev_token = source.get("ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN", "").strip() or None
         tenant_id = source.get("ORRERY_MEASUREMENT_TENANT_ID", "orrery").strip()
         expected_version = source.get("ORRERY_MEASUREMENT_POD_VERSION", PINNED_MEASUREMENT_API_VERSION).strip()
         timeout_raw = source.get("ORRERY_MEASUREMENT_POD_TIMEOUT_S", str(DEFAULT_TIMEOUT_SECONDS)).strip()
@@ -385,6 +406,7 @@ class MeasurementPodConfig:
             bearer_token=token,
             resource_map=resource_map,
             tenant_id=tenant_id,
+            raw_evidence_token=raw_ev_token,
             expected_api_version=expected_version,
             timeout_s=timeout_s,
             max_response_bytes=max_response_bytes,
@@ -406,9 +428,6 @@ def format_decimal_ratio(numerator: int | float, denominator: int) -> str:
     return text or "0"
 
 
-_OPAQUE_EVIDENCE_RE = re.compile(r"^evidence:ev_[0-9a-f]{32}$")
-
-
 def sanitize_evidence_ref(evidence_ref: str) -> str:
     """Return an opaque browser-safe evidence identifier (idempotent); never expose raw private paths."""
     cleaned = evidence_ref.strip()
@@ -421,32 +440,39 @@ def sanitize_evidence_ref(evidence_ref: str) -> str:
     return f"evidence:ev_{digest[:32]}"
 
 
-def evidence_id_for_ref(evidence_ref: str) -> tuple[str, str]:
-    """Return (evidenceId, sha256) for an Orrery evidence reference."""
+def evidence_id_for_ref(evidence_ref: str, *, tenant_id: str, resource_id: str) -> tuple[str, str]:
+    """Return globally collision-free (tenant/resource-scoped evidenceId, content sha256)."""
     cleaned = evidence_ref.strip()
     match = _SHA256_PREFIX_RE.fullmatch(cleaned)
     if match:
         digest = match.group(1)
     else:
         digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
-    return f"ev_{digest[:32]}", digest
+    scoped = hashlib.sha256(f"{tenant_id}|{resource_id}|{digest}".encode("utf-8")).hexdigest()[:32]
+    return f"ev_{scoped}", digest
 
 
-def _infer_source_name(metric: str, run_id: str, method: str) -> str:
-    lower_run = run_id.lower()
-    lower_method = method.lower()
-    if metric.startswith("gsc_") or lower_run.startswith("gsc") or "gsc" in lower_method:
+def infer_source_name(metric: str) -> str:
+    """Deterministic source attribution derived strictly from metric identity (batch-invariant)."""
+    if metric.startswith("gsc_"):
         return "orrery_gsc"
-    if metric.startswith("aeo_") or lower_run.startswith("governor") or "governor" in lower_method:
+    if metric.startswith("aeo_"):
         return "orrery_answer_panel"
     if metric == "signup_click_rate":
         return "orrery_analytics"
     return "orrery_manual"
 
 
-def _evidence_handle(evidence_ref: str, *, byte_size: int = 0, extension: str | None = None) -> dict[str, Any]:
-    """Build an immutable opaque evidence metadata handle without leaking raw private paths."""
-    ev_id, digest = evidence_id_for_ref(evidence_ref)
+def _evidence_handle(
+    evidence_ref: str,
+    *,
+    tenant_id: str,
+    resource_id: str,
+    byte_size: int = 0,
+    extension: str | None = None,
+) -> dict[str, Any]:
+    """Build an immutable opaque evidence metadata handle scoped to (tenant_id, resource_id)."""
+    ev_id, digest = evidence_id_for_ref(evidence_ref, tenant_id=tenant_id, resource_id=resource_id)
     if _SHA256_PREFIX_RE.fullmatch(evidence_ref.strip()):
         uri_pointer = f"evidence://orrery/sha256/{digest}"
         media_type = "application/zip" if extension == "zip" else (
@@ -535,9 +561,8 @@ def observation_to_receipt_row(
     comparable: bool = True,
     incompatibility_reason: str | None = None,
     coverage_lookup: dict[tuple[str, str, str], dict[str, Any]] | None = None,
-    coverage_latest_by_source: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Translate a shared-core querySeries point back to an Orrery observation row + provenance metadata."""
+    """Translate a shared-core querySeries point back to an Orrery observation row + exact-window provenance."""
     dims = point.get("dimensions") or {}
     metric = str(point["metricId"])
     scope = str(dims.get("scope") or "")
@@ -568,9 +593,8 @@ def observation_to_receipt_row(
     win_start = str(point["windowStart"])
     win_end = str(point["windowEnd"])
 
-    cov = (coverage_lookup or {}).get((source_name, win_start, win_end))
-    if cov is None:
-        cov = (coverage_latest_by_source or {}).get(source_name) or {}
+    # Match coverage strictly by exact (source, windowStart, windowEnd); never inherit unrelated windows.
+    cov = (coverage_lookup or {}).get((source_name, win_start, win_end)) or {}
 
     return {
         "domain": domain,
@@ -610,12 +634,23 @@ def observation_to_receipt_row(
     }
 
 
-def _pod_run_id(domain: str, label: str) -> str:
-    candidate = f"orrery:{domain}:{label}"
-    if len(candidate) <= 128:
-        return candidate
-    digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:32]
-    return f"orrery:{digest}"
+def _pod_run_identity(
+    *,
+    tenant_id: str,
+    resource_id: str,
+    source_name: str,
+    run_label: str,
+    window_start: str,
+    window_end: str,
+) -> tuple[str, str]:
+    """Derive bijective (runId, idempotencyKey) from the complete envelope identity."""
+    envelope = json.dumps(
+        [tenant_id, resource_id, source_name, run_label, window_start, window_end],
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    digest = hashlib.sha256(envelope.encode("utf-8")).hexdigest()[:32]
+    return f"orrery_{digest}", f"orrery-run:{digest}"
 
 
 def _coverage_status_for_items(observations: list[dict[str, Any]], *, is_last: bool) -> str:
@@ -654,6 +689,7 @@ class MeasurementPodClient:
         query: dict[str, Any] | None = None,
         payload: dict[str, Any] | None = None,
         authenticated: bool = True,
+        token_override: str | None = None,
     ) -> tuple[int, Any]:
         url = self.config.base_url + path
         if query:
@@ -664,7 +700,8 @@ class MeasurementPodClient:
         headers = {"Accept": "application/json"}
         data: bytes | None = None
         if authenticated:
-            headers["Authorization"] = f"Bearer {self.config.bearer_token}"
+            tok = token_override if token_override is not None else self.config.bearer_token
+            headers["Authorization"] = f"Bearer {tok}"
         if payload is not None:
             data = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -773,15 +810,51 @@ class MeasurementPodClient:
         self._registered_resources.add(key)
         return mapping
 
-    def _preflight_conflict_check(self, receipts: list[tuple[Any, ...]]) -> None:
-        """Scan target (domain, metric) series in pod so multi-chunk/multi-group conflicts fail before writing."""
+    def _preflight_conflict_check(
+        self,
+        groups: dict[tuple[str, str, str], list[tuple[Any, ...]]],
+        *,
+        source_meta: dict[str, tuple[int, str]] | None = None,
+    ) -> None:
+        """Exhaustively check evidence metadata, run envelopes, and observations BEFORE writing."""
+        # 1. Check evidence handle metadata conflicts across every group
+        for (domain, source_name, evidence_ref), items in groups.items():
+            mapping = self.config.resolve_resource(domain)
+            digest_match = _SHA256_PREFIX_RE.fullmatch(evidence_ref.strip())
+            byte_size, ext = (0, None)
+            if digest_match and source_meta and digest_match.group(1) in source_meta:
+                byte_size, ext = source_meta[digest_match.group(1)]
+            ev = _evidence_handle(
+                evidence_ref,
+                tenant_id=mapping.tenant_id,
+                resource_id=mapping.resource_id,
+                byte_size=byte_size,
+                extension=ext,
+            )
+            existing_ev = self.query_evidence_metadata(ev["evidenceId"], mapping.tenant_id, _verify=False)
+            if existing_ev is not None:
+                if (
+                    existing_ev.get("sha256") != ev["sha256"]
+                    or existing_ev.get("uriPointer") != ev["uriPointer"]
+                    or existing_ev.get("byteSize") != ev["byteSize"]
+                    or existing_ev.get("mediaType") != ev["mediaType"]
+                    or existing_ev.get("resourceId") != mapping.resource_id
+                    or existing_ev.get("tenantId") != mapping.tenant_id
+                ):
+                    raise ValueError(
+                        "conflicting replay: the measurement pod already recorded different evidence metadata"
+                    )
+
+        # 2. Check existing observations across every target (domain, metric)
         by_dm: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
-        for rec in receipts:
-            by_dm.setdefault((rec[0], rec[1]), []).append(rec)
+        for items in groups.values():
+            for rec in items:
+                by_dm.setdefault((rec[0], rec[1]), []).append(rec)
 
         for (domain, metric), recs in by_dm.items():
+            mapping = self.config.resolve_resource(domain)
             res = self.query_series(domain, metric, _verify=False)
-            existing_map: dict[tuple[Any, ...], tuple[Any, Any, str]] = {}
+            existing_map: dict[tuple[Any, ...], dict[str, Any]] = {}
             for pt in res["points"]:
                 dims = pt.get("dimensions") or {}
                 ident = (
@@ -793,24 +866,31 @@ class MeasurementPodClient:
                     str(pt["windowEnd"]),
                     str(dims.get("run_id") or pt.get("runId") or ""),
                 )
-                num = pt.get("numerator") if pt.get("numerator") is not None else pt.get("valueNum")
-                den = pt.get("denominator")
-                ev_ref = sanitize_evidence_ref(str(dims.get("evidence_ref") or ""))
-                existing_map[ident] = (num, den, ev_ref)
+                existing_map[ident] = pt
 
             for rec in recs:
                 ident = rec[:7]
-                existing = existing_map.get(ident)
-                if existing is None:
+                pt = existing_map.get(ident)
+                if pt is None:
                     continue
+                dims = pt.get("dimensions") or {}
                 exp_num, exp_den, exp_ev = rec[7], rec[8], sanitize_evidence_ref(rec[9])
-                act_num, act_den, act_ev = existing
+                exp_ev_id, _ = evidence_id_for_ref(rec[9], tenant_id=mapping.tenant_id, resource_id=mapping.resource_id)
+                act_num = pt.get("numerator") if pt.get("numerator") is not None else pt.get("valueNum")
+                act_den = pt.get("denominator")
+                act_ev = sanitize_evidence_ref(str(dims.get("evidence_ref") or ""))
                 same_num = (
                     exp_num == act_num
                     if isinstance(exp_num, int) and isinstance(act_num, int)
-                    else abs(float(exp_num) - float(act_num)) <= 1e-9
+                    else math.isclose(float(exp_num), float(act_num), rel_tol=1e-9, abs_tol=1e-9)
                 )
-                if not (same_num and exp_den == act_den and exp_ev == act_ev):
+                if not (
+                    same_num
+                    and exp_den == act_den
+                    and exp_ev == act_ev
+                    and pt.get("evidenceId") == exp_ev_id
+                    and pt.get("source") == infer_source_name(metric)
+                ):
                     raise ValueError(
                         "conflicting replay: the measurement pod already recorded different evidence or values"
                     )
@@ -822,12 +902,12 @@ class MeasurementPodClient:
         source_meta: dict[str, tuple[int, str]] | None = None,
         legacy_context: str = "unknown",
         allow_multi_group: bool = False,
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
         """Translate and ingest validated Orrery receipts idempotently into the measurement pod.
 
-        Interactive API batches require a single (domain, evidence) envelope (<= 500 rows) so every
-        batch commits atomically in one pod db.batch() transaction. Multi-group/multi-chunk
-        migrations (allow_multi_group=True) run a full preflight conflict check before writing.
+        Interactive API batches require a single (domain, source, evidence) envelope (<= 500 rows)
+        so every batch commits atomically in one pod db.batch() transaction. Multi-group/multi-chunk
+        migrations (allow_multi_group=True) run exhaustive preflight conflict checks before chunk 1.
         """
         if not receipts:
             raise ValueError("a batch must contain at least 1 receipt")
@@ -842,31 +922,32 @@ class MeasurementPodClient:
                 raise ValueError("conflicting replay: the run already recorded different evidence or values")
             seen[identity] = tail
 
-        # Group by (domain, evidence) so receipts with same domain+evidence (even across run_ids)
-        # commit in ONE atomic pod ingest transaction when <= batch_size.
-        groups: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
+        # Group strictly by (domain, metric-derived source_name, evidence) so batch composition
+        # never alters source identity across replays.
+        groups: dict[tuple[str, str, str], list[tuple[Any, ...]]] = {}
         for rec in receipts:
-            key = (rec[0], rec[9])
+            key = (rec[0], infer_source_name(rec[1]), rec[9])
             groups.setdefault(key, []).append(rec)
 
         if not allow_multi_group and (len(groups) > 1 or len(receipts) > self.config.batch_size):
             raise ValueError(
-                "pod authority requires a single domain and evidence handle per atomic batch "
+                "pod authority requires a single domain, metric source family, and evidence handle per atomic batch "
                 f"(at most {self.config.batch_size} observations)"
             )
 
-        # Revalidate pod version fail-closed at operation boundary.
+        # Revalidate pod version fail-closed at every operation boundary.
         self.verify_version()
 
-        # For multi-group or multi-chunk imports, run a pre-flight conflict check before committing chunk 1.
+        # Exhaustive preflight conflict check for multi-group or multi-chunk operations BEFORE any write.
         needs_preflight = len(groups) > 1 or any(len(v) > self.config.batch_size for v in groups.values())
         if needs_preflight:
-            self._preflight_conflict_check(receipts)
+            self._preflight_conflict_check(groups, source_meta=source_meta)
 
         total_inserted = 0
         total_duplicates = 0
+        chunks_submitted = 0
 
-        for (domain, evidence_ref), items in groups.items():
+        for (domain, source_name, evidence_ref), items in groups.items():
             mapping = self.ensure_resource(domain)
             self.ensure_definitions(mapping.tenant_id)
 
@@ -876,11 +957,14 @@ class MeasurementPodClient:
             run_label = distinct_rids[0] if len(distinct_rids) == 1 else (
                 "batch-" + hashlib.sha256("|".join(distinct_rids).encode("utf-8")).hexdigest()[:24]
             )
-            source_name = _infer_source_name(items[0][1], run_label, items[0][3])
-            pod_rid = _pod_run_id(domain, run_label)
-            run_idem = "orrery-run:" + hashlib.sha256(
-                f"{mapping.tenant_id}|{mapping.resource_id}|{run_label}|{min_start}|{max_end}".encode("utf-8")
-            ).hexdigest()
+            pod_rid, run_idem = _pod_run_identity(
+                tenant_id=mapping.tenant_id,
+                resource_id=mapping.resource_id,
+                source_name=source_name,
+                run_label=run_label,
+                window_start=min_start,
+                window_end=max_end,
+            )
 
             run_status, _ = self._request_json(
                 "POST",
@@ -905,7 +989,13 @@ class MeasurementPodClient:
             if digest_match and source_meta and digest_match.group(1) in source_meta:
                 byte_size, ext = source_meta[digest_match.group(1)]
 
-            ev_base = _evidence_handle(evidence_ref, byte_size=byte_size, extension=ext)
+            ev_base = _evidence_handle(
+                evidence_ref,
+                tenant_id=mapping.tenant_id,
+                resource_id=mapping.resource_id,
+                byte_size=byte_size,
+                extension=ext,
+            )
             ev_payload = {
                 **ev_base,
                 "collectedAt": f"{max_end}T00:00:00Z",
@@ -923,6 +1013,7 @@ class MeasurementPodClient:
                 chunk = observations[chunk_idx * batch_size : (chunk_idx + 1) * batch_size]
                 is_last = chunk_idx == num_chunks - 1
                 cov_status = _coverage_status_for_items(observations, is_last=is_last)
+                chunks_submitted += 1
                 try:
                     status, body = self._request_json(
                         "POST",
@@ -945,9 +1036,9 @@ class MeasurementPodClient:
                             },
                         },
                     )
-                except ValueError:
-                    if chunk_idx > 0:
-                        # Record failed attempt on multi-chunk conflict abort so operators see incomplete run
+                except ValueError as exc:
+                    if chunks_submitted > 1:
+                        exc._orrery_partial_publish = True  # type: ignore[attr-defined]
                         try:
                             self._request_json(
                                 "POST",
@@ -962,8 +1053,14 @@ class MeasurementPodClient:
                         except Exception:
                             pass
                     raise
+                except MeasurementUnavailableError as exc:
+                    # Transport/timeout/5xx during ingest is ambiguous: pod may have committed!
+                    exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+                    raise
                 if status != 200 or not isinstance(body, dict):
-                    raise MeasurementUnavailableError(f"Ingest failed with HTTP {status}")
+                    err = MeasurementUnavailableError(f"Ingest failed with HTTP {status}")
+                    err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+                    raise err
                 total_inserted += int(body.get("inserted", 0))
                 total_duplicates += int(body.get("replayedNoop", 0))
 
@@ -1067,7 +1164,14 @@ class MeasurementPodClient:
             "points": all_points,
         }
 
-    def query_evidence_metadata(self, evidence_id: str, tenant_id: str, *, _verify: bool = True) -> dict[str, Any] | None:
+    def query_evidence_metadata(
+        self,
+        evidence_id: str,
+        tenant_id: str,
+        *,
+        _verify: bool = True,
+        token_override: str | None = None,
+    ) -> dict[str, Any] | None:
         if _verify:
             self.verify_version()
         tid = tenant_id.strip()
@@ -1075,6 +1179,7 @@ class MeasurementPodClient:
             "GET",
             f"/api/measurement/evidence/{urllib.parse.quote(evidence_id, safe='')}",
             query={"tenantId": tid},
+            token_override=token_override,
         )
         if status == 404:
             return None
@@ -1090,9 +1195,27 @@ class MeasurementPodClient:
         resource_id: str,
         expected_sha256: str,
     ) -> dict[str, Any]:
-        """Verify scoped evidence:read authorization and tenant/resource ownership on the pod."""
+        """Enforce narrower raw-evidence download authorization distinct from aggregate reads.
+
+        Requires:
+        1. Explicit per-resource `rawEvidenceAllowed: true` in ORRERY_MEASUREMENT_RESOURCE_MAP,
+        2. A dedicated `ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN` (aggregate read token alone fails closed),
+        3. Pod-side verification that the evidence handle exists for `(tenant_id, resource_id)` with exact `sha256`.
+        """
+        mapping = self.config.resolve_by_target(tenant_id, resource_id)
+        if mapping is None or not mapping.raw_evidence_allowed:
+            raise MeasurementPodAuthError("Raw evidence download is not granted for this resource")
+        if not self.config.raw_evidence_token:
+            raise MeasurementPodAuthError(
+                "Raw evidence download requires a dedicated ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN"
+            )
         self.verify_version()
-        meta = self.query_evidence_metadata(evidence_id, tenant_id, _verify=False)
+        meta = self.query_evidence_metadata(
+            evidence_id,
+            tenant_id,
+            _verify=False,
+            token_override=self.config.raw_evidence_token,
+        )
         if meta is None:
             raise MeasurementPodAuthError("Evidence metadata not found or not authorized for tenant")
         if (
@@ -1107,23 +1230,44 @@ class MeasurementPodClient:
         self,
         declared_domains: set[str],
     ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], set[str]]:
-        """Fetch all observations + window-keyed coverage across every mapped tenant."""
+        """Fetch observations + exact-window coverage across all mapped tenants/resources.
+
+        Supports both tenant-wildcard readers and strictly resource-scoped readers (falling back
+        to per-resource queries whenever tenant-wide discovery returns 403).
+        """
         self.verify_version()
         reverse_map = self.config.reverse_lookup_map()
         coverage_by_domain: dict[str, list[dict[str, Any]]] = {}
         measured_pairs: set[tuple[str, str]] = set()
 
         for tid in self.config.all_tenants():
-            cov_items = self.query_coverage(tid, _verify=False)
-            for item in cov_items:
-                rid = str(item.get("resourceId") or "")
-                dom = reverse_map.get((tid, rid))
-                if dom is not None:
-                    measured_pairs.add((tid, rid))
-                    coverage_by_domain.setdefault(dom, []).append(item)
-            for rid in self.query_events_resources(tid, _verify=False):
-                if (tid, rid) in reverse_map:
-                    measured_pairs.add((tid, rid))
+            tenant_mappings = [(dom, m) for dom, m in self.config.resource_map.items() if m.tenant_id == tid]
+            try:
+                cov_items = self.query_coverage(tid, _verify=False)
+                for item in cov_items:
+                    rid = str(item.get("resourceId") or "")
+                    dom = reverse_map.get((tid, rid))
+                    if dom is not None:
+                        measured_pairs.add((tid, rid))
+                        coverage_by_domain.setdefault(dom, []).append(item)
+                for rid in self.query_events_resources(tid, _verify=False):
+                    if (tid, rid) in reverse_map:
+                        measured_pairs.add((tid, rid))
+            except MeasurementPodAuthError:
+                # Resource-scoped credentials cannot run wildcard tenant discovery: query each mapped resource explicitly.
+                any_authorized = False
+                last_err: MeasurementPodAuthError | None = None
+                for dom, m in tenant_mappings:
+                    try:
+                        cov_items = self.query_coverage(tid, m.resource_id, _verify=False)
+                        any_authorized = True
+                        if cov_items:
+                            coverage_by_domain.setdefault(dom, []).extend(cov_items)
+                        measured_pairs.add((tid, m.resource_id))
+                    except MeasurementPodAuthError as exc:
+                        last_err = exc
+                if not any_authorized and last_err is not None:
+                    raise last_err
 
         domains_to_query = {reverse_map[pair] for pair in measured_pairs if pair in reverse_map}
         all_rows: list[dict[str, Any]] = []
@@ -1131,12 +1275,9 @@ class MeasurementPodClient:
         for domain in sorted(domains_to_query):
             cov_list = coverage_by_domain.get(domain, [])
             cov_by_window: dict[tuple[str, str, str], dict[str, Any]] = {}
-            cov_latest_by_source: dict[str, dict[str, Any]] = {}
             for c in cov_list:
                 src = str(c.get("source") or "")
                 cov_by_window[(src, str(c.get("windowStart") or ""), str(c.get("windowEnd") or ""))] = c
-                if src not in cov_latest_by_source:
-                    cov_latest_by_source[src] = c
 
             for metric_id in sorted(ORRERY_METRIC_DEFINITIONS):
                 res = self.query_series(domain, metric_id, _verify=False)
@@ -1148,7 +1289,6 @@ class MeasurementPodClient:
                             comparable=res["comparable"],
                             incompatibility_reason=res["incompatibilityReason"],
                             coverage_lookup=cov_by_window,
-                            coverage_latest_by_source=cov_latest_by_source,
                         )
                     )
 

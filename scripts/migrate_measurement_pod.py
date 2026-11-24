@@ -5,12 +5,12 @@ Subcommands:
             existing files or aliases the live source DB).
   migrate   Verify manifest digest & size before opening the snapshot strictly in SQLite
             read-only/immutable mode, translate all receipts & portfolio resources via the
-            explicit resource map, verify idempotent replay, and run full reconciliation.
+            REQUIRED explicit resource map, verify idempotent replay, and run full reconciliation.
   verify    Read-only reconciliation comparing a manifest-bound snapshot against the pod
             (verifying authoritative stored valueNum/valueText, observation->evidence linkage,
-            weekly_search parity, and representative source bytes/SHA-256).
+            resource ownership on evidence handles, weekly_search parity, and source bytes/SHA-256).
 
-Never modifies the live Orrery database or prints private row payloads/credentials.
+Never modifies the live Orrery database, invents tenant mappings, or prints private data/credentials.
 """
 from __future__ import annotations
 
@@ -33,7 +33,6 @@ from measurement_pod import (  # noqa: E402
     MeasurementPodConfig,
     ORRERY_METRIC_DEFINITIONS,
     PINNED_MEASUREMENT_API_VERSION,
-    build_explicit_resource_map,
     evidence_id_for_ref,
     format_decimal_ratio,
     parse_resource_map,
@@ -76,7 +75,6 @@ def create_protected_snapshot(source_db: Path, dest_snapshot: Path, manifest_pat
     dest_snapshot.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Create fresh destination exclusively with mode 0600 (O_EXCL prevents races/overwrites)
     fd = os.open(str(dest_snapshot), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
     os.close(fd)
     try:
@@ -232,7 +230,7 @@ def reconcile_snapshot_with_pod(
     manifest_path: Path,
     client: MeasurementPodClient,
 ) -> dict[str, Any]:
-    """Read-only reconciliation verifying stored values, evidence linkage, bytes, and weekly parity."""
+    """Read-only reconciliation verifying stored values, evidence linkage, resource ownership, and weekly parity."""
     snap = _snapshot_data(snapshot_path, manifest_path)
     receipts = snap["receipts"]
     sources = snap["sources"]
@@ -266,7 +264,8 @@ def reconcile_snapshot_with_pod(
         act_row = actual_by_id.get(ident)
         if act_row is None:
             continue
-        metric = ident[1]
+        domain, metric = ident[0], ident[1]
+        mapping = client.config.resolve_resource(domain)
         exp_num, exp_den, exp_ev = exp_tail
         act_num, act_den, act_ev = act_row["numerator"], act_row["denominator"], act_row["evidence"]
         num_ok = (
@@ -274,7 +273,6 @@ def reconcile_snapshot_with_pod(
             if isinstance(exp_num, int) and isinstance(act_num, int)
             else math.isclose(float(exp_num), float(act_num), rel_tol=1e-9, abs_tol=1e-9)
         )
-        # Reconcile authoritative stored valueNum / valueText in pod (not just recomputed ratio!)
         defn = ORRERY_METRIC_DEFINITIONS[metric]
         if defn["valueType"] == "integer":
             stored_ok = act_row.get("stored_value_num") == int(exp_num)
@@ -288,8 +286,11 @@ def reconcile_snapshot_with_pod(
         if not (num_ok and exp_den == act_den and expected_sanitized_ev == act_ev and stored_ok):
             value_mismatches += 1
 
-        # Verify exact observation -> evidenceId linkage
-        expected_ev_id, _ = evidence_id_for_ref(exp_ev)
+        expected_ev_id, _ = evidence_id_for_ref(
+            exp_ev,
+            tenant_id=mapping.tenant_id,
+            resource_id=mapping.resource_id,
+        )
         if act_row.get("evidence_id") != expected_ev_id:
             evidence_link_mismatches += 1
 
@@ -306,7 +307,7 @@ def reconcile_snapshot_with_pod(
     pod_overview = _overview_from_rows(pod_rows, all_domains, membership)
     weekly_match = snap_overview["weekly_search"] == pod_overview["weekly_search"]
 
-    # Verify every receipt-referenced source blob: pod metadata, tenant/resource ownership, byteSize & SHA-256
+    # Verify every receipt-referenced source blob: pod metadata, tenantId, resourceId ownership, byteSize & SHA-256
     referenced_by_domain: dict[str, set[str]] = {}
     for rec in receipts:
         if isinstance(rec[9], str) and rec[9].startswith("sha256:"):
@@ -325,12 +326,18 @@ def reconcile_snapshot_with_pod(
         all_doms_ok = True
         for dom in sorted(ref_domains):
             mapping = client.config.resolve_resource(dom)
-            ev_meta = client.query_evidence_metadata(f"ev_{digest[:32]}", mapping.tenant_id, _verify=False)
+            ev_id, _ = evidence_id_for_ref(
+                f"sha256:{digest}",
+                tenant_id=mapping.tenant_id,
+                resource_id=mapping.resource_id,
+            )
+            ev_meta = client.query_evidence_metadata(ev_id, mapping.tenant_id, _verify=False)
             if (
                 ev_meta is None
                 or ev_meta.get("sha256") != digest
                 or ev_meta.get("byteSize") != len(blob)
                 or ev_meta.get("tenantId") != mapping.tenant_id
+                or ev_meta.get("resourceId") != mapping.resource_id
             ):
                 all_doms_ok = False
                 break
@@ -383,11 +390,14 @@ def migrate_snapshot_to_pod(
     sources = snap["sources"]
     declared = snap["declared_domains"]
 
+    # Fail closed before any write if ANY snapshot domain lacks an explicit resource_map entry.
+    all_domains = declared | {r[0] for r in receipts}
+    for domain in sorted(all_domains):
+        client.config.resolve_resource(domain)
+
     client.verify_version()
     for tid in client.config.all_tenants():
         client.ensure_definitions(tid)
-
-    all_domains = declared | {r[0] for r in receipts}
     for domain in sorted(all_domains):
         client.ensure_resource(domain)
 
@@ -443,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     token = os.environ.get("ORRERY_MEASUREMENT_POD_TOKEN", "").strip()
+    raw_ev_token = os.environ.get("ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN", "").strip() or None
     if args.resource_map:
         rmap = parse_resource_map(args.resource_map.read_text(encoding="utf-8"), default_tenant_id=args.tenant_id)
     elif os.environ.get("ORRERY_MEASUREMENT_RESOURCE_MAP_FILE"):
@@ -453,11 +464,9 @@ def main(argv: list[str] | None = None) -> int:
     elif os.environ.get("ORRERY_MEASUREMENT_RESOURCE_MAP"):
         rmap = parse_resource_map(os.environ["ORRERY_MEASUREMENT_RESOURCE_MAP"], default_tenant_id=args.tenant_id)
     else:
-        # Derive explicit map from the admitted snapshot's declared & measured domains for --tenant-id
-        snap = _snapshot_data(args.snapshot, args.manifest)
-        rmap = build_explicit_resource_map(
-            snap["declared_domains"] | {r[0] for r in snap["receipts"]},
-            tenant_id=args.tenant_id,
+        parser.error(
+            "Explicit resource map is required via --resource-map, ORRERY_MEASUREMENT_RESOURCE_MAP_FILE, "
+            "or ORRERY_MEASUREMENT_RESOURCE_MAP (implicit hostname-to-tenant derivation is disallowed)"
         )
 
     config = MeasurementPodConfig(
@@ -465,6 +474,7 @@ def main(argv: list[str] | None = None) -> int:
         bearer_token=token,
         resource_map=rmap,
         tenant_id=args.tenant_id,
+        raw_evidence_token=raw_ev_token,
         expected_api_version=args.expected_version,
         batch_size=args.batch_size,
         allow_loopback_http=args.allow_loopback_http or (
