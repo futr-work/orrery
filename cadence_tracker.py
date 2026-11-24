@@ -129,6 +129,11 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
     "aaa-credit.com": [("https://aaa-credit.com/", "credit repair and score rebuilding guide")],
     "applyforsavings.com": [("https://applyforsavings.com/", "best cash back apps and utility savings")],
     "fractionpath.com": [("https://fractionpath.com/", "FractionPath venture studio portfolio")],
+    "yellowtack.com": [
+        ("https://yellowtack.com/", "exclusive personal auto insurance leads for agencies"),
+        ("https://yellowtack.com/guides/exclusive-vs-shared-auto-insurance-leads", "exclusive vs shared auto insurance leads"),
+        ("https://yellowtack.com/guides/questions-to-ask-a-lead-vendor", "questions to ask an auto insurance lead vendor"),
+    ],
 }
 
 DEFAULT_TARGETS: dict[str, list[tuple[str, str]]] = {
