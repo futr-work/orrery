@@ -103,7 +103,7 @@ PORTFOLIO_ACCOUNT_MAP: dict[str, dict[str, str]] = {
     "pearlfinancing.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
     "quoteotter.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
     "rxrev.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
-    "totalbenefitsguide.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
+    "totalbenefitsguide.com": {"cf_account": "huw", "gsc_account": "huw@mediwells.com", "chrome_slot": "/u/mediwells"},
     "westhavenpartners.co": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
     "yellowtack.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
 }
