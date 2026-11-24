@@ -29,7 +29,7 @@ from nvidia import NVIDIA_MODEL_NAME, NvidiaChatProvider
 from swarm import MissionRunner, iso_now, new_id
 from sitescan import SiteScanner, compare_scans, normalize_scan_url, normalize_scan_limits
 from growth import GrowthService
-from measurement import MeasurementService, MeasurementUnavailableError
+from measurement import MeasurementPodAuthError, MeasurementService, MeasurementUnavailableError
 from discovery import DiscoveryService
 from worker_integration import WorkerIntegrationService
 
@@ -999,6 +999,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json_error(400, str(exc))
         except KeyError as exc:
             self.json_error(404, str(exc).strip("'") or "not found")
+        except MeasurementPodAuthError as exc:
+            self.json_response({"error": str(exc), "status": "forbidden"}, 403)
         except MeasurementUnavailableError as exc:
             self.json_response({"error": str(exc), "status": "unavailable"}, 503)
         except (TimeoutError, socket.timeout):

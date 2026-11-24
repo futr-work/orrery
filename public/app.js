@@ -445,12 +445,27 @@ function measurementSection(property, filter) {
     for (; shown < end; shown++) {
       const row = matching[shown];
       const current = measurementNumber(row.value, row.unit);
-      const previous = measurementNumber(row.previous, row.unit);
+      const previous = row.comparable === false ? "Incompatible" : measurementNumber(row.previous, row.unit);
+      const prevSub = row.comparable === false
+        ? (row.incompatibility_reason || "Incompatible series definition or source")
+        : (measurementWindow(row.previous_window) || "No comparable period");
+      const metaBits = [];
+      if (row.definition_version) metaBits.push("v" + row.definition_version);
+      if (row.grain) metaBits.push(row.grain);
+      if (row.coverage_status) metaBits.push("coverage: " + row.coverage_status);
+      if (row.reconciliation_status) metaBits.push("reconcile: " + row.reconciliation_status);
+      if (row.freshness_at) metaBits.push("fresh: " + row.freshness_at);
+      const headerChildren = [
+        el("strong", {text: measurementNames[row.metric] || row.metric}),
+        el("small", {text: row.scope}),
+        el("small", {text: row.method}),
+      ];
+      if (metaBits.length) headerChildren.push(el("small", {text: metaBits.join(" · ")}));
       body.append(el("tr", {}, [
-        el("th", {scope: "row"}, [el("strong", {text: measurementNames[row.metric] || row.metric}), el("small", {text: row.scope}), el("small", {text: row.method})]),
+        el("th", {scope: "row"}, headerChildren),
         el("td", {}, [current, el("small", {text: measurementWindow(row.window)})]),
-        el("td", {}, [previous, el("small", {text: measurementWindow(row.previous_window) || "No comparable period"})]),
-        el("td", {text: measurementNumber(row.delta, row.unit, true)}),
+        el("td", {}, [previous, el("small", {text: prevSub})]),
+        el("td", {text: row.comparable === false ? "—" : measurementNumber(row.delta, row.unit, true)}),
         el("td", {}, [measurementHistory(row)]),
       ]));
     }
@@ -471,6 +486,13 @@ function measurementSection(property, filter) {
     updateLabel();
     more.addEventListener("click", () => { nextRows(); updateLabel(); });
     panel.append(more);
+  }
+  if (Array.isArray(property.coverage) && property.coverage.length) {
+    const summary = property.coverage.map(c =>
+      [c.source, c.status, c.reconciliationStatus ? "reconcile=" + c.reconciliationStatus : "", c.freshnessAt ? "fresh=" + c.freshnessAt : ""]
+        .filter(Boolean).join(" ")
+    ).join(" | ");
+    panel.append(el("p", {class: "help-text", text: "Pod coverage · " + summary}));
   }
   if (property.missing_metrics.length) {
     panel.append(el("p", {class: "help-text", text: "Missing coverage · " + property.missing_metrics.map(id => measurementNames[id] || id).join(", ")}));

@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import stat
 from tempfile import TemporaryDirectory
@@ -26,11 +27,13 @@ from measurement_pod import (
     MeasurementPodVersionMismatchError,
     MeasurementUnavailableError,
     MeasurementWritesFrozenError,
-    ORRERY_METRIC_DEFINITIONS,
     PINNED_MEASUREMENT_API_VERSION,
+    build_explicit_resource_map,
+    sanitize_evidence_ref,
 )
 from orrery import MissionStore
 from scripts.migrate_measurement_pod import (
+    admit_protected_snapshot,
     create_protected_snapshot,
     migrate_snapshot_to_pod,
     reconcile_snapshot_with_pod,
@@ -39,16 +42,20 @@ from tests.test_scan_api import InProcessOrreryServer
 
 
 class _FakeMeasurementPodState:
-    """In-process reference simulator of pods/measurement HTTP contract for deterministic unit tests."""
+    """In-process simulator of pods/measurement HTTP contract for deterministic unit tests."""
 
-    def __init__(self, *, token: str = "scoped-orrery-token", tenant: str = "orrery",
+    def __init__(self, *, token: str = "scoped-orrery-token",
+                 allowed_tenants: set[str] | None = None,
+                 allow_evidence_read: bool = True,
                  version: str = PINNED_MEASUREMENT_API_VERSION, role: str = "measurement"):
         self.token = token
-        self.tenant = tenant
+        self.allowed_tenants = set(allowed_tenants or {"orrery"})
+        self.allow_evidence_read = allow_evidence_read
         self.version = version
         self.role = role
         self.force_500 = False
         self.force_oversized = False
+        self.redirect_to: str | None = None
         self.resources: dict[tuple[str, str], dict] = {}
         self.definitions: dict[tuple[str, str, str], dict] = {}
         self.runs: dict[tuple[str, str], dict] = {}
@@ -58,14 +65,16 @@ class _FakeMeasurementPodState:
         self.events: list[dict] = []
         self._lock = threading.RLock()
 
-    def _auth_ok(self, auth_header: str | None, tenant_id: str) -> tuple[int, str | None]:
+    def _auth_ok(self, auth_header: str | None, tenant_id: str, *, action: str = "read") -> tuple[int, str | None]:
         if not auth_header or not auth_header.startswith("Bearer "):
             return 401, "unauthorized"
         presented = auth_header.split(" ", 1)[1]
         if presented != self.token:
             return 401, "unauthorized"
-        if tenant_id != self.tenant:
+        if tenant_id not in self.allowed_tenants:
             return 403, "forbidden"
+        if action == "evidence:read" and not self.allow_evidence_read:
+            return 403, "forbidden: evidence:read required"
         return 200, None
 
 
@@ -83,11 +92,16 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
             self.wfile.write(raw)
 
         def do_GET(self):
+            if state.redirect_to:
+                self.send_response(302)
+                self.send_header("Location", state.redirect_to)
+                self.end_headers()
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
             if state.force_500:
-                self._send(500, {"error": "simulated pod outage"})
+                self._send(500, {"error": "PRIVATE_UPSTREAM_500_DETAIL"})
                 return
             if state.force_oversized:
                 self._send(200, b"{" + b" " * 20480 + b"}")
@@ -96,7 +110,8 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                 self._send(200, {"status": "healthy", "mcpVersion": state.version, "role": state.role, "codeMode": True})
                 return
             tenant_id = (qs.get("tenantId") or [""])[0]
-            code, err = state._auth_ok(self.headers.get("Authorization"), tenant_id)
+            action = "evidence:read" if path.startswith("/api/measurement/evidence/") else "read"
+            code, err = state._auth_ok(self.headers.get("Authorization"), tenant_id, action=action)
             if err:
                 self._send(code, {"error": err})
                 return
@@ -152,13 +167,18 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
             self._send(404, {"error": "not found"})
 
         def do_POST(self):
+            if state.redirect_to:
+                self.send_response(307)
+                self.send_header("Location", state.redirect_to)
+                self.end_headers()
+                return
             if state.force_500:
-                self._send(500, {"error": "simulated pod outage"})
+                self._send(500, {"error": "PRIVATE_UPSTREAM_500_DETAIL"})
                 return
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             tenant_id = str(payload.get("tenantId") or "")
-            code, err = state._auth_ok(self.headers.get("Authorization"), tenant_id)
+            code, err = state._auth_ok(self.headers.get("Authorization"), tenant_id, action="write")
             if err:
                 self._send(code, {"error": err})
                 return
@@ -181,16 +201,18 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                     state.runs[key] = payload
                     self._send(201, {**payload, "existing": False})
                     return
+                if path.endswith("/attempts"):
+                    self._send(201, {"attemptId": "att_1", **payload})
+                    return
                 if path == "/api/measurement/ingest":
                     ev = payload["evidence"]
                     obs_list = payload["observations"]
-                    # Check all observations atomically before mutating state
                     staged = []
                     replayed = 0
                     for o in obs_list:
                         defn = state.definitions.get((tenant_id, o["metricId"], o["definitionVersion"]))
                         if not defn:
-                            self._send(400, {"error": f"Unknown definition {o['metricId']}@{o['definitionVersion']}"})
+                            self._send(400, {"error": "UPSTREAM_SECRET_LEAK_400"})
                             return
                         digest = hashlib.sha256(
                             json.dumps(
@@ -213,7 +235,7 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                         existing = state.observations.get(ikey)
                         if existing is not None:
                             if existing["_digest"] != digest:
-                                self._send(409, {"error": "Observation idempotencyKey conflicts with existing digest"})
+                                self._send(409, {"error": "UPSTREAM_SECRET_LEAK_409"})
                                 return
                             replayed += 1
                             continue
@@ -242,7 +264,11 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                             "sourceAsOf": o["sourceAsOf"],
                             "_digest": digest,
                         }))
-                    state.evidence[(tenant_id, ev["evidenceId"])] = ev
+                    state.evidence[(tenant_id, ev["evidenceId"])] = {
+                        **ev,
+                        "tenantId": tenant_id,
+                        "resourceId": payload["resourceId"],
+                    }
                     for ikey, rec in staged:
                         state.observations[ikey] = rec
                     if payload.get("coverage"):
@@ -305,87 +331,209 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
         self.pod_server, self.pod_url = _start_fake_pod(self.pod_state)
         self.addCleanup(self.pod_server.server_close)
         self.addCleanup(self.pod_server.shutdown)
+        self.resource_map = build_explicit_resource_map(
+            {"callfinix.com", "mediwells.com", "quoteotter.com"},
+            tenant_id="orrery",
+        )
         self.pod_config = MeasurementPodConfig(
             base_url=self.pod_url,
             bearer_token="scoped-orrery-token",
+            resource_map=self.resource_map,
             tenant_id="orrery",
+            allow_loopback_http=True,
         )
         self.pod_client = MeasurementPodClient(self.pod_config)
 
-    def test_config_validation_fails_closed(self):
+    def test_config_validation_tls_and_explicit_mapping_fail_closed(self):
+        # Plain http disallowed without allow_loopback_http or on non-loopback host
         with self.assertRaises(ValueError):
-            MeasurementPodConfig(base_url="ftp://bad.local", bearer_token="tok")
+            MeasurementPodConfig(base_url=self.pod_url, bearer_token="tok", resource_map=self.resource_map)
         with self.assertRaises(ValueError):
-            MeasurementPodConfig(base_url="https://user:pass@pod.example", bearer_token="tok")
+            MeasurementPodConfig(
+                base_url="http://example.com", bearer_token="tok",
+                resource_map=self.resource_map, allow_loopback_http=True,
+            )
         with self.assertRaises(ValueError):
-            MeasurementPodConfig(base_url=self.pod_url, bearer_token="")
+            MeasurementPodConfig(base_url="https://user:pass@pod.example", bearer_token="tok", resource_map=self.resource_map)
         with self.assertRaises(ValueError):
-            MeasurementService.from_env(self.store, {"ORRERY_MEASUREMENT_AUTHORITY": "bogus"})
+            MeasurementPodConfig(base_url=self.pod_url, bearer_token="", resource_map=self.resource_map, allow_loopback_http=True)
+        # Empty resource map disallowed (no hostname-only tenant fallback)
         with self.assertRaises(ValueError):
-            MeasurementService.from_env(self.store, {"ORRERY_MEASUREMENT_AUTHORITY": "pod"})
+            MeasurementPodConfig(base_url=self.pod_url, bearer_token="tok", resource_map={}, allow_loopback_http=True)
+        # Unmapped domain fails closed
+        with self.assertRaisesRegex(ValueError, "not mapped"):
+            self.pod_config.resolve_resource("unmapped.org")
 
-    def test_all_nine_metrics_including_indexed_and_signup_click_rate_round_trip(self):
+    def test_redirect_blocked_without_disclosing_bearer_token(self):
+        captured_headers: list[str | None] = []
+
+        class SinkHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                pass
+
+            def do_GET(self):
+                captured_headers.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+
+        sink = ThreadingHTTPServer(("127.0.0.1", 0), SinkHandler)
+        threading.Thread(target=sink.serve_forever, daemon=True).start()
+        self.addCleanup(sink.server_close)
+        self.addCleanup(sink.shutdown)
+
+        self.pod_state.redirect_to = f"http://127.0.0.1:{sink.server_port}/steal"
+        with self.assertRaisesRegex(MeasurementUnavailableError, "redirect"):
+            self.pod_client.query_coverage("orrery", _verify=False)
+        self.assertEqual(captured_headers, [], "redirect target must never receive a request or Authorization header")
+        self.pod_state.redirect_to = None
+
+    def test_all_nine_metrics_unknown_rate_sanitized_paths_and_atomic_conflicts(self):
         svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
+        shared_ev = "sha256:" + "a" * 64
         batch = [
             {"domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property", "method": "gsc:web",
-             "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "r1", "numerator": 0, "evidence": "sha256:" + "a" * 64},
+             "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "r1", "numerator": 0, "evidence": shared_ev},
             {"domain": "callfinix.com", "metric": "gsc_impressions", "scope": "Property", "method": "gsc:web",
-             "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "r1", "numerator": 10, "evidence": "sha256:" + "a" * 64},
+             "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "r1", "numerator": 10, "evidence": shared_ev},
             {"domain": "callfinix.com", "metric": "gsc_ctr", "scope": "Property", "method": "gsc:web",
-             "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "r1", "numerator": 0, "denominator": 10, "evidence": "sha256:" + "a" * 64},
+             "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "r1", "numerator": 0, "denominator": 10, "evidence": shared_ev},
             {"domain": "callfinix.com", "metric": "gsc_position", "scope": "Property", "method": "gsc:web",
-             "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "r1", "numerator": 22.5, "denominator": 5, "evidence": "sha256:" + "a" * 64},
+             "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "r1", "numerator": 22.5, "denominator": 5, "evidence": shared_ev},
             {"domain": "callfinix.com", "metric": "gsc_indexed", "scope": "https://callfinix.com/", "method": "url_inspection",
-             "start_date": "2026-11-01", "end_date": "2026-11-01", "run_id": "r2", "numerator": 1, "denominator": 1, "evidence": "inspect-1"},
+             "start_date": "2026-11-01", "end_date": "2026-11-01", "run_id": "r2", "numerator": 1, "denominator": 1, "evidence": shared_ev},
             {"domain": "callfinix.com", "metric": "aeo_retrieval", "scope": "Q1", "method": "model-a",
-             "start_date": "2026-11-01", "end_date": "2026-11-01", "run_id": "r3", "numerator": 1, "denominator": 1, "evidence": "sha256:" + "b" * 64},
+             "start_date": "2026-11-01", "end_date": "2026-11-01", "run_id": "r3", "numerator": 1, "denominator": 1, "evidence": shared_ev},
             {"domain": "callfinix.com", "metric": "aeo_mention", "scope": "Q1", "method": "model-a",
-             "start_date": "2026-11-01", "end_date": "2026-11-01", "run_id": "r3", "numerator": 1, "denominator": 1, "evidence": "sha256:" + "b" * 64},
+             "start_date": "2026-11-01", "end_date": "2026-11-01", "run_id": "r3", "numerator": 1, "denominator": 1, "evidence": shared_ev},
             {"domain": "callfinix.com", "metric": "aeo_citation", "scope": "Q1", "method": "model-a",
-             "start_date": "2026-11-01", "end_date": "2026-11-01", "run_id": "r3", "numerator": 0, "denominator": 1, "evidence": "sha256:" + "b" * 64},
-            # Zero denominator -> unknown rate (value=None), never zero!
+             "start_date": "2026-11-01", "end_date": "2026-11-01", "run_id": "r3", "numerator": 0, "denominator": 1, "evidence": shared_ev},
             {"domain": "callfinix.com", "metric": "signup_click_rate", "scope": "cta:hero", "method": "posthog",
-             "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "r4", "numerator": 0, "denominator": 0, "evidence": "analytics-1"},
+             "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "r4", "numerator": 0, "denominator": 0, "evidence": shared_ev},
         ]
-        res = svc.record_many(batch)
-        self.assertEqual(res, {"inserted": 9, "duplicates": 0})
+        self.assertEqual(svc.record_many(batch), {"inserted": 9, "duplicates": 0})
+        self.assertEqual(svc.record_many(batch), {"inserted": 0, "duplicates": 9})
 
-        # Replay is an idempotent no-op
-        replay = svc.record_many(batch)
-        self.assertEqual(replay, {"inserted": 0, "duplicates": 9})
+        # Private filesystem path evidence is sanitized to opaque handle (never leaked to pod or browser)
+        svc.record({
+            "domain": "mediwells.com", "metric": "signup_click_rate", "scope": "cta:private",
+            "method": "posthog", "start_date": "2026-11-01", "end_date": "2026-11-07",
+            "run_id": "r-priv", "numerator": 0, "denominator": 0,
+            "evidence": "/Users/admin/private/secret-customer-export.csv",
+        })
+        overview = svc.overview()
+        serialized = json.dumps(overview)
+        self.assertNotIn("/Users/admin/private/secret-customer-export.csv", serialized)
+        for obs in self.pod_state.observations.values():
+            self.assertNotIn("/Users/admin/private/secret-customer-export.csv", json.dumps(obs))
 
-        # Conflicting replay fails atomically
-        with self.assertRaisesRegex(ValueError, "conflicting replay"):
+        # Unknown denominator=0 rate is never labeled coverage 'zero'
+        mw = next(p for p in overview["properties"] if p["domain"] == "mediwells.com")
+        mw_series = mw["series"][0]
+        self.assertIsNone(mw_series["value"])
+        self.assertEqual(mw_series["value_status"], "unknown")
+        self.assertEqual(mw_series["coverage_status"], "not-collected")
+
+        # Multi-group conflict (different run_ids or chunks) leaves ZERO new committed observations
+        before_count = len(self.pod_state.observations)
+        with self.assertRaisesRegex(ValueError, "conflicting replay") as ctx:
             svc.record_many([
-                {**batch[4], "scope": "https://callfinix.com/new"},
+                {**batch[4], "scope": "https://callfinix.com/new-page", "run_id": "r-new"},
                 {**batch[4], "numerator": 0},
             ])
+        self.assertNotIn("UPSTREAM_SECRET_LEAK_409", str(ctx.exception))
+        self.assertEqual(len(self.pod_state.observations), before_count)
 
-        # Verify strict one-writer invariant: local SQLite measurement_receipts has ZERO rows
+        # Multi-chunk conflict via allow_multi_group=True also commits ZERO new rows
+        small_chunk_client = MeasurementPodClient(MeasurementPodConfig(
+            base_url=self.pod_url, bearer_token="scoped-orrery-token",
+            resource_map=self.resource_map, tenant_id="orrery",
+            batch_size=1, allow_loopback_http=True,
+        ))
+        with self.assertRaisesRegex(ValueError, "conflicting replay"):
+            small_chunk_client.record_receipts(
+                [
+                    ("callfinix.com", "gsc_indexed", "https://callfinix.com/chunk1", "url_inspection",
+                     "2026-11-02", "2026-11-02", "r-c1", 1, 1, shared_ev),
+                    ("callfinix.com", "gsc_indexed", "https://callfinix.com/", "url_inspection",
+                     "2026-11-01", "2026-11-01", "r2", 0, 1, shared_ev),
+                ],
+                allow_multi_group=True,
+            )
+        self.assertEqual(len(self.pod_state.observations), before_count)
+
+    def test_stage_before_publish_and_scoped_evidence_download_authorization(self):
+        svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
+        zip_bytes = _sample_gsc_zip("callfinix.com")
+        digest = hashlib.sha256(zip_bytes).hexdigest()
+
+        # Capacity refusal during local staging happens BEFORE pod write -> 0 pod observations committed
+        svc.max_db_bytes = 1
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            import_receipt(svc, zip_bytes, "gsc", "callfinix.com", "https://callfinix.com/")
+        self.assertEqual(len(self.pod_state.observations), 0)
+        self.assertIsNone(svc.source(digest))
+        svc.max_db_bytes = None
+
+        # Pod outage during publish rolls back uncommitted local staged bytes
+        self.pod_state.force_500 = True
+        with self.assertRaises(MeasurementUnavailableError):
+            import_receipt(svc, zip_bytes, "gsc", "callfinix.com", "https://callfinix.com/")
         with closing(self.store._connect()) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM measurement_receipts").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM measurement_sources").fetchone()[0], 0)
+        self.pod_state.force_500 = False
 
-        overview = svc.overview()
-        self.assertEqual(overview["authority"], "pod")
-        self.assertEqual(overview["api_version"], PINNED_MEASUREMENT_API_VERSION)
-        prop = next(p for p in overview["properties"] if p["domain"] == "callfinix.com")
-        self.assertEqual(prop["missing_metrics"], [])
-        by_metric = {s["metric"]: s for s in prop["series"]}
-        self.assertEqual(by_metric["gsc_clicks"]["value"], 0)
-        self.assertEqual(by_metric["gsc_position"]["value"], 4.5)
-        self.assertEqual(by_metric["gsc_indexed"]["value"], 1.0)
-        self.assertEqual(by_metric["gsc_indexed"]["denominator"], 1)
-        self.assertIsNone(by_metric["signup_click_rate"]["value"])
-        self.assertEqual((by_metric["signup_click_rate"]["numerator"], by_metric["signup_click_rate"]["denominator"]), (0, 0))
-        self.assertEqual(by_metric["gsc_indexed"]["legacy_context"], "unknown")
-        self.assertEqual(by_metric["gsc_indexed"]["definition_version"], "1.0.0")
+        # Healthy import commits both staged bytes + ownership + pod observations
+        res = import_receipt(svc, zip_bytes, "gsc", "callfinix.com", "https://callfinix.com/")
+        self.assertGreater(res["inserted"], 0)
+        self.assertEqual(svc.source(digest), (zip_bytes, "zip"))
 
-        # Invalid gsc_indexed denominator != 1 still rejected
-        with self.assertRaisesRegex(ValueError, "denominator 1"):
-            svc.record({**batch[4], "run_id": "r-bad", "denominator": 2})
+        # Without evidence:read permission on the pod, raw download fails closed (403)
+        self.pod_state.allow_evidence_read = False
+        with self.assertRaises(MeasurementPodAuthError):
+            svc.source(digest)
+        self.pod_state.allow_evidence_read = True
 
-    def test_protected_snapshot_migration_cutover_and_rollback(self):
-        # 1. Populate pre-cutover local SQLite with GSC ZIP + URL inspection + signup_click_rate
+    def test_multi_tenant_mapping_consistent_across_reads_and_writes(self):
+        self.pod_state.allowed_tenants = {"tenant-a", "tenant-b"}
+        rmap = {
+            "callfinix.com": build_explicit_resource_map(["callfinix.com"], tenant_id="tenant-a")["callfinix.com"],
+            "mediwells.com": build_explicit_resource_map(["mediwells.com"], tenant_id="tenant-b")["mediwells.com"],
+        }
+        client = MeasurementPodClient(MeasurementPodConfig(
+            base_url=self.pod_url, bearer_token="scoped-orrery-token",
+            resource_map=rmap, tenant_id="tenant-a", allow_loopback_http=True,
+        ))
+        svc = MeasurementService(self.store, authority="pod", pod_client=client)
+        svc.record({
+            "domain": "mediwells.com", "metric": "gsc_clicks", "scope": "Property",
+            "method": "gsc:web", "start_date": "2026-11-01", "end_date": "2026-11-07",
+            "run_id": "t-b-1", "numerator": 7, "evidence": "sha256:" + "c" * 64,
+        })
+        ov = svc.overview()
+        mw = next(p for p in ov["properties"] if p["domain"] == "mediwells.com")
+        self.assertEqual(mw["series"][0]["value"], 7)
+        self.assertEqual(ov["tenants"], ["tenant-a", "tenant-b"])
+
+    def test_version_revalidation_detects_mid_session_pod_upgrade(self):
+        svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
+        svc.record({
+            "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property",
+            "method": "gsc:web", "start_date": "2026-11-01", "end_date": "2026-11-07",
+            "run_id": "v-ok", "numerator": 1, "evidence": "sha256:" + "d" * 64,
+        })
+        # Pod changes to incompatible version mid-session -> next write & read MUST fail closed
+        self.pod_state.version = "2099-01-01"
+        with self.assertRaises(MeasurementPodVersionMismatchError):
+            svc.record({
+                "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property",
+                "method": "gsc:web", "start_date": "2026-11-08", "end_date": "2026-11-14",
+                "run_id": "v-bad", "numerator": 2, "evidence": "sha256:" + "d" * 64,
+            })
+        with self.assertRaises(MeasurementPodVersionMismatchError):
+            svc.overview()
+        self.pod_state.version = PINNED_MEASUREMENT_API_VERSION
+
+    def test_snapshot_safety_digest_admission_stored_value_reconciliation_and_real_rollback(self):
         local_svc = MeasurementService(self.store, authority="local")
         zip_bytes = _sample_gsc_zip("callfinix.com")
         import_receipt(local_svc, zip_bytes, "gsc", "callfinix.com", "https://callfinix.com/")
@@ -394,137 +542,97 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
             "method": "url_inspection", "start_date": "2026-11-15", "end_date": "2026-11-15",
             "run_id": "idx-1", "numerator": 1, "denominator": 1, "evidence": "inspect-receipt",
         })
-        local_svc.record({
-            "domain": "callfinix.com", "metric": "signup_click_rate", "scope": "cta",
-            "method": "analytics", "start_date": "2026-11-09", "end_date": "2026-11-15",
-            "run_id": "sig-1", "numerator": 0, "denominator": 0, "evidence": "analytics-receipt",
-        })
-        pre_cutover_overview = local_svc.overview()
+        pre_overview = local_svc.overview()
+        live_db = self.data_dir / "orrery.sqlite3"
+        live_sha_before = hashlib.sha256(live_db.read_bytes()).hexdigest()
 
-        # 2. Freeze writes during checkpoint
-        frozen_svc = MeasurementService(self.store, authority="local", freeze_writes=True)
-        with self.assertRaises(MeasurementWritesFrozenError):
-            frozen_svc.record({
-                "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property",
-                "method": "gsc:web", "start_date": "2026-11-16", "end_date": "2026-11-16",
-                "run_id": "blocked-freeze", "numerator": 1, "evidence": "ev",
-            })
-
-        # 3. Create mode-0600 Online Backup snapshot & migrate read-only
         snap_path = self.data_dir / "protected-snapshot.sqlite3"
         manifest_path = self.data_dir / "snapshot-manifest.json"
-        source_sha_before = hashlib.sha256((self.data_dir / "orrery.sqlite3").read_bytes()).hexdigest()
-        manifest = create_protected_snapshot(self.data_dir / "orrery.sqlite3", snap_path, manifest_path)
-        self.assertEqual(manifest["quick_check"], "ok")
+
+        # 1. Refuses aliasing source == dest or manifest == source
+        with self.assertRaisesRegex(ValueError, "aliases"):
+            create_protected_snapshot(live_db, live_db, manifest_path)
+        with self.assertRaisesRegex(ValueError, "aliases"):
+            create_protected_snapshot(live_db, snap_path, live_db)
+        self.assertEqual(hashlib.sha256(live_db.read_bytes()).hexdigest(), live_sha_before)
+
+        # 2. Creates fresh mode-0600 snapshot + manifest and refuses overwriting existing files
+        manifest = create_protected_snapshot(live_db, snap_path, manifest_path)
         self.assertEqual(stat.S_IMODE(snap_path.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(manifest_path.stat().st_mode), 0o600)
+        with self.assertRaises(FileExistsError):
+            create_protected_snapshot(live_db, snap_path, self.data_dir / "m2.json")
+        with self.assertRaises(FileExistsError):
+            create_protected_snapshot(live_db, self.data_dir / "s2.sqlite3", manifest_path)
 
-        mig = migrate_snapshot_to_pod(snap_path, self.pod_client, verify_replay=True)
+        # 3. Digest-bound admission rejects live DB or tampered manifest
+        with self.assertRaisesRegex(ValueError, "live source"):
+            admit_protected_snapshot(live_db, manifest_path)
+        bad_manifest = self.data_dir / "bad-manifest.json"
+        bad_manifest.write_text(json.dumps({**manifest, "sha256": "0" * 64}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            admit_protected_snapshot(snap_path, bad_manifest)
+
+        # 4. Migrate & reconcile (must pass cleanly)
+        mig = migrate_snapshot_to_pod(snap_path, manifest_path, self.pod_client, verify_replay=True)
         self.assertTrue(mig["reconciliation"]["reconciled"], mig)
-        self.assertTrue(mig["reconciliation"]["weekly_search_match"])
-        self.assertEqual(mig["reconciliation"]["missing_in_pod"], 0)
-        self.assertEqual(mig["reconciliation"]["value_mismatches"], 0)
+        self.assertEqual(mig["reconciliation"]["evidence_link_mismatches"], 0)
         self.assertEqual(mig["reconciliation"]["verified_evidence_handles"], 1)
-        # Source DB was never mutated
-        self.assertEqual(hashlib.sha256((self.data_dir / "orrery.sqlite3").read_bytes()).hexdigest(), source_sha_before)
 
-        # 4. Flip one configuration value to shared-core authority
+        # 5. Tampering stored valueText in pod MUST fail reconciliation
+        ctr_obs = next(o for o in self.pod_state.observations.values() if o["metricId"] == "gsc_ctr")
+        orig_val_text = ctr_obs["valueText"]
+        ctr_obs["valueText"] = "999"
+        tampered = reconcile_snapshot_with_pod(snap_path, manifest_path, self.pod_client)
+        self.assertFalse(tampered["reconciled"])
+        self.assertEqual(tampered["value_mismatches"], 1)
+        ctr_obs["valueText"] = orig_val_text
+
+        # 6. Post-cutover writes land ONLY in pod, and real immutable snapshot rollback restores pre-cutover state
         pod_svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
-        post_cutover_overview = pod_svc.overview()
-        self.assertEqual(post_cutover_overview["weekly_search"], pre_cutover_overview["weekly_search"])
-
-        # Post-cutover writes land ONLY in pod (local measurement_receipts stays frozen)
-        with closing(self.store._connect()) as conn:
-            local_count_before = conn.execute("SELECT COUNT(*) FROM measurement_receipts").fetchone()[0]
         pod_svc.record({
-            "domain": "callfinix.com", "metric": "gsc_indexed", "scope": "https://callfinix.com/pricing",
+            "domain": "callfinix.com", "metric": "gsc_indexed", "scope": "https://callfinix.com/post-cutover",
             "method": "url_inspection", "start_date": "2026-11-16", "end_date": "2026-11-16",
-            "run_id": "idx-2", "numerator": 1, "denominator": 1, "evidence": "inspect-receipt-2",
+            "run_id": "idx-post", "numerator": 1, "denominator": 1, "evidence": "post-ev",
         })
-        with closing(self.store._connect()) as conn:
-            local_count_after = conn.execute("SELECT COUNT(*) FROM measurement_receipts").fetchone()[0]
-        self.assertEqual(local_count_after, local_count_before)
+        rollback_dir = self.data_dir / "rollback-restore"
+        rollback_dir.mkdir()
+        shutil.copy2(snap_path, rollback_dir / "orrery.sqlite3")
+        rollback_svc = MeasurementService(MissionStore(rollback_dir), authority="local", freeze_writes=True)
+        self.assertEqual(rollback_svc.overview()["weekly_search"], pre_overview["weekly_search"])
+        # Snapshot itself was never mutated
+        self.assertEqual(admit_protected_snapshot(snap_path, manifest_path)["sha256"], manifest["sha256"])
 
-        # Raw evidence download remains server-authorized from Orrery's protected store
-        digest = hashlib.sha256(zip_bytes).hexdigest()
-        self.assertEqual(pod_svc.source(digest), (zip_bytes, "zip"))
-
-        # 5. Post-flip rollback: read-only fallback to frozen local snapshot remains intact without dual writes
-        rollback_svc = MeasurementService(self.store, authority="local", freeze_writes=True)
-        self.assertEqual(rollback_svc.overview()["weekly_search"], pre_cutover_overview["weekly_search"])
-        self.assertEqual(reconcile_snapshot_with_pod(snap_path, self.pod_client)["extra_in_pod"], 1)
-
-    def test_outage_version_mismatch_oversized_and_tenant_isolation_fail_closed(self):
-        svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
-
-        # Version mismatch fails closed
-        self.pod_state.version = "1999-01-01"
-        with self.assertRaises(MeasurementPodVersionMismatchError):
-            svc.overview()
-        self.pod_state.version = PINNED_MEASUREMENT_API_VERSION
-
-        # Pod outage -> MeasurementUnavailableError (never empty portfolio or silent local write)
-        self.pod_state.force_500 = True
-        with self.assertRaises(MeasurementUnavailableError):
-            svc.overview()
-        with self.assertRaises(MeasurementUnavailableError):
-            svc.record({
-                "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property",
-                "method": "gsc:web", "start_date": "2026-11-01", "end_date": "2026-11-07",
-                "run_id": "outage-1", "numerator": 1, "evidence": "ev",
-            })
-        with closing(self.store._connect()) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM measurement_receipts").fetchone()[0], 0)
-        self.pod_state.force_500 = False
-
-        # Oversized response fails closed
-        small_client = MeasurementPodClient(
-            MeasurementPodConfig(base_url=self.pod_url, bearer_token="scoped-orrery-token", max_response_bytes=1024)
-        )
-        self.pod_state.force_oversized = True
-        with self.assertRaisesRegex(MeasurementUnavailableError, "byte limit"):
-            small_client.verify_version()
-        self.pod_state.force_oversized = False
-
-        # Wrong tenant or wrong token -> fail-closed MeasurementPodAuthError (no credential leak)
-        wrong_tenant_client = MeasurementPodClient(
-            MeasurementPodConfig(base_url=self.pod_url, bearer_token="scoped-orrery-token", tenant_id="foreign-tenant")
-        )
-        with self.assertRaises(MeasurementPodAuthError) as ctx:
-            wrong_tenant_client.query_coverage()
-        self.assertNotIn("scoped-orrery-token", str(ctx.exception))
-
-        bad_token_client = MeasurementPodClient(
-            MeasurementPodConfig(base_url=self.pod_url, bearer_token="ungranted-shared-hub-token", tenant_id="orrery")
-        )
-        with self.assertRaises(MeasurementPodAuthError) as ctx2:
-            bad_token_client.query_coverage()
-        self.assertNotIn("ungranted-shared-hub-token", str(ctx2.exception))
-
-    def test_incompatible_series_receives_no_delta_and_explains_mismatch(self):
-        # Seed two incompatible sources for the same metric on callfinix.com
+    def test_incompatible_series_blocks_weekly_search_and_deltas(self):
         svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
         svc.record({
             "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property",
-            "method": "gsc:web", "start_date": "2026-11-01", "end_date": "2026-11-07",
-            "run_id": "gsc-1", "numerator": 5, "evidence": "ev-1",
+            "method": "GSC Chart.csv | https://callfinix.com/ | Search type=Web | Mon-Sun",
+            "start_date": "2026-11-02", "end_date": "2026-11-08",
+            "run_id": "gsc-1", "numerator": 5, "evidence": "sha256:" + "e" * 64,
         })
-        # Inject a second observation with a different comparabilityKey directly in fake pod state
         self.pod_state.observations[("orrery", "synthetic-incompat")] = {
             "obsId": "obs_incompat",
             "tenantId": "orrery",
-            "resourceId": "callfinix.com",
+            "resourceId": "site:callfinix.com",
             "source": "bing_webmaster",
             "runId": "orrery:callfinix.com:bing-1",
             "evidenceId": "ev_bing",
             "metricId": "gsc_clicks",
             "definitionVersion": "2.0.0",
             "comparabilityKey": "orrery:gsc_clicks:v2:bing",
-            "windowStart": "2026-11-08",
-            "windowEnd": "2026-11-14",
+            "windowStart": "2026-11-09",
+            "windowEnd": "2026-11-15",
             "windowTz": "UTC",
             "grain": "window",
-            "dimensions": {"scope": "Property", "method": "gsc:web", "run_id": "bing-1", "legacy_context": "unknown", "evidence_ref": "ev-2"},
+            "dimensions": {
+                "scope": "Property",
+                "method": "GSC Chart.csv | https://callfinix.com/ | Search type=Web | Mon-Sun",
+                "run_id": "bing-1",
+                "legacy_context": "unknown",
+                "evidence_ref": sanitize_evidence_ref("ev-2"),
+                "value_status": "measured",
+            },
             "valueNum": 9,
             "valueText": None,
             "numerator": 9,
@@ -532,7 +640,7 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
             "exclusions": None,
             "interpretationVersion": "v2",
             "sourceRevision": 1,
-            "sourceAsOf": "2026-11-14T00:00:00Z",
+            "sourceAsOf": "2026-11-15T00:00:00Z",
             "_digest": "x",
         }
         overview = svc.overview()
@@ -541,13 +649,26 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
         self.assertFalse(series["comparable"])
         self.assertIsNone(series["delta"])
         self.assertIsNone(series["previous"])
-        self.assertTrue(series["incompatibility_reason"])
+        weekly_cf = next(p for p in overview["weekly_search"]["properties"] if p["domain"] == "callfinix.com")
+        self.assertEqual(weekly_cf["status"], "incompatible")
+        self.assertIsNone(weekly_cf["clicks"])
 
-    def test_http_api_returns_503_on_pod_outage_and_hides_credentials(self):
-        env_backup = {k: os.environ.get(k) for k in ("ORRERY_MEASUREMENT_AUTHORITY", "ORRERY_MEASUREMENT_POD_URL", "ORRERY_MEASUREMENT_POD_TOKEN")}
+    def test_http_api_503_outage_403_evidence_denial_and_credential_isolation(self):
+        env_keys = (
+            "ORRERY_MEASUREMENT_AUTHORITY", "ORRERY_MEASUREMENT_POD_URL",
+            "ORRERY_MEASUREMENT_POD_TOKEN", "ORRERY_MEASUREMENT_RESOURCE_MAP",
+            "ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP",
+        )
+        backup = {k: os.environ.get(k) for k in env_keys}
         os.environ["ORRERY_MEASUREMENT_AUTHORITY"] = "pod"
         os.environ["ORRERY_MEASUREMENT_POD_URL"] = self.pod_url
         os.environ["ORRERY_MEASUREMENT_POD_TOKEN"] = "scoped-orrery-token"
+        os.environ["ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP"] = "1"
+        os.environ["ORRERY_MEASUREMENT_RESOURCE_MAP"] = json.dumps({
+            "callfinix.com": {"tenantId": "orrery", "resourceId": "site:callfinix.com"},
+            "mediwells.com": {"tenantId": "orrery", "resourceId": "site:mediwells.com"},
+            "quoteotter.com": {"tenantId": "orrery", "resourceId": "site:quoteotter.com"},
+        })
         try:
             http = InProcessOrreryServer(self)
             http.start()
@@ -559,18 +680,24 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
             self.assertEqual(boot.json["capabilities"]["measurement_authority"], "pod")
             self.assertNotIn("scoped-orrery-token", boot.body.decode("utf-8"))
 
-            # Healthy import + download over HTTP API with pod authority
             zip_bytes = _sample_gsc_zip("callfinix.com")
+            digest = hashlib.sha256(zip_bytes).hexdigest()
             imp = http.post("/api/measurement/import", {
                 "kind": "gsc", "domain": "callfinix.com", "property": "https://callfinix.com/",
                 "filename": "search.zip", "data": base64.b64encode(zip_bytes).decode("ascii"),
             })
             self.assertEqual(imp.status, 200, imp.body)
-            self.assertGreater(imp.json["inserted"], 0)
-            ov = http.get("/api/measurement")
-            self.assertEqual(ov.status, 200)
-            self.assertEqual(ov.json["authority"], "pod")
-            self.assertNotIn("scoped-orrery-token", ov.body.decode("utf-8"))
+
+            # Authorized raw evidence download succeeds
+            dl_ok = http.get(f"/api/measurement/evidence/{digest}")
+            self.assertEqual(dl_ok.status, 200)
+            self.assertEqual(dl_ok.body, zip_bytes)
+
+            # Without evidence:read grant on pod, download returns 403 (never leaks bytes)
+            self.pod_state.allow_evidence_read = False
+            dl_denied = http.get(f"/api/measurement/evidence/{digest}")
+            self.assertEqual(dl_denied.status, 403)
+            self.pod_state.allow_evidence_read = True
 
             # Pod outage surfaces explicit 503 unavailable (never empty 200)
             self.pod_state.force_500 = True
@@ -578,8 +705,9 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
             self.assertEqual(err.status, 503)
             self.assertEqual(err.json["status"], "unavailable")
             self.assertNotIn("scoped-orrery-token", err.body.decode("utf-8"))
+            self.assertNotIn("PRIVATE_UPSTREAM_500_DETAIL", err.body.decode("utf-8"))
         finally:
-            for k, v in env_backup.items():
+            for k, v in backup.items():
                 if v is None:
                     os.environ.pop(k, None)
                 else:

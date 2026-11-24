@@ -21,10 +21,42 @@ python3 scripts/import_measurements.py gsc export.zip --domain callfinix.com --p
 python3 scripts/import_measurements.py governor callfinix-new-run.json --domain callfinix.com --brand Callfinix --data-dir "$HOME/Library/Application Support/Orrery"
 ```
 
-The original bytes and normalized observations share one SQLite transaction. Re-importing the same file is safe. The evidence digest identifies a downloadable original. Source ZIPs can include private search queries; use the intended Orrery instance and its existing access controls. A local import populates only that database.
+When `ORRERY_MEASUREMENT_AUTHORITY=local` (pre-cutover), original bytes and normalized observations share one SQLite transaction. When `ORRERY_MEASUREMENT_AUTHORITY=pod` (post-cutover), Orrery durably stages original immutable bytes locally (with tenant/resource ownership metadata) before publishing observations to the shared Measurement Pod, and commits ownership only after pod ingestion succeeds—never dual-writing observations to local `measurement_receipts`. Re-importing the same file is an idempotent no-op; conflicting replays fail atomically. Source ZIPs can include private search queries; raw downloads require server-side ownership and pod `evidence:read` authorization.
 
 ## Interpret coverage
 
-A zero denominator has no rate. A test click, an indexing request, a published page or a completed crawl cannot establish organic traffic or conversions. Use the measurement API for dated URL Inspection observations and verified signup-click numerators and denominators. Keep signup intent distinct from a completed signup. New domains appear when a real project or a validated receipt introduces them.
+A zero denominator has no rate (`value: null`, `value_status: unknown`—never stored or rendered as zero coverage). A test click, an indexing request, a published page or a completed crawl cannot establish organic traffic or conversions. Use the measurement API for dated URL Inspection observations and verified signup-click numerators and denominators. Keep signup intent distinct from a completed signup. New domains appear when a real project or a validated receipt introduces them.
 
 To reconcile the declared portfolio, run `scripts/import_portfolio_coverage.py` with the Authority Network's current `PORTFOLIO.md` and the target local `--data-dir`. This includes literal hostnames labeled business-product or owned authority plus existing real Orrery projects and measured domains. Ambiguous grouped labels are reported for resolution. Membership is a coverage obligation, not proof of a live website or measured performance.
+
+## Shared Measurement Pod Cutover & Rollback Runbook (#11)
+
+- **Reviewed shared-core contract**: `futr-work/factory-pods` `0.2.0` (`82dfe86` / `pods/measurement`, MCP/API version pinned to `2026-07-28`) and private deployment overlay `hdiesel323/factory-fleet` (`8d7be1e` / `deploy/measurement/wrangler.jsonc`).
+- **Required server-side environment variables** (never exposed to browser):
+  - `ORRERY_MEASUREMENT_AUTHORITY=pod` (default: `local`)
+  - `ORRERY_MEASUREMENT_POD_URL=https://measurement-pod.walterhudson462.workers.dev` (`https://` required; loopback `http://` requires explicit `ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP=1`)
+  - `ORRERY_MEASUREMENT_POD_TOKEN=<scoped-tenant-token>`
+  - `ORRERY_MEASUREMENT_RESOURCE_MAP` or `ORRERY_MEASUREMENT_RESOURCE_MAP_FILE` (explicit `{ "<domain>": { "tenantId": "...", "resourceId": "...", "resourceType": "site", "sourceResourceId": "..." } }`)
+  - `ORRERY_MEASUREMENT_POD_VERSION=2026-07-28` (revalidated on every operation boundary; mismatches fail closed with HTTP `503`)
+
+### Cutover sequence (one authoritative writer)
+1. **Freeze Orrery measurement writes**: set `ORRERY_MEASUREMENT_FREEZE_WRITES=1` and restart Orrery so writes fail closed with HTTP `503` while reads remain available.
+2. **Create a fresh mode-0600 protected snapshot + manifest** (refuses live aliasing or overwriting existing files):
+   ```sh
+   python3 scripts/migrate_measurement_pod.py snapshot \
+     --source "$HOME/Library/Application Support/Orrery/orrery.sqlite3" \
+     --dest "$RUNTIME_ROOT/orrery-snapshot-$(date -u +%Y%m%dT%H%M%SZ).sqlite3" \
+     --manifest "$RUNTIME_ROOT/orrery-snapshot-$(date -u +%Y%m%dT%H%M%SZ).manifest.json"
+   ```
+3. **Migrate & reconcile** using the digest-bound snapshot (opened strictly in SQLite `mode=ro&immutable=1`):
+   ```sh
+   python3 scripts/migrate_measurement_pod.py migrate \
+     --snapshot "$SNAPSHOT" --manifest "$MANIFEST" \
+     --resource-map "$RESOURCE_MAP_JSON"
+   ```
+   Confirm `"reconciled": true`, `"missing_in_pod": 0`, `"value_mismatches": 0`, `"evidence_link_mismatches": 0`, `"weekly_search_match": true`, and `"missing_evidence_handles": 0`.
+4. **Flip authority**: set `ORRERY_MEASUREMENT_AUTHORITY=pod`, unset `ORRERY_MEASUREMENT_FREEZE_WRITES`, and restart Orrery. Historical local `measurement_receipts` remain frozen read-only audit/rollback state; all post-cutover writes go solely to the pod.
+
+### Rollback procedure
+- **Before flip**: discard the isolated pod destination, unset `ORRERY_MEASUREMENT_FREEZE_WRITES`, and keep `ORRERY_MEASUREMENT_AUTHORITY=local`.
+- **After flip**: set `ORRERY_MEASUREMENT_FREEZE_WRITES=1` to halt shared writes immediately; either restore the pod D1 checkpoint or serve a read-only copy restored from the immutable pre-cutover snapshot (`ORRERY_MEASUREMENT_AUTHORITY=local`, `ORRERY_MEASUREMENT_FREEZE_WRITES=1`). Never resume two writers or silently merge divergent histories.

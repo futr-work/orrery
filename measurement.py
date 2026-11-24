@@ -4,13 +4,16 @@ from datetime import date, timedelta
 import math
 import os
 import re
+import threading
 
 from measurement_pod import (
+    MeasurementPodAuthError,
     MeasurementPodClient,
     MeasurementPodConfig,
     MeasurementUnavailableError,
     MeasurementWritesFrozenError,
     PINNED_MEASUREMENT_API_VERSION,
+    evidence_id_for_ref,
 )
 
 METRIC_UNITS = {
@@ -122,9 +125,20 @@ class MeasurementService:
         self.pod_client = pod_client
         self.freeze_writes = bool(freeze_writes)
         self.max_db_bytes = None
+        self._write_lock = threading.RLock()
         with closing(store._connect()) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS measurement_portfolio (inventory TEXT, domain TEXT, role TEXT, digest TEXT, PRIMARY KEY(inventory,domain))")
             conn.execute("CREATE TABLE IF NOT EXISTS measurement_sources (digest TEXT PRIMARY KEY, content BLOB NOT NULL, extension TEXT NOT NULL)")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS measurement_evidence_index (
+                    digest TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    evidence_id TEXT NOT NULL,
+                    committed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(digest, tenant_id, resource_id)
+                )
+            """)
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS measurement_receipts (
                     domain TEXT NOT NULL, metric TEXT NOT NULL, scope TEXT NOT NULL,
@@ -152,36 +166,146 @@ class MeasurementService:
             "authority": self.authority,
             "writes_frozen": self.freeze_writes,
             "api_version": self.pod_client.api_version if self.pod_client is not None else PINNED_MEASUREMENT_API_VERSION,
-            "tenant_id": self.pod_client.config.tenant_id if self.pod_client is not None else None,
+            "tenants": self.pod_client.config.all_tenants() if self.pod_client is not None else [],
         }
 
+    def register_evidence_ownership(self, digest, *, tenant_id, resource_id, evidence_id, committed=True):
+        """Record tenant/resource ownership for an existing local source blob (used during migration/cutover)."""
+        with closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO measurement_evidence_index (digest, tenant_id, resource_id, evidence_id, committed) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(digest, tenant_id, resource_id) DO UPDATE SET committed = MAX(committed, excluded.committed)",
+                (digest, tenant_id, resource_id, evidence_id, 1 if committed else 0),
+            )
+
     def source(self, digest):
+        if self.authority == "pod":
+            with closing(self.store._connect()) as conn:
+                owners = conn.execute(
+                    "SELECT tenant_id, resource_id, evidence_id FROM measurement_evidence_index "
+                    "WHERE digest = ? AND committed = 1",
+                    (digest,),
+                ).fetchall()
+                if not owners:
+                    # Fallback for migrated legacy sources: resolve via explicit resource map & historical receipts
+                    legacy_domains = [
+                        r[0] for r in conn.execute(
+                            "SELECT DISTINCT domain FROM measurement_receipts WHERE evidence = ?",
+                            (f"sha256:{digest}",),
+                        ).fetchall()
+                    ]
+                    resolved = []
+                    for dom in legacy_domains:
+                        try:
+                            mapping = self.pod_client.config.resolve_resource(dom)
+                        except ValueError:
+                            continue
+                        ev_id, _ = evidence_id_for_ref(f"sha256:{digest}")
+                        resolved.append({
+                            "tenant_id": mapping.tenant_id,
+                            "resource_id": mapping.resource_id,
+                            "evidence_id": ev_id,
+                        })
+                    owners = resolved
+                if not owners:
+                    return None
+                row = conn.execute(
+                    "SELECT content, extension FROM measurement_sources WHERE digest=?",
+                    (digest,),
+                ).fetchone()
+            if not row:
+                return None
+
+            # Enforce narrower server-side evidence:read authorization on the pod before returning raw bytes
+            last_auth_err = None
+            authorized = False
+            for owner in owners:
+                try:
+                    self.pod_client.authorize_evidence_download(
+                        evidence_id=owner["evidence_id"],
+                        tenant_id=owner["tenant_id"],
+                        resource_id=owner["resource_id"],
+                        expected_sha256=digest,
+                    )
+                    authorized = True
+                    break
+                except MeasurementPodAuthError as exc:
+                    last_auth_err = exc
+            if not authorized:
+                raise (last_auth_err or MeasurementPodAuthError("Evidence download is not authorized"))
+            return tuple(row)
+
         with closing(self.store._connect()) as conn:
             row = conn.execute("SELECT content, extension FROM measurement_sources WHERE digest=?", (digest,)).fetchone()
         return tuple(row) if row else None
 
-    def _check_source_capacity(self, source):
-        if self.max_db_bytes is None or source is None:
-            return
-        digest, body, _ext = source
-        with closing(self.store._connect()) as conn:
-            existing = conn.execute("SELECT 1 FROM measurement_sources WHERE digest=?", (digest,)).fetchone()
-            if existing:
-                return
-            size = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
-            if size + len(body) >= self.max_db_bytes:
-                raise ValueError("Measurement import would exceed the hosted checkpoint capacity")
-
-    def _store_source(self, source):
+    def _stage_source(self, source, mappings):
+        """Durably stage raw immutable bytes BEFORE publishing observations to the pod."""
         if source is None:
-            return
+            return None
+        digest, body, ext = source
+        ev_id, _ = evidence_id_for_ref(f"sha256:{digest}")
         with closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("INSERT OR IGNORE INTO measurement_sources VALUES (?, ?, ?)", source)
+            existed = conn.execute(
+                "SELECT 1 FROM measurement_sources WHERE digest=?", (digest,)
+            ).fetchone() is not None
+            conn.execute("INSERT OR IGNORE INTO measurement_sources VALUES (?, ?, ?)", (digest, body, ext))
+            inserted_index_keys = []
+            for m in mappings:
+                prior = conn.execute(
+                    "SELECT committed FROM measurement_evidence_index WHERE digest=? AND tenant_id=? AND resource_id=?",
+                    (digest, m.tenant_id, m.resource_id),
+                ).fetchone()
+                if prior is None:
+                    conn.execute(
+                        "INSERT INTO measurement_evidence_index (digest, tenant_id, resource_id, evidence_id, committed) "
+                        "VALUES (?, ?, ?, ?, 0)",
+                        (digest, m.tenant_id, m.resource_id, ev_id),
+                    )
+                    inserted_index_keys.append((digest, m.tenant_id, m.resource_id))
             if self.max_db_bytes is not None:
                 size = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
                 if size >= self.max_db_bytes:
                     raise ValueError("Measurement import would exceed the hosted checkpoint capacity")
+        return {"digest": digest, "existed": existed, "inserted_index_keys": inserted_index_keys}
+
+    def _commit_staged_source(self, staged):
+        if not staged:
+            return
+        with closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for digest, tid, rid in staged["inserted_index_keys"]:
+                conn.execute(
+                    "UPDATE measurement_evidence_index SET committed = 1 "
+                    "WHERE digest=? AND tenant_id=? AND resource_id=?",
+                    (digest, tid, rid),
+                )
+
+    def _rollback_staged_source(self, staged):
+        if not staged:
+            return
+        with closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for digest, tid, rid in staged["inserted_index_keys"]:
+                conn.execute(
+                    "DELETE FROM measurement_evidence_index "
+                    "WHERE digest=? AND tenant_id=? AND resource_id=? AND committed=0",
+                    (digest, tid, rid),
+                )
+            if not staged["existed"]:
+                still_ref = conn.execute(
+                    "SELECT 1 FROM measurement_evidence_index WHERE digest=? LIMIT 1",
+                    (staged["digest"],),
+                ).fetchone()
+                legacy_ref = conn.execute(
+                    "SELECT 1 FROM measurement_receipts WHERE evidence=? LIMIT 1",
+                    (f"sha256:{staged['digest']}",),
+                ).fetchone()
+                if not still_ref and not legacy_ref:
+                    conn.execute("DELETE FROM measurement_sources WHERE digest=?", (staged["digest"],))
 
     def record(self, payload):
         return self.record_many([payload])
@@ -194,16 +318,28 @@ class MeasurementService:
         receipts = [_validate(payload) for payload in payloads]
 
         if self.authority == "pod":
-            self._check_source_capacity(source)
-            source_meta = None
-            if source is not None:
-                digest, body, ext = source
-                source_meta = {digest: (len(body), ext)}
-            result = self.pod_client.record_receipts(receipts, source_meta=source_meta)
-            # Raw bytes remain in Orrery's protected store (one raw blob authority);
-            # observations are never dual-written to local measurement_receipts.
-            self._store_source(source)
-            return result
+            with self._write_lock:
+                # Resolve all mappings fail-closed BEFORE staging or network calls
+                mappings = list({self.pod_client.config.resolve_resource(r[0]) for r in receipts})
+                source_meta = None
+                if source is not None:
+                    digest, body, ext = source
+                    source_meta = {digest: (len(body), ext)}
+                # Stage raw bytes durably BEFORE publishing observations to pod (atomic commit protocol)
+                staged = self._stage_source(source, mappings)
+                try:
+                    # Source receipt imports (GSC ZIP / Governor JSON) may exceed 500 observations;
+                    # direct API batches enforce single atomic envelope (<= batch_size).
+                    result = self.pod_client.record_receipts(
+                        receipts,
+                        source_meta=source_meta,
+                        allow_multi_group=(source is not None),
+                    )
+                except Exception:
+                    self._rollback_staged_source(staged)
+                    raise
+                self._commit_staged_source(staged)
+                return result
 
         inserted = 0
         with closing(self.store._connect()) as conn, conn:
@@ -285,15 +421,14 @@ class MeasurementService:
                 "missing_metrics": missing,
             }
             if self.authority == "pod":
-                rid = self.pod_client.config.resolve_resource(domain).resource_id
-                prop_entry["coverage"] = coverage_by_domain.get(rid, [])
+                prop_entry["coverage"] = coverage_by_domain.get(domain, [])
             properties.append(prop_entry)
 
         result = {"properties": properties, "weekly_search": _weekly_search(properties)}
         if self.authority == "pod":
             result["authority"] = "pod"
             result["api_version"] = self.pod_client.api_version
-            result["tenant_id"] = self.pod_client.config.tenant_id
+            result["tenants"] = self.pod_client.config.all_tenants()
         return result
 
 
@@ -301,6 +436,7 @@ def _weekly_search(properties):
     # Only unfiltered Web property totals qualify. Page/query totals use different aggregation.
     methods = re.compile(r"GSC Chart\.csv \| [^|]+ \| Search type=Web(?: \(text-based\))? \| Mon-Sun$")
     observed = {}
+    incompatible_domains = {}
     windows = set()
     for prop in properties:
         data = observed[prop["domain"]] = {}
@@ -308,6 +444,9 @@ def _weekly_search(properties):
             if series["metric"] not in ("gsc_clicks", "gsc_impressions") or series["scope"] != "Property":
                 continue
             if not methods.fullmatch(series["method"]):
+                continue
+            if series.get("comparable") is False:
+                incompatible_domains[prop["domain"]] = series.get("incompatibility_reason") or "Incompatible metric series"
                 continue
             for item in series["history"]:
                 end = date.fromisoformat(item["end_date"])
@@ -317,14 +456,22 @@ def _weekly_search(properties):
                 windows.add(end)
                 by_method = data.setdefault(end, {}).setdefault(series["method"], {})
                 by_method.setdefault(series["metric"], set()).add(item["value"])
-    if not windows:
+    if not windows and not incompatible_domains:
         return None
-    end = max(windows)
+    end = max(windows) if windows else None
     output = []
     for domain, data in observed.items():
+        if domain in incompatible_domains:
+            output.append(dict(
+                domain=domain, clicks=None, impressions=None,
+                previous_clicks=None, previous_impressions=None,
+                method=None, status="incompatible",
+                incompatibility_reason=incompatible_domains[domain],
+            ))
+            continue
         row = dict(domain=domain, clicks=None, impressions=None, previous_clicks=None,
                    previous_impressions=None, method=None, status="stale" if data else "missing")
-        current = data.get(end, {})
+        current = data.get(end, {}) if end is not None else {}
         if len(current) == 1:
             method, counts = next(iter(current.items()))
             row["method"] = method
@@ -338,4 +485,8 @@ def _weekly_search(properties):
         elif current:
             row["status"] = "multiple property scopes"
         output.append(row)
-    return {"start_date": str(end - timedelta(days=6)), "end_date": str(end), "properties": output}
+    return {
+        "start_date": str(end - timedelta(days=6)) if end is not None else None,
+        "end_date": str(end) if end is not None else None,
+        "properties": output,
+    }

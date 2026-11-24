@@ -1,12 +1,14 @@
-"""Protected SQLite snapshot, idempotent migration, and reconciliation CLI for Measurement Pod (#11).
+"""Protected SQLite snapshot, digest-bound idempotent migration, and full reconciliation CLI (#11).
 
 Subcommands:
-  snapshot  Create a transaction-consistent SQLite Online Backup (mode 0600) + manifest JSON.
-  migrate   Read a completed snapshot ONLY in SQLite read-only/immutable mode, translate all
-            Orrery measurement receipts & portfolio resources into the shared Measurement Pod,
-            verify idempotent replay, and run full count/value/denominator/digest reconciliation.
-  verify    Read-only reconciliation comparing a protected snapshot against the Measurement Pod
-            without mutating either store.
+  snapshot  Create a fresh mode-0600 SQLite Online Backup + manifest JSON (never overwrites
+            existing files or aliases the live source DB).
+  migrate   Verify manifest digest & size before opening the snapshot strictly in SQLite
+            read-only/immutable mode, translate all receipts & portfolio resources via the
+            explicit resource map, verify idempotent replay, and run full reconciliation.
+  verify    Read-only reconciliation comparing a manifest-bound snapshot against the pod
+            (verifying authoritative stored valueNum/valueText, observation->evidence linkage,
+            weekly_search parity, and representative source bytes/SHA-256).
 
 Never modifies the live Orrery database or prints private row payloads/credentials.
 """
@@ -31,66 +33,120 @@ from measurement_pod import (  # noqa: E402
     MeasurementPodConfig,
     ORRERY_METRIC_DEFINITIONS,
     PINNED_MEASUREMENT_API_VERSION,
+    build_explicit_resource_map,
+    evidence_id_for_ref,
+    format_decimal_ratio,
+    parse_resource_map,
+    sanitize_evidence_ref,
 )
 
 
-def create_protected_snapshot(source_db: Path, dest_snapshot: Path, manifest_path: Path | None = None) -> dict[str, Any]:
-    """Create a mode-0600 SQLite Online Backup from source_db (read-only) and verify integrity."""
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _paths_alias(a: Path, b: Path) -> bool:
+    if os.path.realpath(str(a)) == os.path.realpath(str(b)):
+        return True
+    if a.exists() and b.exists():
+        try:
+            return os.path.samefile(a, b)
+        except OSError:
+            return False
+    return False
+
+
+def create_protected_snapshot(source_db: Path, dest_snapshot: Path, manifest_path: Path) -> dict[str, Any]:
+    """Create a fresh mode-0600 SQLite Online Backup from source_db (read-only) and manifest JSON."""
     if not source_db.is_file():
         raise FileNotFoundError(f"Source database does not exist: {source_db}")
-    dest_snapshot.parent.mkdir(parents=True, exist_ok=True)
+    if _paths_alias(source_db, dest_snapshot):
+        raise ValueError("Refusing snapshot: destination aliases the live source database")
+    if _paths_alias(source_db, manifest_path) or _paths_alias(dest_snapshot, manifest_path):
+        raise ValueError("Refusing snapshot: manifest path aliases source or destination database")
     if dest_snapshot.exists():
-        dest_snapshot.unlink()
+        raise FileExistsError(f"Refusing to overwrite existing snapshot: {dest_snapshot}")
+    if manifest_path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing manifest: {manifest_path}")
 
-    fd = os.open(str(dest_snapshot), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    dest_snapshot.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Create fresh destination exclusively with mode 0600 (O_EXCL prevents races/overwrites)
+    fd = os.open(str(dest_snapshot), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
     os.close(fd)
+    try:
+        with closing(sqlite3.connect(f"file:{source_db}?mode=ro", uri=True)) as src, \
+             closing(sqlite3.connect(str(dest_snapshot))) as dst:
+            src.backup(dst)
+        os.chmod(dest_snapshot, 0o600)
 
-    with closing(sqlite3.connect(f"file:{source_db}?mode=ro", uri=True)) as src, \
-         closing(sqlite3.connect(str(dest_snapshot))) as dst:
-        src.backup(dst)
-    os.chmod(dest_snapshot, 0o600)
+        sha256_hex = _sha256_file(dest_snapshot)
+        byte_size = dest_snapshot.stat().st_size
 
-    digest_hash = hashlib.sha256()
-    with open(dest_snapshot, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            digest_hash.update(chunk)
-    sha256_hex = digest_hash.hexdigest()
-    byte_size = dest_snapshot.stat().st_size
+        with closing(sqlite3.connect(f"file:{dest_snapshot}?mode=ro&immutable=1", uri=True)) as ro:
+            quick_check = [tuple(r) for r in ro.execute("PRAGMA quick_check").fetchall()]
+            if quick_check != [("ok",)]:
+                raise RuntimeError(f"Snapshot quick_check failed: {quick_check!r}")
+            journal_mode = ro.execute("PRAGMA journal_mode").fetchone()[0]
+            receipt_count = ro.execute("SELECT COUNT(*) FROM measurement_receipts").fetchone()[0]
+            source_count = ro.execute("SELECT COUNT(*) FROM measurement_sources").fetchone()[0]
+            portfolio_rows = ro.execute("SELECT COUNT(*) FROM measurement_portfolio").fetchone()[0]
+            distinct_domains = ro.execute("SELECT COUNT(DISTINCT domain) FROM measurement_portfolio").fetchone()[0]
 
-    with closing(sqlite3.connect(f"file:{dest_snapshot}?mode=ro&immutable=1", uri=True)) as ro:
-        quick_check = ro.execute("PRAGMA quick_check").fetchall()
-        if quick_check != [("ok",)]:
-            raise RuntimeError(f"Snapshot quick_check failed: {quick_check!r}")
-        journal_mode = ro.execute("PRAGMA journal_mode").fetchone()[0]
-        receipt_count = ro.execute("SELECT COUNT(*) FROM measurement_receipts").fetchone()[0]
-        source_count = ro.execute("SELECT COUNT(*) FROM measurement_sources").fetchone()[0]
-        portfolio_rows = ro.execute("SELECT COUNT(*) FROM measurement_portfolio").fetchone()[0]
-        distinct_domains = ro.execute("SELECT COUNT(DISTINCT domain) FROM measurement_portfolio").fetchone()[0]
-
-    manifest = {
-        "source_locator": str(source_db),
-        "snapshot_path": str(dest_snapshot),
-        "checkpoint_time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "byte_size": byte_size,
-        "sha256": sha256_hex,
-        "quick_check": "ok",
-        "journal_mode": journal_mode,
-        "receipt_count": receipt_count,
-        "source_count": source_count,
-        "portfolio_rows": portfolio_rows,
-        "distinct_portfolio_domains": distinct_domains,
-    }
-    if manifest_path is not None:
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        mfd = os.open(str(manifest_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        manifest = {
+            "source_locator": os.path.realpath(str(source_db)),
+            "snapshot_path": os.path.realpath(str(dest_snapshot)),
+            "checkpoint_time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "byte_size": byte_size,
+            "sha256": sha256_hex,
+            "quick_check": "ok",
+            "journal_mode": journal_mode,
+            "receipt_count": receipt_count,
+            "source_count": source_count,
+            "portfolio_rows": portfolio_rows,
+            "distinct_portfolio_domains": distinct_domains,
+        }
+        mfd = os.open(str(manifest_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(mfd, "w", encoding="utf-8") as mf:
             json.dump(manifest, mf, indent=2)
+        return manifest
+    except Exception:
+        if dest_snapshot.exists():
+            try:
+                dest_snapshot.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def admit_protected_snapshot(snapshot_path: Path, manifest_path: Path) -> dict[str, Any]:
+    """Enforce digest-bound admission: verify manifest, non-live path, byte_size, and SHA-256."""
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Snapshot manifest is required for admission: {manifest_path}")
+    if not snapshot_path.is_file():
+        raise FileNotFoundError(f"Protected snapshot not found: {snapshot_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or manifest.get("quick_check") != "ok":
+        raise ValueError("Invalid or incomplete snapshot manifest")
+    source_locator = manifest.get("source_locator")
+    if isinstance(source_locator, str) and source_locator and _paths_alias(snapshot_path, Path(source_locator)):
+        raise ValueError("Refusing admission: snapshot path aliases the live source database")
+    actual_size = snapshot_path.stat().st_size
+    if actual_size != manifest.get("byte_size"):
+        raise ValueError(f"Snapshot byte_size mismatch: expected {manifest.get('byte_size')}, got {actual_size}")
+    actual_sha = _sha256_file(snapshot_path)
+    if actual_sha != manifest.get("sha256"):
+        raise ValueError("Snapshot SHA-256 digest mismatch against manifest")
     return manifest
 
 
-def _open_readonly_snapshot(snapshot_path: Path) -> sqlite3.Connection:
-    if not snapshot_path.is_file():
-        raise FileNotFoundError(f"Protected snapshot not found: {snapshot_path}")
+def _open_readonly_snapshot(snapshot_path: Path, manifest_path: Path) -> sqlite3.Connection:
+    admit_protected_snapshot(snapshot_path, manifest_path)
     conn = sqlite3.connect(f"file:{snapshot_path}?mode=ro&immutable=1", uri=True)
     if [tuple(r) for r in conn.execute("PRAGMA quick_check").fetchall()] != [("ok",)]:
         conn.close()
@@ -99,8 +155,8 @@ def _open_readonly_snapshot(snapshot_path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _snapshot_data(snapshot_path: Path) -> dict[str, Any]:
-    with closing(_open_readonly_snapshot(snapshot_path)) as conn:
+def _snapshot_data(snapshot_path: Path, manifest_path: Path) -> dict[str, Any]:
+    with closing(_open_readonly_snapshot(snapshot_path, manifest_path)) as conn:
         receipts = [
             (
                 row["domain"], row["metric"], row["scope"], row["method"],
@@ -113,7 +169,7 @@ def _snapshot_data(snapshot_path: Path) -> dict[str, Any]:
             ).fetchall()
         ]
         sources = {
-            row["digest"]: (len(row["content"]), row["extension"], hashlib.sha256(row["content"]).hexdigest())
+            row["digest"]: (bytes(row["content"]), row["extension"], hashlib.sha256(row["content"]).hexdigest())
             for row in conn.execute("SELECT digest, content, extension FROM measurement_sources").fetchall()
         }
         portfolio_domains = {
@@ -173,25 +229,24 @@ def _overview_from_rows(rows: list[dict[str, Any]], declared_domains: set[str], 
 
 def reconcile_snapshot_with_pod(
     snapshot_path: Path,
+    manifest_path: Path,
     client: MeasurementPodClient,
 ) -> dict[str, Any]:
-    """Read-only reconciliation comparing snapshot receipts, weekly search, and source digests against the pod."""
-    snap = _snapshot_data(snapshot_path)
+    """Read-only reconciliation verifying stored values, evidence linkage, bytes, and weekly parity."""
+    snap = _snapshot_data(snapshot_path, manifest_path)
     receipts = snap["receipts"]
     sources = snap["sources"]
     declared = snap["declared_domains"]
     membership = snap["membership"]
 
-    # Verify source blob integrity inside the snapshot itself
-    corrupted_sources = [d for d, (_sz, _ext, actual_sha) in sources.items() if actual_sha != d]
+    corrupted_sources = [d for d, (_blob, _ext, actual_sha) in sources.items() if actual_sha != d]
 
-    # Build expected map by exact 7-field identity
     expected_by_id: dict[tuple[Any, ...], tuple[Any, ...]] = {}
     for rec in receipts:
         expected_by_id[rec[:7]] = rec[7:]
 
     pod_rows, _cov, all_domains = client.read_observations(declared)
-    actual_by_id: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+    actual_by_id: dict[tuple[Any, ...], dict[str, Any]] = {}
     duplicate_pod_identities = 0
     for row in pod_rows:
         ident = (
@@ -200,31 +255,50 @@ def reconcile_snapshot_with_pod(
         )
         if ident in actual_by_id:
             duplicate_pod_identities += 1
-        actual_by_id[ident] = (row["numerator"], row["denominator"], row["evidence"])
+        actual_by_id[ident] = row
 
     missing_in_pod = len(set(expected_by_id) - set(actual_by_id))
     extra_in_pod = len(set(actual_by_id) - set(expected_by_id))
     value_mismatches = 0
+    evidence_link_mismatches = 0
+
     for ident, exp_tail in expected_by_id.items():
-        act_tail = actual_by_id.get(ident)
-        if act_tail is None:
+        act_row = actual_by_id.get(ident)
+        if act_row is None:
             continue
+        metric = ident[1]
         exp_num, exp_den, exp_ev = exp_tail
-        act_num, act_den, act_ev = act_tail
+        act_num, act_den, act_ev = act_row["numerator"], act_row["denominator"], act_row["evidence"]
         num_ok = (
             exp_num == act_num
             if isinstance(exp_num, int) and isinstance(act_num, int)
             else math.isclose(float(exp_num), float(act_num), rel_tol=1e-9, abs_tol=1e-9)
         )
-        if not (num_ok and exp_den == act_den and exp_ev == act_ev):
+        # Reconcile authoritative stored valueNum / valueText in pod (not just recomputed ratio!)
+        defn = ORRERY_METRIC_DEFINITIONS[metric]
+        if defn["valueType"] == "integer":
+            stored_ok = act_row.get("stored_value_num") == int(exp_num)
+        else:
+            expected_text = format_decimal_ratio(exp_num, int(exp_den))
+            stored_ok = act_row.get("stored_value_text") == expected_text
+            if int(exp_den) == 0:
+                stored_ok = stored_ok and act_row.get("value") is None and act_row.get("value_status") == "unknown"
+
+        expected_sanitized_ev = sanitize_evidence_ref(exp_ev)
+        if not (num_ok and exp_den == act_den and expected_sanitized_ev == act_ev and stored_ok):
             value_mismatches += 1
+
+        # Verify exact observation -> evidenceId linkage
+        expected_ev_id, _ = evidence_id_for_ref(exp_ev)
+        if act_row.get("evidence_id") != expected_ev_id:
+            evidence_link_mismatches += 1
 
     # Compare weekly_search projections
     snap_obs_rows = [
         _observation({
             "domain": r[0], "metric": r[1], "scope": r[2], "method": r[3],
             "start_date": r[4], "end_date": r[5], "run_id": r[6],
-            "numerator": r[7], "denominator": r[8], "evidence": r[9],
+            "numerator": r[7], "denominator": r[8], "evidence": sanitize_evidence_ref(r[9]),
         })
         for r in receipts
     ]
@@ -232,18 +306,35 @@ def reconcile_snapshot_with_pod(
     pod_overview = _overview_from_rows(pod_rows, all_domains, membership)
     weekly_match = snap_overview["weekly_search"] == pod_overview["weekly_search"]
 
-    # Check immutable evidence handles for every receipt-referenced source blob
-    referenced_digests = {
-        rec[9].split("sha256:", 1)[1]
-        for rec in receipts
-        if isinstance(rec[9], str) and rec[9].startswith("sha256:") and rec[9].split("sha256:", 1)[1] in sources
-    }
-    unreferenced_sources = len(set(sources) - referenced_digests)
+    # Verify every receipt-referenced source blob: pod metadata, tenant/resource ownership, byteSize & SHA-256
+    referenced_by_domain: dict[str, set[str]] = {}
+    for rec in receipts:
+        if isinstance(rec[9], str) and rec[9].startswith("sha256:"):
+            dig = rec[9].split("sha256:", 1)[1]
+            if dig in sources:
+                referenced_by_domain.setdefault(dig, set()).add(rec[0])
+
+    unreferenced_sources = len(set(sources) - set(referenced_by_domain))
     verified_evidence_handles = 0
     missing_evidence_handles = 0
-    for digest in sorted(referenced_digests):
-        ev_meta = client.query_evidence_metadata(f"ev_{digest[:32]}")
-        if ev_meta is not None and ev_meta.get("sha256") == digest:
+    for digest, ref_domains in sorted(referenced_by_domain.items()):
+        blob, _ext, actual_sha = sources[digest]
+        if actual_sha != digest:
+            missing_evidence_handles += 1
+            continue
+        all_doms_ok = True
+        for dom in sorted(ref_domains):
+            mapping = client.config.resolve_resource(dom)
+            ev_meta = client.query_evidence_metadata(f"ev_{digest[:32]}", mapping.tenant_id, _verify=False)
+            if (
+                ev_meta is None
+                or ev_meta.get("sha256") != digest
+                or ev_meta.get("byteSize") != len(blob)
+                or ev_meta.get("tenantId") != mapping.tenant_id
+            ):
+                all_doms_ok = False
+                break
+        if all_doms_ok:
             verified_evidence_handles += 1
         else:
             missing_evidence_handles += 1
@@ -252,6 +343,7 @@ def reconcile_snapshot_with_pod(
         missing_in_pod == 0
         and extra_in_pod == 0
         and value_mismatches == 0
+        and evidence_link_mismatches == 0
         and duplicate_pod_identities == 0
         and len(corrupted_sources) == 0
         and missing_evidence_handles == 0
@@ -265,10 +357,11 @@ def reconcile_snapshot_with_pod(
         "missing_in_pod": missing_in_pod,
         "extra_in_pod": extra_in_pod,
         "value_mismatches": value_mismatches,
+        "evidence_link_mismatches": evidence_link_mismatches,
         "duplicate_pod_identities": duplicate_pod_identities,
         "weekly_search_match": weekly_match,
         "snapshot_sources": len(sources),
-        "referenced_sources": len(referenced_digests),
+        "referenced_sources": len(referenced_by_domain),
         "unreferenced_sources": unreferenced_sources,
         "corrupted_sources": len(corrupted_sources),
         "verified_evidence_handles": verified_evidence_handles,
@@ -279,36 +372,41 @@ def reconcile_snapshot_with_pod(
 
 def migrate_snapshot_to_pod(
     snapshot_path: Path,
+    manifest_path: Path,
     client: MeasurementPodClient,
     *,
     verify_replay: bool = True,
 ) -> dict[str, Any]:
-    """Migrate a read-only protected snapshot into the Measurement Pod and reconcile."""
-    snap = _snapshot_data(snapshot_path)
+    """Migrate a digest-bound read-only protected snapshot into the Measurement Pod and reconcile."""
+    snap = _snapshot_data(snapshot_path, manifest_path)
     receipts = snap["receipts"]
     sources = snap["sources"]
     declared = snap["declared_domains"]
 
     client.verify_version()
-    client.ensure_definitions(client.config.tenant_id)
+    for tid in client.config.all_tenants():
+        client.ensure_definitions(tid)
 
-    # Register all declared & measured site resources
     all_domains = declared | {r[0] for r in receipts}
     for domain in sorted(all_domains):
         client.ensure_resource(domain)
 
-    source_meta = {d: (sz, ext) for d, (sz, ext, _sha) in sources.items()}
-    first_pass = client.record_receipts(receipts, source_meta=source_meta, legacy_context="unknown") if receipts else {"inserted": 0, "duplicates": 0}
+    source_meta = {d: (len(blob), ext) for d, (blob, ext, _sha) in sources.items()}
+    first_pass = (
+        client.record_receipts(receipts, source_meta=source_meta, legacy_context="unknown", allow_multi_group=True)
+        if receipts else {"inserted": 0, "duplicates": 0}
+    )
 
     replay_pass = None
     if verify_replay and receipts:
-        # Prove idempotent replay on representative slice (first 25 receipts across runs)
         sample = receipts[:25]
-        replay_pass = client.record_receipts(sample, source_meta=source_meta, legacy_context="unknown")
+        replay_pass = client.record_receipts(
+            sample, source_meta=source_meta, legacy_context="unknown", allow_multi_group=True
+        )
         if replay_pass["inserted"] != 0:
             raise RuntimeError(f"Idempotent replay inserted unexpected rows: {replay_pass}")
 
-    reconciliation = reconcile_snapshot_with_pod(snapshot_path, client)
+    reconciliation = reconcile_snapshot_with_pod(snapshot_path, manifest_path, client)
     return {
         "first_pass": first_pass,
         "replay_check": replay_pass,
@@ -320,18 +418,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_snap = sub.add_parser("snapshot", help="Create mode-0600 Online Backup snapshot")
+    p_snap = sub.add_parser("snapshot", help="Create fresh mode-0600 Online Backup snapshot + manifest")
     p_snap.add_argument("--source", type=Path, required=True)
     p_snap.add_argument("--dest", type=Path, required=True)
-    p_snap.add_argument("--manifest", type=Path)
+    p_snap.add_argument("--manifest", type=Path, required=True)
 
     for name in ("migrate", "verify"):
         p = sub.add_parser(name)
         p.add_argument("--snapshot", type=Path, required=True)
+        p.add_argument("--manifest", type=Path, required=True)
         p.add_argument("--pod-url", default=os.environ.get("ORRERY_MEASUREMENT_POD_URL", ""))
         p.add_argument("--tenant-id", default=os.environ.get("ORRERY_MEASUREMENT_TENANT_ID", "orrery"))
+        p.add_argument("--resource-map", type=Path, help="Path to explicit domain->(tenantId,resourceId) JSON map")
         p.add_argument("--expected-version", default=PINNED_MEASUREMENT_API_VERSION)
-        p.add_argument("--batch-size", type=int, default=100)
+        p.add_argument("--batch-size", type=int, default=200)
+        p.add_argument("--allow-loopback-http", action="store_true")
         if name == "migrate":
             p.add_argument("--skip-replay-check", action="store_true")
 
@@ -342,19 +443,42 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     token = os.environ.get("ORRERY_MEASUREMENT_POD_TOKEN", "").strip()
+    if args.resource_map:
+        rmap = parse_resource_map(args.resource_map.read_text(encoding="utf-8"), default_tenant_id=args.tenant_id)
+    elif os.environ.get("ORRERY_MEASUREMENT_RESOURCE_MAP_FILE"):
+        rmap = parse_resource_map(
+            Path(os.environ["ORRERY_MEASUREMENT_RESOURCE_MAP_FILE"]).read_text(encoding="utf-8"),
+            default_tenant_id=args.tenant_id,
+        )
+    elif os.environ.get("ORRERY_MEASUREMENT_RESOURCE_MAP"):
+        rmap = parse_resource_map(os.environ["ORRERY_MEASUREMENT_RESOURCE_MAP"], default_tenant_id=args.tenant_id)
+    else:
+        # Derive explicit map from the admitted snapshot's declared & measured domains for --tenant-id
+        snap = _snapshot_data(args.snapshot, args.manifest)
+        rmap = build_explicit_resource_map(
+            snap["declared_domains"] | {r[0] for r in snap["receipts"]},
+            tenant_id=args.tenant_id,
+        )
+
     config = MeasurementPodConfig(
         base_url=args.pod_url,
         bearer_token=token,
+        resource_map=rmap,
         tenant_id=args.tenant_id,
         expected_api_version=args.expected_version,
         batch_size=args.batch_size,
+        allow_loopback_http=args.allow_loopback_http or (
+            os.environ.get("ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP", "").strip().lower() in {"1", "true", "yes"}
+        ),
     )
     client = MeasurementPodClient(config)
     if args.cmd == "migrate":
-        result = migrate_snapshot_to_pod(args.snapshot, client, verify_replay=not args.skip_replay_check)
+        result = migrate_snapshot_to_pod(
+            args.snapshot, args.manifest, client, verify_replay=not args.skip_replay_check
+        )
         print(json.dumps(result, indent=2))
         return 0 if result["reconciliation"]["reconciled"] else 1
-    result = reconcile_snapshot_with_pod(args.snapshot, client)
+    result = reconcile_snapshot_with_pod(args.snapshot, args.manifest, client)
     print(json.dumps(result, indent=2))
     return 0 if result["reconciled"] else 1
 
