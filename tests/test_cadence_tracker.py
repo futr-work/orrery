@@ -1,0 +1,69 @@
+import sys
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import cadence_tracker
+
+
+class CadenceTrackerTests(unittest.TestCase):
+    def test_portfolio_account_map_covers_full_active_portfolio(self):
+        self.assertEqual(len(cadence_tracker.PORTFOLIO_ACCOUNT_MAP), 52)
+        self.assertEqual(len(cadence_tracker.DEFAULT_TARGETS), 52)
+        self.assertEqual(cadence_tracker.PORTFOLIO_ACCOUNT_MAP["birthverse.com"]["chrome_slot"], "/u/2")
+        self.assertEqual(cadence_tracker.PORTFOLIO_ACCOUNT_MAP["quoteotter.com"]["chrome_slot"], "/u/4")
+        self.assertEqual(cadence_tracker.PORTFOLIO_ACCOUNT_MAP["caryemergencytreeremoval.com"]["cf_account"], "walter")
+        self.assertEqual(cadence_tracker.PORTFOLIO_ACCOUNT_MAP["yellowtack.com"]["cf_account"], "huw")
+
+    def test_deduplicate_gsc_properties_prefers_sc_domain(self):
+        entries = [
+            {"siteUrl": "https://birthverse.com/"},
+            {"siteUrl": "sc-domain:birthverse.com"},
+            {"siteUrl": "https://www.usefulspaces.net/"},
+        ]
+        deduped = cadence_tracker.deduplicate_gsc_properties(entries)
+        self.assertEqual(deduped["birthverse.com"], "sc-domain:birthverse.com")
+        self.assertEqual(deduped["usefulspaces.net"], "https://www.usefulspaces.net/")
+
+    def test_compute_gsc_windows_accounts_for_lag(self):
+        prev_w, curr_w = cadence_tracker.compute_gsc_windows(date(2026, 11, 23))
+        self.assertEqual(curr_w, ("2026-11-15", "2026-11-21"))
+        self.assertEqual(prev_w, ("2026-11-08", "2026-11-14"))
+
+    def test_schema_migration_and_scorecard_rendering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cadence.sqlite"
+            conn = cadence_tracker.connect(db_path)
+            cadence_tracker.record_snapshot(
+                conn,
+                "birthverse.com",
+                "gsc-weekly",
+                {
+                    "sitemap_urls": 439,
+                    "gsc_found_pages": 328,
+                    "gsc_prev_found_pages": 329,
+                    "gsc_top10_pages": 322,
+                    "gsc_prev_top10_pages": 319,
+                    "gsc_top20_pages": 328,
+                    "gsc_prev_top20_pages": 326,
+                    "gsc_clicks_7d": 833,
+                    "gsc_prev_clicks_7d": 719,
+                    "gsc_impressions_7d": 65265,
+                    "gsc_window_start": "2026-11-15",
+                    "gsc_window_end": "2026-11-21",
+                },
+            )
+            conn.close()
+            rows = cadence_tracker.load_latest_gsc_rows(db_path)
+            self.assertEqual(len(rows), 1)
+            report = cadence_tracker.format_weekly_scorecard(rows)
+            self.assertIn("Google now finds 328 of 439 pages", report)
+            self.assertIn("| birthverse.com | 329 -> 328 of 439 | 322 | 328 | 833 (prev 719) |", report)
+            self.assertIn("Visits from Google went from 719 to 833.", report)
+            self.assertIn("1/52 active sites connected.", report)
+
+
+if __name__ == "__main__":
+    unittest.main()
