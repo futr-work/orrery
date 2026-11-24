@@ -1,8 +1,17 @@
 """Immutable, evidence-backed SEO, AEO and conversion observations."""
-import math
-import re
 from contextlib import closing
 from datetime import date, timedelta
+import math
+import os
+import re
+
+from measurement_pod import (
+    MeasurementPodClient,
+    MeasurementPodConfig,
+    MeasurementUnavailableError,
+    MeasurementWritesFrozenError,
+    PINNED_MEASUREMENT_API_VERSION,
+)
 
 METRIC_UNITS = {
     "gsc_clicks": "count", "gsc_impressions": "count", "gsc_ctr": "fraction",
@@ -87,6 +96,12 @@ def _previous(latest, observations):
     duration = date.fromisoformat(latest["end_date"]) - start
     snapshot = latest["metric"].startswith("aeo_") or latest["metric"] == "gsc_indexed"
     for observation in observations:
+        if (latest.get("definition_version") and observation.get("definition_version")
+                and latest["definition_version"] != observation["definition_version"]):
+            continue
+        if (latest.get("source") and observation.get("source")
+                and latest["source"] != observation["source"]):
+            continue
         end = date.fromisoformat(observation["end_date"])
         gap = (start - end).days
         if gap < 1 or (not snapshot and gap != 1):
@@ -97,8 +112,15 @@ def _previous(latest, observations):
 
 
 class MeasurementService:
-    def __init__(self, store):
+    def __init__(self, store, *, authority="local", pod_client=None, freeze_writes=False):
+        if authority not in ("local", "pod"):
+            raise ValueError("authority must be 'local' or 'pod'")
+        if authority == "pod" and pod_client is None:
+            raise ValueError("pod authority requires a configured MeasurementPodClient")
         self.store = store
+        self.authority = authority
+        self.pod_client = pod_client
+        self.freeze_writes = bool(freeze_writes)
         self.max_db_bytes = None
         with closing(store._connect()) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS measurement_portfolio (inventory TEXT, domain TEXT, role TEXT, digest TEXT, PRIMARY KEY(inventory,domain))")
@@ -113,18 +135,76 @@ class MeasurementService:
                 )
             """)
 
+    @classmethod
+    def from_env(cls, store, env=None):
+        source = os.environ if env is None else env
+        authority = source.get("ORRERY_MEASUREMENT_AUTHORITY", "local").strip().lower() or "local"
+        freeze = source.get("ORRERY_MEASUREMENT_FREEZE_WRITES", "").strip().lower() in {"1", "true", "yes"}
+        if authority == "local":
+            return cls(store, authority="local", freeze_writes=freeze)
+        if authority == "pod":
+            config = MeasurementPodConfig.from_env(source)
+            return cls(store, authority="pod", pod_client=MeasurementPodClient(config), freeze_writes=freeze)
+        raise ValueError(f"Unsupported ORRERY_MEASUREMENT_AUTHORITY: {authority!r}")
+
+    def status_summary(self):
+        return {
+            "authority": self.authority,
+            "writes_frozen": self.freeze_writes,
+            "api_version": self.pod_client.api_version if self.pod_client is not None else PINNED_MEASUREMENT_API_VERSION,
+            "tenant_id": self.pod_client.config.tenant_id if self.pod_client is not None else None,
+        }
+
     def source(self, digest):
         with closing(self.store._connect()) as conn:
             row = conn.execute("SELECT content, extension FROM measurement_sources WHERE digest=?", (digest,)).fetchone()
         return tuple(row) if row else None
 
+    def _check_source_capacity(self, source):
+        if self.max_db_bytes is None or source is None:
+            return
+        digest, body, _ext = source
+        with closing(self.store._connect()) as conn:
+            existing = conn.execute("SELECT 1 FROM measurement_sources WHERE digest=?", (digest,)).fetchone()
+            if existing:
+                return
+            size = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
+            if size + len(body) >= self.max_db_bytes:
+                raise ValueError("Measurement import would exceed the hosted checkpoint capacity")
+
+    def _store_source(self, source):
+        if source is None:
+            return
+        with closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT OR IGNORE INTO measurement_sources VALUES (?, ?, ?)", source)
+            if self.max_db_bytes is not None:
+                size = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
+                if size >= self.max_db_bytes:
+                    raise ValueError("Measurement import would exceed the hosted checkpoint capacity")
+
     def record(self, payload):
         return self.record_many([payload])
 
     def record_many(self, payloads, *, max_rows=1000, source=None):
+        if self.freeze_writes:
+            raise MeasurementWritesFrozenError("Measurement writes are frozen for cutover maintenance")
         if not isinstance(payloads, list) or not 1 <= len(payloads) <= max_rows:
             raise ValueError(f"a batch must contain 1 to {max_rows} receipts")
         receipts = [_validate(payload) for payload in payloads]
+
+        if self.authority == "pod":
+            self._check_source_capacity(source)
+            source_meta = None
+            if source is not None:
+                digest, body, ext = source
+                source_meta = {digest: (len(body), ext)}
+            result = self.pod_client.record_receipts(receipts, source_meta=source_meta)
+            # Raw bytes remain in Orrery's protected store (one raw blob authority);
+            # observations are never dual-written to local measurement_receipts.
+            self._store_source(source)
+            return result
+
         inserted = 0
         with closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -155,13 +235,24 @@ class MeasurementService:
                 if not row[0].lower().endswith(".example"))
             membership = {row["domain"]: dict(row) for row in conn.execute("SELECT * FROM measurement_portfolio")}
             domains.update(membership)
-            rows = conn.execute("SELECT * FROM measurement_receipts "
-                                "ORDER BY end_date DESC, start_date DESC, rowid DESC").fetchall()
+            if self.authority == "local":
+                local_rows = conn.execute("SELECT * FROM measurement_receipts "
+                                          "ORDER BY end_date DESC, start_date DESC, rowid DESC").fetchall()
+            else:
+                local_rows = None
+
+        coverage_by_domain = {}
+        if self.authority == "pod":
+            rows, coverage_by_domain, domains = self.pod_client.read_observations(domains)
+        else:
+            rows = [_observation(row) for row in local_rows]
+
         by_domain = {domain: {} for domain in domains}
-        for row in rows:
-            by_series = by_domain.setdefault(row["domain"], {})
-            key = (row["metric"], row["scope"], row["method"])
-            by_series.setdefault(key, []).append(_observation(row))
+        for obs in rows:
+            by_series = by_domain.setdefault(obs["domain"], {})
+            key = (obs["metric"], obs["scope"], obs["method"])
+            by_series.setdefault(key, []).append(obs)
+
         properties = []
         for domain, series in sorted(by_domain.items()):
             summaries = []
@@ -170,15 +261,40 @@ class MeasurementService:
                 prior = _previous(latest, observations[1:])
                 previous = prior["value"] if prior else None
                 value = latest["value"]
+                compatible = bool(latest.get("comparable", True))
+                incompat_reason = latest.get("incompatibility_reason")
+                if not compatible:
+                    previous = None
+                    prior = None
+                    delta = None
+                else:
+                    delta = value - previous if value is not None and previous is not None else None
                 summaries.append({**latest, "previous": previous,
                                   "previous_window": prior["window"] if prior else None,
                                   "previous_denominator": prior["denominator"] if prior else None,
                                   "previous_evidence": prior["evidence"] if prior else None,
-                                  "delta": value - previous if value is not None and previous is not None else None,
+                                  "delta": delta,
+                                  "comparable": compatible,
+                                  "incompatibility_reason": incompat_reason,
                                   "history": observations})
             missing = sorted(set(METRIC_UNITS) - {key[0] for key in series})
-            properties.append({"domain": domain, "inventory": membership.get(domain), "series": summaries, "missing_metrics": missing})
-        return {"properties": properties, "weekly_search": _weekly_search(properties)}
+            prop_entry = {
+                "domain": domain,
+                "inventory": membership.get(domain),
+                "series": summaries,
+                "missing_metrics": missing,
+            }
+            if self.authority == "pod":
+                rid = self.pod_client.config.resolve_resource(domain).resource_id
+                prop_entry["coverage"] = coverage_by_domain.get(rid, [])
+            properties.append(prop_entry)
+
+        result = {"properties": properties, "weekly_search": _weekly_search(properties)}
+        if self.authority == "pod":
+            result["authority"] = "pod"
+            result["api_version"] = self.pod_client.api_version
+            result["tenant_id"] = self.pod_client.config.tenant_id
+        return result
 
 
 def _weekly_search(properties):

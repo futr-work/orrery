@@ -29,7 +29,7 @@ from nvidia import NVIDIA_MODEL_NAME, NvidiaChatProvider
 from swarm import MissionRunner, iso_now, new_id
 from sitescan import SiteScanner, compare_scans, normalize_scan_url, normalize_scan_limits
 from growth import GrowthService
-from measurement import MeasurementService
+from measurement import MeasurementService, MeasurementUnavailableError
 from discovery import DiscoveryService
 from worker_integration import WorkerIntegrationService
 
@@ -883,7 +883,7 @@ class OrreryHTTPServer(ThreadingHTTPServer):
         self.config = config
         self.scan_runner = scan_runner or SiteScanManager(store)
         self.growth = GrowthService(store, getattr(runner, "nvidia", None))
-        self.measurement = MeasurementService(store)
+        self.measurement = MeasurementService.from_env(store)
         self.discovery = DiscoveryService(store)
         self.workers = WorkerIntegrationService(store, self.growth)
         self.csrf_token = secrets.token_urlsafe(32)
@@ -999,6 +999,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json_error(400, str(exc))
         except KeyError as exc:
             self.json_error(404, str(exc).strip("'") or "not found")
+        except MeasurementUnavailableError as exc:
+            self.json_response({"error": str(exc), "status": "unavailable"}, 503)
         except (TimeoutError, socket.timeout):
             self.json_error(408, "request timed out")
         except Exception:
@@ -1095,6 +1097,9 @@ class Handler(BaseHTTPRequestHandler):
                         "nvidia_configured": self.server.config.nvidia_configured(),
                         "nvidia_available": self.server.config.nvidia_configured(),
                         "nvidia_model": NVIDIA_MODEL_NAME,
+                        "measurement_authority": self.server.measurement.authority,
+                        "measurement_api_version": self.server.measurement.status_summary()["api_version"],
+                        "measurement_writes_frozen": self.server.measurement.freeze_writes,
                     },
                 }
             )
