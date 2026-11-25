@@ -253,6 +253,8 @@ class ResourceMapping:
             raise ValueError(f"unsupported resource_type: {self.resource_type}")
         if not self.source_resource_id.strip():
             object.__setattr__(self, "source_resource_id", f"orrery:{self.resource_type}:{self.resource_id}")
+        if not isinstance(self.raw_evidence_allowed, bool):
+            raise ValueError("raw_evidence_allowed must be a boolean")
 
 
 def parse_resource_map(raw: str | dict[str, Any], *, default_tenant_id: str) -> dict[str, ResourceMapping]:
@@ -280,13 +282,18 @@ def parse_resource_map(raw: str | dict[str, Any], *, default_tenant_id: str) -> 
         if target in seen_targets:
             raise ValueError(f"Duplicate (tenantId, resourceId) mapping target: {target}")
         seen_targets.add(target)
+        raw_allowed = entry.get("rawEvidenceAllowed", False)
+        if not isinstance(raw_allowed, bool):
+            raise ValueError(
+                f"ORRERY_MEASUREMENT_RESOURCE_MAP entry for '{key}' must set boolean rawEvidenceAllowed"
+            )
         out[key] = ResourceMapping(
             tenant_id=tid,
             resource_id=rid,
             resource_type=str(entry.get("resourceType") or "site").strip(),
             source_resource_id=str(entry.get("sourceResourceId") or f"orrery:site:{rid}").strip(),
             display_name=str(entry.get("displayName") or key).strip(),
-            raw_evidence_allowed=bool(entry.get("rawEvidenceAllowed", False)),
+            raw_evidence_allowed=raw_allowed,
         )
     return out
 
@@ -448,7 +455,8 @@ def evidence_id_for_ref(evidence_ref: str, *, tenant_id: str, resource_id: str) 
         digest = match.group(1)
     else:
         digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
-    scoped = hashlib.sha256(f"{tenant_id}|{resource_id}|{digest}".encode("utf-8")).hexdigest()[:32]
+    scoped_payload = json.dumps([tenant_id, resource_id, digest], separators=(",", ":"), ensure_ascii=True)
+    scoped = hashlib.sha256(scoped_payload.encode("utf-8")).hexdigest()[:32]
     return f"ev_{scoped}", digest
 
 
@@ -815,10 +823,11 @@ class MeasurementPodClient:
         groups: dict[tuple[str, str, str], list[tuple[Any, ...]]],
         *,
         source_meta: dict[str, tuple[int, str]] | None = None,
+        legacy_context: str = "unknown",
     ) -> None:
-        """Exhaustively check evidence metadata, run envelopes, and observations BEFORE writing."""
+        """Exhaustively check evidence metadata and exact canonical observation payloads BEFORE writing."""
         # 1. Check evidence handle metadata conflicts across every group
-        for (domain, source_name, evidence_ref), items in groups.items():
+        for (domain, _source_name, evidence_ref), _items in groups.items():
             mapping = self.config.resolve_resource(domain)
             digest_match = _SHA256_PREFIX_RE.fullmatch(evidence_ref.strip())
             byte_size, ext = (0, None)
@@ -845,7 +854,7 @@ class MeasurementPodClient:
                         "conflicting replay: the measurement pod already recorded different evidence metadata"
                     )
 
-        # 2. Check existing observations across every target (domain, metric)
+        # 2. Check existing observations across every target (domain, metric) using exact canonical equality
         by_dm: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
         for items in groups.values():
             for rec in items:
@@ -873,24 +882,30 @@ class MeasurementPodClient:
                 pt = existing_map.get(ident)
                 if pt is None:
                     continue
-                dims = pt.get("dimensions") or {}
-                exp_num, exp_den, exp_ev = rec[7], rec[8], sanitize_evidence_ref(rec[9])
-                exp_ev_id, _ = evidence_id_for_ref(rec[9], tenant_id=mapping.tenant_id, resource_id=mapping.resource_id)
-                act_num = pt.get("numerator") if pt.get("numerator") is not None else pt.get("valueNum")
-                act_den = pt.get("denominator")
-                act_ev = sanitize_evidence_ref(str(dims.get("evidence_ref") or ""))
-                same_num = (
-                    exp_num == act_num
-                    if isinstance(exp_num, int) and isinstance(act_num, int)
-                    else math.isclose(float(exp_num), float(act_num), rel_tol=1e-9, abs_tol=1e-9)
+                proposed = receipt_to_observation(rec, legacy_context=legacy_context)
+                exp_ev_id, _ = evidence_id_for_ref(
+                    rec[9],
+                    tenant_id=mapping.tenant_id,
+                    resource_id=mapping.resource_id,
                 )
-                if not (
-                    same_num
-                    and exp_den == act_den
-                    and exp_ev == act_ev
+                # Exact equality matching the pod's canonical payload digest (no float tolerance!)
+                exact_match = (
+                    pt.get("source") == infer_source_name(metric)
                     and pt.get("evidenceId") == exp_ev_id
-                    and pt.get("source") == infer_source_name(metric)
-                ):
+                    and pt.get("definitionVersion") == proposed["definitionVersion"]
+                    and pt.get("windowTz") == proposed["windowTz"]
+                    and pt.get("grain") == proposed["grain"]
+                    and pt.get("valueNum") == proposed.get("valueNum")
+                    and pt.get("valueText") == proposed.get("valueText")
+                    and pt.get("numerator") == proposed.get("numerator")
+                    and pt.get("denominator") == proposed.get("denominator")
+                    and (pt.get("dimensions") or {}) == proposed["dimensions"]
+                    and (pt.get("exclusions") or None) == (proposed.get("exclusions") or None)
+                    and pt.get("interpretationVersion") == proposed["interpretationVersion"]
+                    and pt.get("sourceRevision", 1) == proposed.get("sourceRevision", 1)
+                    and pt.get("sourceAsOf") == proposed["sourceAsOf"]
+                )
+                if not exact_match:
                     raise ValueError(
                         "conflicting replay: the measurement pod already recorded different evidence or values"
                     )
@@ -941,128 +956,140 @@ class MeasurementPodClient:
         # Exhaustive preflight conflict check for multi-group or multi-chunk operations BEFORE any write.
         needs_preflight = len(groups) > 1 or any(len(v) > self.config.batch_size for v in groups.values())
         if needs_preflight:
-            self._preflight_conflict_check(groups, source_meta=source_meta)
+            self._preflight_conflict_check(groups, source_meta=source_meta, legacy_context=legacy_context)
 
         total_inserted = 0
         total_duplicates = 0
-        chunks_submitted = 0
+        ingest_attempted = False
 
-        for (domain, source_name, evidence_ref), items in groups.items():
-            mapping = self.ensure_resource(domain)
-            self.ensure_definitions(mapping.tenant_id)
+        try:
+            for (domain, source_name, evidence_ref), items in groups.items():
+                mapping = self.ensure_resource(domain)
+                self.ensure_definitions(mapping.tenant_id)
 
-            min_start = min(r[4] for r in items)
-            max_end = max(r[5] for r in items)
-            distinct_rids = sorted({r[6] for r in items})
-            run_label = distinct_rids[0] if len(distinct_rids) == 1 else (
-                "batch-" + hashlib.sha256("|".join(distinct_rids).encode("utf-8")).hexdigest()[:24]
-            )
-            pod_rid, run_idem = _pod_run_identity(
-                tenant_id=mapping.tenant_id,
-                resource_id=mapping.resource_id,
-                source_name=source_name,
-                run_label=run_label,
-                window_start=min_start,
-                window_end=max_end,
-            )
+                min_start = min(r[4] for r in items)
+                max_end = max(r[5] for r in items)
+                distinct_rids = sorted({r[6] for r in items})
+                run_label = distinct_rids[0] if len(distinct_rids) == 1 else (
+                    "batch-" + hashlib.sha256("|".join(distinct_rids).encode("utf-8")).hexdigest()[:24]
+                )
+                pod_rid, run_idem = _pod_run_identity(
+                    tenant_id=mapping.tenant_id,
+                    resource_id=mapping.resource_id,
+                    source_name=source_name,
+                    run_label=run_label,
+                    window_start=min_start,
+                    window_end=max_end,
+                )
 
-            run_status, _ = self._request_json(
-                "POST",
-                "/api/measurement/runs",
-                payload={
-                    "runId": pod_rid,
-                    "tenantId": mapping.tenant_id,
-                    "resourceId": mapping.resource_id,
-                    "source": source_name,
-                    "sourceResourceId": mapping.source_resource_id,
-                    "idempotencyKey": run_idem,
-                    "windowStart": min_start,
-                    "windowEnd": max_end,
-                    "status": "running",
-                },
-            )
-            if run_status not in (200, 201):
-                raise MeasurementUnavailableError(f"Failed to create run {pod_rid} (HTTP {run_status})")
+                run_status, _ = self._request_json(
+                    "POST",
+                    "/api/measurement/runs",
+                    payload={
+                        "runId": pod_rid,
+                        "tenantId": mapping.tenant_id,
+                        "resourceId": mapping.resource_id,
+                        "source": source_name,
+                        "sourceResourceId": mapping.source_resource_id,
+                        "idempotencyKey": run_idem,
+                        "windowStart": min_start,
+                        "windowEnd": max_end,
+                        "status": "running",
+                    },
+                )
+                if run_status not in (200, 201):
+                    raise MeasurementUnavailableError(f"Failed to create run {pod_rid} (HTTP {run_status})")
 
-            digest_match = _SHA256_PREFIX_RE.fullmatch(evidence_ref.strip())
-            byte_size, ext = (0, None)
-            if digest_match and source_meta and digest_match.group(1) in source_meta:
-                byte_size, ext = source_meta[digest_match.group(1)]
+                digest_match = _SHA256_PREFIX_RE.fullmatch(evidence_ref.strip())
+                byte_size, ext = (0, None)
+                if digest_match and source_meta and digest_match.group(1) in source_meta:
+                    byte_size, ext = source_meta[digest_match.group(1)]
 
-            ev_base = _evidence_handle(
-                evidence_ref,
-                tenant_id=mapping.tenant_id,
-                resource_id=mapping.resource_id,
-                byte_size=byte_size,
-                extension=ext,
-            )
-            ev_payload = {
-                **ev_base,
-                "collectedAt": f"{max_end}T00:00:00Z",
-                "sourceAsOf": f"{max_end}T00:00:00Z",
-            }
+                ev_base = _evidence_handle(
+                    evidence_ref,
+                    tenant_id=mapping.tenant_id,
+                    resource_id=mapping.resource_id,
+                    byte_size=byte_size,
+                    extension=ext,
+                )
+                ev_payload = {
+                    **ev_base,
+                    "collectedAt": f"{max_end}T00:00:00Z",
+                    "sourceAsOf": f"{max_end}T00:00:00Z",
+                }
 
-            observations = [
-                receipt_to_observation(r, legacy_context=legacy_context)
-                for r in items
-            ]
+                observations = [
+                    receipt_to_observation(r, legacy_context=legacy_context)
+                    for r in items
+                ]
 
-            batch_size = self.config.batch_size
-            num_chunks = (len(observations) + batch_size - 1) // batch_size
-            for chunk_idx in range(num_chunks):
-                chunk = observations[chunk_idx * batch_size : (chunk_idx + 1) * batch_size]
-                is_last = chunk_idx == num_chunks - 1
-                cov_status = _coverage_status_for_items(observations, is_last=is_last)
-                chunks_submitted += 1
-                try:
-                    status, body = self._request_json(
-                        "POST",
-                        "/api/measurement/ingest",
-                        payload={
-                            "tenantId": mapping.tenant_id,
-                            "resourceId": mapping.resource_id,
-                            "source": source_name,
-                            "runId": pod_rid,
-                            "windowStart": min_start,
-                            "windowEnd": max_end,
-                            "cursor": f"chunk-{chunk_idx + 1}-of-{num_chunks}",
-                            "runStatus": "succeeded" if is_last else "partial",
-                            "evidence": ev_payload,
-                            "observations": chunk,
-                            "coverage": {
-                                "status": cov_status,
-                                "reconciliationStatus": "matched",
-                                "freshnessAt": f"{max_end}T00:00:00Z",
-                            },
-                        },
-                    )
-                except ValueError as exc:
-                    if chunks_submitted > 1:
-                        exc._orrery_partial_publish = True  # type: ignore[attr-defined]
-                        try:
-                            self._request_json(
-                                "POST",
-                                f"/api/measurement/runs/{urllib.parse.quote(pod_rid, safe='')}/attempts",
-                                payload={
-                                    "tenantId": mapping.tenant_id,
-                                    "status": "failed",
-                                    "cursor": f"chunk-{chunk_idx + 1}-of-{num_chunks}",
-                                    "errorClass": "conflict_abort",
+                batch_size = self.config.batch_size
+                num_chunks = (len(observations) + batch_size - 1) // batch_size
+                for chunk_idx in range(num_chunks):
+                    chunk = observations[chunk_idx * batch_size : (chunk_idx + 1) * batch_size]
+                    is_last = chunk_idx == num_chunks - 1
+                    cov_status = _coverage_status_for_items(observations, is_last=is_last)
+                    prior_ingest_attempted = ingest_attempted
+                    ingest_attempted = True
+                    try:
+                        status, body = self._request_json(
+                            "POST",
+                            "/api/measurement/ingest",
+                            payload={
+                                "tenantId": mapping.tenant_id,
+                                "resourceId": mapping.resource_id,
+                                "source": source_name,
+                                "runId": pod_rid,
+                                "windowStart": min_start,
+                                "windowEnd": max_end,
+                                "cursor": f"chunk-{chunk_idx + 1}-of-{num_chunks}",
+                                "runStatus": "succeeded" if is_last else "partial",
+                                "evidence": ev_payload,
+                                "observations": chunk,
+                                "coverage": {
+                                    "status": cov_status,
+                                    "reconciliationStatus": "matched",
+                                    "freshnessAt": f"{max_end}T00:00:00Z",
                                 },
-                            )
-                        except Exception:
-                            pass
-                    raise
-                except MeasurementUnavailableError as exc:
-                    # Transport/timeout/5xx during ingest is ambiguous: pod may have committed!
-                    exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
-                    raise
-                if status != 200 or not isinstance(body, dict):
-                    err = MeasurementUnavailableError(f"Ingest failed with HTTP {status}")
-                    err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
-                    raise err
-                total_inserted += int(body.get("inserted", 0))
-                total_duplicates += int(body.get("replayedNoop", 0))
+                            },
+                        )
+                    except ValueError as exc:
+                        if prior_ingest_attempted:
+                            exc._orrery_partial_publish = True  # type: ignore[attr-defined]
+                            try:
+                                self._request_json(
+                                    "POST",
+                                    f"/api/measurement/runs/{urllib.parse.quote(pod_rid, safe='')}/attempts",
+                                    payload={
+                                        "tenantId": mapping.tenant_id,
+                                        "status": "failed",
+                                        "cursor": f"chunk-{chunk_idx + 1}-of-{num_chunks}",
+                                        "errorClass": "conflict_abort",
+                                    },
+                                )
+                            except Exception:
+                                pass
+                        raise
+                    except MeasurementUnavailableError as exc:
+                        exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+                        raise
+                    if status != 200 or not isinstance(body, dict):
+                        err = MeasurementUnavailableError(f"Ingest failed with HTTP {status}")
+                        err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+                        raise err
+                    total_inserted += int(body.get("inserted", 0))
+                    total_duplicates += int(body.get("replayedNoop", 0))
+        except Exception as exc:
+            # Once ANY ingest call has been attempted in this operation, preserve staged local
+            # evidence bytes regardless of which subsequent group/run/resource step fails!
+            if ingest_attempted and not isinstance(exc, ValueError):
+                exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+            elif ingest_attempted and not getattr(exc, "_orrery_partial_publish", False):
+                # For a single-call atomic 409/400 on the very first ingest call, the pod rolled back atomically.
+                # Only mark partial when an earlier ingest already succeeded (total_inserted > 0 or total_duplicates > 0).
+                if total_inserted > 0 or total_duplicates > 0:
+                    exc._orrery_partial_publish = True  # type: ignore[attr-defined]
+            raise
 
         return {"inserted": total_inserted, "duplicates": total_duplicates}
 

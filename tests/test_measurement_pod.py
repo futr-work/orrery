@@ -32,6 +32,7 @@ from measurement_pod import (
     ResourceMapping,
     build_explicit_resource_map,
     evidence_id_for_ref,
+    parse_resource_map,
     sanitize_evidence_ref,
 )
 from orrery import MissionStore
@@ -61,8 +62,11 @@ class _FakeMeasurementPodState:
         self.role = role
         self.force_500 = False
         self.fail_on_ingest_call: int | None = None
+        self.fail_on_run_call: int | None = None
+        self.fail_run_status: int = 500
         self.commit_then_drop_response = False
         self.ingest_call_count = 0
+        self.run_call_count = 0
         self.force_oversized = False
         self.redirect_to: str | None = None
         self.resources: dict[tuple[str, str], dict] = {}
@@ -211,6 +215,10 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                     self._send(201, payload)
                     return
                 if path == "/api/measurement/runs":
+                    state.run_call_count += 1
+                    if state.fail_on_run_call is not None and state.run_call_count == state.fail_on_run_call:
+                        self._send(state.fail_run_status, {"error": "simulated run setup failure"})
+                        return
                     idem_key = (tenant_id, payload["idempotencyKey"])
                     if idem_key in state.runs_by_idem:
                         self._send(200, {**state.runs_by_idem[idem_key], "existing": True})
@@ -751,6 +759,151 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def test_partial_publish_preserves_staged_source_when_second_group_run_fails(self):
+        # Group 1 (gsc_clicks -> gsc_export) commits, then group 2 (aeo_citation -> aeo_audit)
+        # fails during POST /api/measurement/runs (both 500 transport and 400 ValueError cases).
+        for status_code, expected_exc, label in (
+            (500, MeasurementUnavailableError, "run-500"),
+            (400, ValueError, "run-400"),
+        ):
+            with self.subTest(label=label):
+                case_dir = self.data_dir / f"partial-{label}"
+                case_dir.mkdir()
+                svc = MeasurementService(MissionStore(case_dir), authority="pod", pod_client=self.pod_client)
+                raw_bytes = f"multi-group-evidence-{label}".encode("utf-8")
+                digest = hashlib.sha256(raw_bytes).hexdigest()
+                ev_ref = f"sha256:{digest}"
+                self.pod_state.observations.clear()
+                self.pod_state.evidence_by_id.clear()
+                self.pod_state.runs_by_id.clear()
+                self.pod_state.runs_by_idem.clear()
+                self.pod_state.run_call_count = 0
+                self.pod_state.fail_on_run_call = 2
+                self.pod_state.fail_run_status = status_code
+                try:
+                    with self.assertRaises(expected_exc) as ctx:
+                        svc.record_many(
+                            [
+                                {
+                                    "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property",
+                                    "method": "gsc:web", "start_date": "2026-11-01", "end_date": "2026-11-07",
+                                    "run_id": f"mg-{label}", "numerator": 5, "evidence": ev_ref,
+                                },
+                                {
+                                    "domain": "callfinix.com", "metric": "aeo_citation", "scope": "Q1",
+                                    "method": "model-a", "start_date": "2026-11-01", "end_date": "2026-11-01",
+                                    "run_id": f"mg-{label}", "numerator": 1, "denominator": 1, "evidence": ev_ref,
+                                },
+                            ],
+                            source=(digest, raw_bytes, "json"),
+                        )
+                finally:
+                    self.pod_state.fail_on_run_call = None
+                    self.pod_state.fail_run_status = 500
+
+                # Group 1 committed on pod, exception was flagged, and staged local bytes were NOT deleted
+                self.assertEqual(len(self.pod_state.observations), 1)
+                self.assertTrue(
+                    getattr(ctx.exception, "_orrery_ambiguous_publish", False)
+                    or getattr(ctx.exception, "_orrery_partial_publish", False)
+                )
+                with closing(svc.store._connect()) as conn:
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) FROM measurement_sources WHERE digest=?", (digest,)).fetchone()[0],
+                        1,
+                    )
+                    self.assertEqual(
+                        conn.execute(
+                            "SELECT committed FROM measurement_evidence_index WHERE digest=?", (digest,)
+                        ).fetchone()[0],
+                        0,
+                    )
+                # Read-repair serves the preserved local bytes because group 1's evidence handle exists on pod
+                self.assertEqual(svc.source(digest), (raw_bytes, "json"))
+
+    def test_preflight_exact_canonical_equality_rejects_near_float_before_first_chunk(self):
+        ev_ref = "sha256:" + "d" * 64
+        small_client = MeasurementPodClient(MeasurementPodConfig(
+            base_url=self.pod_url,
+            bearer_token="scoped-orrery-token",
+            raw_evidence_token="scoped-raw-evidence-token",
+            resource_map=self.resource_map,
+            tenant_id="orrery",
+            batch_size=1,
+            allow_loopback_http=True,
+        ))
+        # Seed existing gsc_position observation with exact numerator 10
+        small_client.record_receipts(
+            [("callfinix.com", "gsc_position", "Property", "gsc:web", "2026-11-01", "2026-11-07", "pos-1", 10, 5, ev_ref)],
+            allow_multi_group=True,
+        )
+        before_count = len(self.pod_state.observations)
+        # Chunk 1 is a brand-new observation; chunk 2 replays pos-1 with numerator 10.000000001 (within 1e-9!)
+        with self.assertRaisesRegex(ValueError, "conflicting replay"):
+            small_client.record_receipts(
+                [
+                    ("callfinix.com", "gsc_clicks", "Property", "gsc:web", "2026-11-01", "2026-11-07", "pos-new", 7, None, ev_ref),
+                    ("callfinix.com", "gsc_position", "Property", "gsc:web", "2026-11-01", "2026-11-07", "pos-1", 10.000000001, 5, ev_ref),
+                ],
+                allow_multi_group=True,
+            )
+        # Preflight MUST reject before chunk 1 commits -> 0 new observations in pod!
+        self.assertEqual(len(self.pod_state.observations), before_count)
+
+    def test_parse_resource_map_and_dataclass_reject_non_boolean_raw_evidence_allowed(self):
+        for bad_val in ("false", "true", 1, 0, None):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaisesRegex(ValueError, "boolean"):
+                    parse_resource_map(
+                        {"callfinix.com": {"tenantId": "orrery", "resourceId": "site:callfinix.com", "rawEvidenceAllowed": bad_val}},
+                        default_tenant_id="orrery",
+                    )
+                with self.assertRaisesRegex(ValueError, "boolean"):
+                    ResourceMapping(
+                        tenant_id="orrery",
+                        resource_id="site:callfinix.com",
+                        raw_evidence_allowed=bad_val,  # type: ignore[arg-type]
+                    )
+        # Valid booleans succeed
+        parsed = parse_resource_map(
+            {
+                "callfinix.com": {"tenantId": "orrery", "resourceId": "site:callfinix.com", "rawEvidenceAllowed": False},
+                "mediwells.com": {"tenantId": "orrery", "resourceId": "site:mediwells.com", "rawEvidenceAllowed": True},
+            },
+            default_tenant_id="orrery",
+        )
+        self.assertFalse(parsed["callfinix.com"].raw_evidence_allowed)
+        self.assertTrue(parsed["mediwells.com"].raw_evidence_allowed)
+
+    def test_evidence_id_for_ref_unambiguous_delimiter_encoding(self):
+        ev1, dig1 = evidence_id_for_ref("same-ref", tenant_id="a|b", resource_id="c")
+        ev2, dig2 = evidence_id_for_ref("same-ref", tenant_id="a", resource_id="b|c")
+        self.assertEqual(dig1, dig2)
+        self.assertNotEqual(ev1, ev2)
+        # Both ingest cleanly into the shared pod without colliding on ms_evidence.evidence_id
+        self.pod_state.allowed_tenants.update({"a|b", "a"})
+        delim_map = {
+            "first.example": ResourceMapping(tenant_id="a|b", resource_id="c"),
+            "second.example": ResourceMapping(tenant_id="a", resource_id="b|c"),
+        }
+        delim_client = MeasurementPodClient(MeasurementPodConfig(
+            base_url=self.pod_url,
+            bearer_token="scoped-orrery-token",
+            resource_map=delim_map,
+            tenant_id="a",
+            allow_loopback_http=True,
+        ))
+        res = delim_client.record_receipts(
+            [
+                ("first.example", "gsc_clicks", "Property", "gsc:web", "2026-11-01", "2026-11-07", "d1", 1, None, "same-ref"),
+                ("second.example", "gsc_clicks", "Property", "gsc:web", "2026-11-01", "2026-11-07", "d2", 2, None, "same-ref"),
+            ],
+            allow_multi_group=True,
+        )
+        self.assertEqual(res, {"inserted": 2, "duplicates": 0})
+        self.assertIn(ev1, self.pod_state.evidence_by_id)
+        self.assertIn(ev2, self.pod_state.evidence_by_id)
 
 
 if __name__ == "__main__":
