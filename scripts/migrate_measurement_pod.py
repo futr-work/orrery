@@ -269,9 +269,14 @@ def reconcile_snapshot_with_pod(
         exp_num, exp_den, exp_ev = exp_tail
         act_num, act_den, act_ev = act_row["numerator"], act_row["denominator"], act_row["evidence"]
         num_ok = (
-            exp_num == act_num
-            if isinstance(exp_num, int) and isinstance(act_num, int)
-            else math.isclose(float(exp_num), float(act_num), rel_tol=1e-9, abs_tol=1e-9)
+            not isinstance(exp_num, bool)
+            and not isinstance(act_num, bool)
+            and exp_num == act_num
+        )
+        den_ok = (
+            not isinstance(exp_den, bool)
+            and not isinstance(act_den, bool)
+            and exp_den == act_den
         )
         defn = ORRERY_METRIC_DEFINITIONS[metric]
         if defn["valueType"] == "integer":
@@ -283,7 +288,7 @@ def reconcile_snapshot_with_pod(
                 stored_ok = stored_ok and act_row.get("value") is None and act_row.get("value_status") == "unknown"
 
         expected_sanitized_ev = sanitize_evidence_ref(exp_ev)
-        if not (num_ok and exp_den == act_den and expected_sanitized_ev == act_ev and stored_ok):
+        if not (num_ok and den_ok and expected_sanitized_ev == act_ev and stored_ok):
             value_mismatches += 1
 
         expected_ev_id, _ = evidence_id_for_ref(

@@ -198,12 +198,25 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             tenant_id = str(payload.get("tenantId") or "")
-            rid = payload.get("resourceId")
-            code, err = state._auth_ok(self.headers.get("Authorization"), tenant_id, resource_id=rid)
-            if err:
-                self._send(code, {"error": err})
-                return
             path = urllib.parse.urlsplit(self.path).path
+            if path == "/api/measurement/ingest-atomic":
+                groups = payload.get("groups")
+                if not isinstance(groups, list) or not 1 <= len(groups) <= 100:
+                    self._send(400, {"error": "invalid groups"})
+                    return
+                for g in groups:
+                    code, err = state._auth_ok(
+                        self.headers.get("Authorization"), tenant_id, resource_id=g.get("resourceId")
+                    )
+                    if err:
+                        self._send(code, {"error": err})
+                        return
+            else:
+                rid = payload.get("resourceId")
+                code, err = state._auth_ok(self.headers.get("Authorization"), tenant_id, resource_id=rid)
+                if err:
+                    self._send(code, {"error": err})
+                    return
             with state._lock:
                 if path == "/api/measurement/resources":
                     state.resources[(tenant_id, payload["resourceId"])] = payload
@@ -234,6 +247,136 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                     return
                 if path.endswith("/attempts"):
                     self._send(201, {"attemptId": "att_1", **payload})
+                    return
+                if path == "/api/measurement/ingest-atomic":
+                    groups = payload["groups"]
+                    total_obs = sum(len(g.get("observations") or []) for g in groups)
+                    if total_obs > 1000:
+                        self._send(400, {"error": "exceeds atomic batch size"})
+                        return
+                    staged_ev: dict[str, dict] = {}
+                    staged_obs: list[tuple[tuple[str, str], dict]] = []
+                    staged_cov: list[tuple[tuple, dict]] = []
+                    staged_runs: dict[str, dict] = {}
+                    seen_batch_digests: dict[str, str] = {}
+                    replayed = 0
+                    for g in groups:
+                        g_rid = g["resourceId"]
+                        g_src = g["source"]
+                        g_run_id = g["runId"]
+                        ev = g["evidence"]
+                        existing_ev = staged_ev.get(ev["evidenceId"]) or state.evidence_by_id.get(ev["evidenceId"])
+                        if existing_ev is not None:
+                            if (
+                                existing_ev["tenantId"] != tenant_id
+                                or existing_ev["resourceId"] != g_rid
+                                or existing_ev["sha256"] != ev["sha256"]
+                                or existing_ev["uriPointer"] != ev["uriPointer"]
+                                or existing_ev["byteSize"] != ev["byteSize"]
+                            ):
+                                self._send(409, {"error": "UPSTREAM_EVIDENCE_COLLISION"})
+                                return
+                        else:
+                            staged_ev[ev["evidenceId"]] = {**ev, "tenantId": tenant_id, "resourceId": g_rid}
+                        if g_run_id not in state.runs_by_id and g_run_id not in staged_runs:
+                            staged_runs[g_run_id] = {
+                                "runId": g_run_id, "tenantId": tenant_id, "resourceId": g_rid,
+                                "source": g_src, "idempotencyKey": g.get("runIdempotencyKey") or g_run_id,
+                            }
+                        for o in g["observations"]:
+                            defn = state.definitions.get((tenant_id, o["metricId"], o["definitionVersion"]))
+                            if not defn:
+                                self._send(400, {"error": "UPSTREAM_SECRET_LEAK_400"})
+                                return
+                            digest = hashlib.sha256(
+                                json.dumps(
+                                    {
+                                        "source": g_src,
+                                        "metricId": o["metricId"],
+                                        "definitionVersion": o["definitionVersion"],
+                                        "windowStart": o["windowStart"],
+                                        "windowEnd": o["windowEnd"],
+                                        "dimensions": o["dimensions"],
+                                        "valueNum": o.get("valueNum"),
+                                        "valueText": o.get("valueText"),
+                                        "numerator": o.get("numerator"),
+                                        "denominator": o.get("denominator"),
+                                        "evidenceSha256": ev["sha256"],
+                                    },
+                                    sort_keys=True,
+                                ).encode("utf-8")
+                            ).hexdigest()
+                            ikey = (tenant_id, o["idempotencyKey"])
+                            prior_in_batch = seen_batch_digests.get(o["idempotencyKey"])
+                            if prior_in_batch is not None:
+                                if prior_in_batch != digest:
+                                    self._send(409, {"error": "UPSTREAM_SECRET_LEAK_409"})
+                                    return
+                                replayed += 1
+                                continue
+                            seen_batch_digests[o["idempotencyKey"]] = digest
+                            existing = state.observations.get(ikey)
+                            if existing is not None:
+                                if existing["_digest"] != digest:
+                                    self._send(409, {"error": "UPSTREAM_SECRET_LEAK_409"})
+                                    return
+                                replayed += 1
+                                continue
+                            staged_obs.append((ikey, {
+                                "obsId": f"obs_{len(state.observations) + len(staged_obs) + 1}",
+                                "tenantId": tenant_id,
+                                "resourceId": g_rid,
+                                "source": g_src,
+                                "runId": g_run_id,
+                                "evidenceId": ev["evidenceId"],
+                                "metricId": o["metricId"],
+                                "definitionVersion": o["definitionVersion"],
+                                "comparabilityKey": defn["comparabilityKey"],
+                                "windowStart": o["windowStart"],
+                                "windowEnd": o["windowEnd"],
+                                "windowTz": o["windowTz"],
+                                "grain": o["grain"],
+                                "dimensions": o["dimensions"],
+                                "valueNum": o.get("valueNum"),
+                                "valueText": o.get("valueText"),
+                                "numerator": o.get("numerator"),
+                                "denominator": o.get("denominator"),
+                                "exclusions": o.get("exclusions"),
+                                "interpretationVersion": o["interpretationVersion"],
+                                "sourceRevision": o.get("sourceRevision", 1),
+                                "sourceAsOf": o["sourceAsOf"],
+                                "_digest": digest,
+                            }))
+                        if g.get("coverage"):
+                            staged_cov.append((
+                                (tenant_id, g_rid, g_src, g["windowStart"], g["windowEnd"]),
+                                {
+                                    "tenantId": tenant_id, "resourceId": g_rid, "source": g_src,
+                                    "windowStart": g["windowStart"], "windowEnd": g["windowEnd"],
+                                    **g["coverage"],
+                                },
+                            ))
+                    # Atomic commit across ALL groups
+                    state.runs_by_id.update(staged_runs)
+                    for r in staged_runs.values():
+                        state.runs_by_idem[(tenant_id, r["idempotencyKey"])] = r
+                    state.evidence_by_id.update(staged_ev)
+                    for ikey, rec in staged_obs:
+                        state.observations[ikey] = rec
+                    for ckey, cval in staged_cov:
+                        state.coverage[ckey] = cval
+                    if staged_obs:
+                        state.events.append({
+                            "cursor": len(state.events) + 1,
+                            "tenantId": tenant_id,
+                            "resourceId": groups[0]["resourceId"],
+                            "eventType": "observation.recorded",
+                        })
+                    self._send(200, {
+                        "inserted": len(staged_obs),
+                        "replayedNoop": replayed,
+                        "groups": [{"runId": g["runId"], "evidenceId": g["evidence"]["evidenceId"]} for g in groups],
+                    })
                     return
                 if path == "/api/measurement/ingest":
                     state.ingest_call_count += 1
@@ -589,7 +732,7 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
             base_url=self.pod_url, bearer_token="scoped-orrery-token",
             raw_evidence_token="scoped-raw-evidence-token",
             resource_map=self.resource_map, tenant_id="orrery",
-            batch_size=10, allow_loopback_http=True,
+            batch_size=10, max_atomic_observations=0, allow_loopback_http=True,
         ))
         chunk_svc = MeasurementService(MissionStore(chunk_dir), authority="pod", pod_client=small_client)
         self.pod_state.observations.clear()
@@ -770,7 +913,16 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
             with self.subTest(label=label):
                 case_dir = self.data_dir / f"partial-{label}"
                 case_dir.mkdir()
-                svc = MeasurementService(MissionStore(case_dir), authority="pod", pod_client=self.pod_client)
+                chunked_client = MeasurementPodClient(MeasurementPodConfig(
+                    base_url=self.pod_url,
+                    bearer_token="scoped-orrery-token",
+                    raw_evidence_token="scoped-raw-evidence-token",
+                    resource_map=self.resource_map,
+                    tenant_id="orrery",
+                    max_atomic_observations=0,
+                    allow_loopback_http=True,
+                ))
+                svc = MeasurementService(MissionStore(case_dir), authority="pod", pod_client=chunked_client)
                 raw_bytes = f"multi-group-evidence-{label}".encode("utf-8")
                 digest = hashlib.sha256(raw_bytes).hexdigest()
                 ev_ref = f"sha256:{digest}"
@@ -831,6 +983,7 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
             resource_map=self.resource_map,
             tenant_id="orrery",
             batch_size=1,
+            max_atomic_observations=0,
             allow_loopback_http=True,
         ))
         # Seed existing gsc_position observation with exact numerator 10
@@ -904,6 +1057,131 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
         self.assertEqual(res, {"inserted": 2, "duplicates": 0})
         self.assertIn(ev1, self.pod_state.evidence_by_id)
         self.assertIn(ev2, self.pod_state.evidence_by_id)
+
+    def test_replay_and_append_receipt_referencing_already_imported_zip_evidence(self):
+        svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
+        zip_bytes = _sample_gsc_zip("callfinix.com")
+        digest = hashlib.sha256(zip_bytes).hexdigest()
+        import_receipt(svc, zip_bytes, "gsc", "callfinix.com", "https://callfinix.com/")
+
+        # Find an actual imported receipt from overview and replay it unchanged via record() (no source bytes)
+        ov = svc.overview()
+        cf = next(p for p in ov["properties"] if p["domain"] == "callfinix.com")
+        clicks = next(s for s in cf["series"] if s["metric"] == "gsc_clicks" and s["scope"] == "Property")
+        h0 = clicks["history"][0]
+        unchanged = {
+            "domain": "callfinix.com",
+            "metric": "gsc_clicks",
+            "scope": clicks["scope"],
+            "method": clicks["method"],
+            "start_date": h0["start_date"],
+            "end_date": h0["end_date"],
+            "run_id": h0["run_id"],
+            "numerator": h0["numerator"],
+            "evidence": h0["evidence"],
+        }
+        # 1. Replay via same store (local measurement_sources present) -> clean no-op
+        self.assertEqual(svc.record(unchanged), {"inserted": 0, "duplicates": 1})
+
+        # 2. Replay via fresh store WITHOUT local measurement_sources (pod metadata fallback) -> clean no-op
+        remote_dir = self.data_dir / "remote-only-replay"
+        remote_dir.mkdir()
+        remote_svc = MeasurementService(MissionStore(remote_dir), authority="pod", pod_client=self.pod_client)
+        self.assertEqual(remote_svc.record(unchanged), {"inserted": 0, "duplicates": 1})
+
+        # 3. Adding a new receipt referencing the same already-imported digest succeeds without evidence collision
+        self.assertEqual(
+            remote_svc.record({
+                "domain": "callfinix.com",
+                "metric": "gsc_indexed",
+                "scope": "https://callfinix.com/new-page",
+                "method": "url_inspection",
+                "start_date": "2026-11-15",
+                "end_date": "2026-11-15",
+                "run_id": "idx-same-zip",
+                "numerator": 1,
+                "denominator": 1,
+                "evidence": f"sha256:{digest}",
+            }),
+            {"inserted": 1, "duplicates": 0},
+        )
+
+    def test_interactive_mixed_source_and_501_to_1000_batches_commit_atomically(self):
+        svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
+        ev_a = "sha256:" + "1" * 64
+        ev_b = "sha256:" + "2" * 64
+
+        # 1. Mixed source families & evidence handles without raw source bytes -> commits atomically
+        mixed = [
+            {
+                "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property", "method": "gsc:web",
+                "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "mix-api-1",
+                "numerator": 11, "evidence": ev_a,
+            },
+            {
+                "domain": "mediwells.com", "metric": "signup_click_rate", "scope": "cta:hero", "method": "posthog",
+                "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "mix-api-2",
+                "numerator": 2, "denominator": 10, "evidence": ev_b,
+            },
+        ]
+        self.assertEqual(svc.record_many(mixed), {"inserted": 2, "duplicates": 0})
+        self.assertEqual(svc.record_many(mixed), {"inserted": 0, "duplicates": 2})
+
+        # 2. Mixed batch where group 2 conflicts -> rolls back ALL groups (0 new observations committed!)
+        before = len(self.pod_state.observations)
+        with self.assertRaisesRegex(ValueError, "conflicting replay"):
+            svc.record_many([
+                {
+                    "domain": "quoteotter.com", "metric": "gsc_clicks", "scope": "Property", "method": "gsc:web",
+                    "start_date": "2026-11-01", "end_date": "2026-11-07", "run_id": "should-abort",
+                    "numerator": 99, "evidence": ev_a,
+                },
+                {
+                    **mixed[1],
+                    "numerator": 9,
+                },
+            ])
+        self.assertEqual(len(self.pod_state.observations), before)
+
+        # 3. Homogeneous 501-observation batch via public record_many() -> commits atomically in one call!
+        batch_501 = [
+            {
+                "domain": "callfinix.com", "metric": "gsc_clicks", "scope": f"page:/p/{i}", "method": "gsc:web",
+                "start_date": "2026-11-08", "end_date": "2026-11-14", "run_id": "bulk-501",
+                "numerator": i, "evidence": ev_a,
+            }
+            for i in range(501)
+        ]
+        self.assertEqual(svc.record_many(batch_501), {"inserted": 501, "duplicates": 0})
+
+    def test_reconciliation_rejects_near_float_numerator_mismatch_even_when_rounded_ratio_matches(self):
+        local_svc = MeasurementService(self.store, authority="local")
+        ev_ref = "sha256:" + "9" * 64
+        local_svc.record({
+            "domain": "callfinix.com",
+            "metric": "gsc_position",
+            "scope": "Property",
+            "method": "gsc:web",
+            "start_date": "2026-11-01",
+            "end_date": "2026-11-07",
+            "run_id": "exact-pos",
+            "numerator": 1000000000,
+            "denominator": 1000000000,
+            "evidence": ev_ref,
+        })
+        snap_path = self.data_dir / "exact-snap.sqlite3"
+        manifest_path = self.data_dir / "exact-snap.manifest.json"
+        create_protected_snapshot(self.data_dir / "orrery.sqlite3", snap_path, manifest_path)
+        mig = migrate_snapshot_to_pod(snap_path, manifest_path, self.pod_client, verify_replay=True)
+        self.assertTrue(mig["reconciliation"]["reconciled"])
+
+        # Mutate pod numerator by 1e-7 (format_decimal_ratio rounds 1.0000000000000001 to "1",
+        # matching expected_text, while exact canonical numerator differs!)
+        for obs in self.pod_state.observations.values():
+            obs["numerator"] = 1000000000.0000001
+        rec = reconcile_snapshot_with_pod(snap_path, manifest_path, self.pod_client)
+        self.assertFalse(rec["reconciled"])
+        self.assertEqual(rec["value_mismatches"], 1)
 
 
 if __name__ == "__main__":

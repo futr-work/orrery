@@ -32,6 +32,8 @@ ORRERY_ADAPTER_VERSION = "1.0.0"
 DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_POD_BATCH_OBSERVATIONS = 500
+MAX_POD_ATOMIC_OBSERVATIONS = 1000
+MAX_POD_ATOMIC_GROUPS = 100
 DEFAULT_PAGE_LIMIT = 500
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SHA256_PREFIX_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
@@ -329,6 +331,7 @@ class MeasurementPodConfig:
     timeout_s: float = DEFAULT_TIMEOUT_SECONDS
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
     batch_size: int = MAX_POD_BATCH_OBSERVATIONS
+    max_atomic_observations: int = MAX_POD_ATOMIC_OBSERVATIONS
     allow_loopback_http: bool = False
 
     def __post_init__(self) -> None:
@@ -354,6 +357,8 @@ class MeasurementPodConfig:
             raise ValueError("max_response_bytes out of bounds")
         if not 1 <= self.batch_size <= MAX_POD_BATCH_OBSERVATIONS:
             raise ValueError(f"batch_size must be in [1, {MAX_POD_BATCH_OBSERVATIONS}]")
+        if not 0 <= self.max_atomic_observations <= MAX_POD_ATOMIC_OBSERVATIONS:
+            raise ValueError(f"max_atomic_observations must be in [0, {MAX_POD_ATOMIC_OBSERVATIONS}]")
 
     def resolve_resource(self, domain: str) -> ResourceMapping:
         norm = domain.strip().lower().rstrip(".")
@@ -818,6 +823,54 @@ class MeasurementPodClient:
         self._registered_resources.add(key)
         return mapping
 
+    def _resolve_evidence_handle(
+        self,
+        evidence_ref: str,
+        *,
+        mapping: ResourceMapping,
+        source_meta: dict[str, tuple[int, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Build an evidence handle, preserving recorded pod metadata when raw bytes were not supplied."""
+        digest_match = _SHA256_PREFIX_RE.fullmatch(evidence_ref.strip())
+        explicit_meta = bool(digest_match and source_meta and digest_match.group(1) in source_meta)
+        byte_size, ext = (0, None)
+        if explicit_meta and digest_match and source_meta:
+            byte_size, ext = source_meta[digest_match.group(1)]
+        ev = _evidence_handle(
+            evidence_ref,
+            tenant_id=mapping.tenant_id,
+            resource_id=mapping.resource_id,
+            byte_size=byte_size,
+            extension=ext,
+        )
+        existing_ev = self.query_evidence_metadata(ev["evidenceId"], mapping.tenant_id, _verify=False)
+        if existing_ev is not None:
+            if (
+                existing_ev.get("tenantId") != mapping.tenant_id
+                or existing_ev.get("resourceId") != mapping.resource_id
+                or existing_ev.get("sha256") != ev["sha256"]
+            ):
+                raise ValueError(
+                    "conflicting replay: the measurement pod already recorded different evidence metadata"
+                )
+            if explicit_meta:
+                if (
+                    existing_ev.get("uriPointer") != ev["uriPointer"]
+                    or existing_ev.get("byteSize") != ev["byteSize"]
+                    or existing_ev.get("mediaType") != ev["mediaType"]
+                ):
+                    raise ValueError(
+                        "conflicting replay: the measurement pod already recorded different evidence metadata"
+                    )
+            else:
+                ev = {
+                    **ev,
+                    "uriPointer": str(existing_ev["uriPointer"]),
+                    "byteSize": int(existing_ev["byteSize"]),
+                    "mediaType": str(existing_ev["mediaType"]),
+                }
+        return ev
+
     def _preflight_conflict_check(
         self,
         groups: dict[tuple[str, str, str], list[tuple[Any, ...]]],
@@ -829,30 +882,7 @@ class MeasurementPodClient:
         # 1. Check evidence handle metadata conflicts across every group
         for (domain, _source_name, evidence_ref), _items in groups.items():
             mapping = self.config.resolve_resource(domain)
-            digest_match = _SHA256_PREFIX_RE.fullmatch(evidence_ref.strip())
-            byte_size, ext = (0, None)
-            if digest_match and source_meta and digest_match.group(1) in source_meta:
-                byte_size, ext = source_meta[digest_match.group(1)]
-            ev = _evidence_handle(
-                evidence_ref,
-                tenant_id=mapping.tenant_id,
-                resource_id=mapping.resource_id,
-                byte_size=byte_size,
-                extension=ext,
-            )
-            existing_ev = self.query_evidence_metadata(ev["evidenceId"], mapping.tenant_id, _verify=False)
-            if existing_ev is not None:
-                if (
-                    existing_ev.get("sha256") != ev["sha256"]
-                    or existing_ev.get("uriPointer") != ev["uriPointer"]
-                    or existing_ev.get("byteSize") != ev["byteSize"]
-                    or existing_ev.get("mediaType") != ev["mediaType"]
-                    or existing_ev.get("resourceId") != mapping.resource_id
-                    or existing_ev.get("tenantId") != mapping.tenant_id
-                ):
-                    raise ValueError(
-                        "conflicting replay: the measurement pod already recorded different evidence metadata"
-                    )
+            self._resolve_evidence_handle(evidence_ref, mapping=mapping, source_meta=source_meta)
 
         # 2. Check existing observations across every target (domain, metric) using exact canonical equality
         by_dm: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
@@ -944,14 +974,95 @@ class MeasurementPodClient:
             key = (rec[0], infer_source_name(rec[1]), rec[9])
             groups.setdefault(key, []).append(rec)
 
-        if not allow_multi_group and (len(groups) > 1 or len(receipts) > self.config.batch_size):
+        tenants = {self.config.resolve_resource(domain).tenant_id for (domain, _, _) in groups}
+        needs_multi_or_large = len(groups) > 1 or len(receipts) > self.config.batch_size
+        can_use_atomic = (
+            len(tenants) == 1
+            and len(groups) <= MAX_POD_ATOMIC_GROUPS
+            and len(receipts) <= self.config.max_atomic_observations
+        )
+
+        if not allow_multi_group and needs_multi_or_large and not can_use_atomic:
+            if len(tenants) > 1:
+                raise ValueError("pod authority requires a single tenant per atomic batch")
             raise ValueError(
-                "pod authority requires a single domain, metric source family, and evidence handle per atomic batch "
-                f"(at most {self.config.batch_size} observations)"
+                f"atomic batch exceeds pod limits (at most {self.config.max_atomic_observations} observations "
+                f"and {MAX_POD_ATOMIC_GROUPS} groups)"
             )
 
         # Revalidate pod version fail-closed at every operation boundary.
         self.verify_version()
+
+        # Single-tenant multi-group or 501..1000 batches commit atomically in ONE pod transaction (#11)
+        if needs_multi_or_large and can_use_atomic:
+            tenant_id = next(iter(tenants))
+            self.ensure_definitions(tenant_id)
+            atomic_groups: list[dict[str, Any]] = []
+            for (domain, source_name, evidence_ref), items in groups.items():
+                mapping = self.ensure_resource(domain)
+                min_start = min(r[4] for r in items)
+                max_end = max(r[5] for r in items)
+                distinct_rids = sorted({r[6] for r in items})
+                run_label = distinct_rids[0] if len(distinct_rids) == 1 else (
+                    "batch-" + hashlib.sha256("|".join(distinct_rids).encode("utf-8")).hexdigest()[:24]
+                )
+                pod_rid, run_idem = _pod_run_identity(
+                    tenant_id=mapping.tenant_id,
+                    resource_id=mapping.resource_id,
+                    source_name=source_name,
+                    run_label=run_label,
+                    window_start=min_start,
+                    window_end=max_end,
+                )
+                ev_base = self._resolve_evidence_handle(
+                    evidence_ref,
+                    mapping=mapping,
+                    source_meta=source_meta,
+                )
+                ev_payload = {
+                    **ev_base,
+                    "collectedAt": f"{max_end}T00:00:00Z",
+                    "sourceAsOf": f"{max_end}T00:00:00Z",
+                }
+                observations = [
+                    receipt_to_observation(r, legacy_context=legacy_context)
+                    for r in items
+                ]
+                cov_status = _coverage_status_for_items(observations, is_last=True)
+                atomic_groups.append({
+                    "resourceId": mapping.resource_id,
+                    "source": source_name,
+                    "runId": pod_rid,
+                    "runIdempotencyKey": run_idem,
+                    "sourceResourceId": mapping.source_resource_id,
+                    "windowStart": min_start,
+                    "windowEnd": max_end,
+                    "runStatus": "succeeded",
+                    "evidence": ev_payload,
+                    "observations": observations,
+                    "coverage": {
+                        "status": cov_status,
+                        "reconciliationStatus": "matched",
+                        "freshnessAt": f"{max_end}T00:00:00Z",
+                    },
+                })
+            try:
+                status, body = self._request_json(
+                    "POST",
+                    "/api/measurement/ingest-atomic",
+                    payload={"tenantId": tenant_id, "groups": atomic_groups},
+                )
+            except MeasurementUnavailableError as exc:
+                exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+                raise
+            if status != 200 or not isinstance(body, dict):
+                err = MeasurementUnavailableError(f"Atomic ingest failed with HTTP {status}")
+                err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+                raise err
+            return {
+                "inserted": int(body.get("inserted", 0)),
+                "duplicates": int(body.get("replayedNoop", 0)),
+            }
 
         # Exhaustive preflight conflict check for multi-group or multi-chunk operations BEFORE any write.
         needs_preflight = len(groups) > 1 or any(len(v) > self.config.batch_size for v in groups.values())
@@ -1000,17 +1111,10 @@ class MeasurementPodClient:
                 if run_status not in (200, 201):
                     raise MeasurementUnavailableError(f"Failed to create run {pod_rid} (HTTP {run_status})")
 
-                digest_match = _SHA256_PREFIX_RE.fullmatch(evidence_ref.strip())
-                byte_size, ext = (0, None)
-                if digest_match and source_meta and digest_match.group(1) in source_meta:
-                    byte_size, ext = source_meta[digest_match.group(1)]
-
-                ev_base = _evidence_handle(
+                ev_base = self._resolve_evidence_handle(
                     evidence_ref,
-                    tenant_id=mapping.tenant_id,
-                    resource_id=mapping.resource_id,
-                    byte_size=byte_size,
-                    extension=ext,
+                    mapping=mapping,
+                    source_meta=source_meta,
                 )
                 ev_payload = {
                     **ev_base,

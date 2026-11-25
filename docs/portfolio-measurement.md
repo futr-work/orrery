@@ -31,7 +31,7 @@ To reconcile the declared portfolio, run `scripts/import_portfolio_coverage.py` 
 
 ## Shared Measurement Pod Cutover & Rollback Runbook (#11)
 
-- **Reviewed shared-core contract**: `futr-work/factory-pods` `0.2.0` (`82dfe86` / `pods/measurement`, MCP/API version pinned to `2026-07-28`) and private deployment overlay `hdiesel323/factory-fleet` (`8d7be1e` / `deploy/measurement/wrangler.jsonc`).
+- **Reviewed shared-core contract**: `futr-work/factory-pods` `0.2.0` (`5cec4bb` / `pods/measurement`, MCP/API version pinned to `2026-07-28`, including single-transaction `POST /api/measurement/ingest-atomic` for up to 1,000 observations across up to 100 groups) and private deployment overlay `hdiesel323/factory-fleet` (`f38c466` / `deploy/measurement/wrangler.jsonc`).
 - **Required server-side environment variables** (never exposed to browser):
   - `ORRERY_MEASUREMENT_AUTHORITY=pod` (default: `local`)
   - `ORRERY_MEASUREMENT_POD_URL=https://measurement-pod.walterhudson462.workers.dev` (`https://` required; loopback `http://` requires explicit `ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP=1`)

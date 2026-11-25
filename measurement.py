@@ -354,10 +354,28 @@ class MeasurementService:
             with self._write_lock:
                 # Resolve all mappings fail-closed BEFORE staging or network calls
                 mappings = list({self.pod_client.config.resolve_resource(r[0]) for r in receipts})
-                source_meta = None
+                source_meta: dict[str, tuple[int, str]] | None = None
                 if source is not None:
                     digest, body, ext = source
                     source_meta = {digest: (len(body), ext)}
+                else:
+                    # Preserve recorded byteSize/extension when replaying or adding receipts
+                    # that reference an already-imported sha256 source handle (#11).
+                    referenced_digests = sorted({
+                        r[9].split("sha256:", 1)[1]
+                        for r in receipts
+                        if isinstance(r[9], str) and r[9].startswith("sha256:") and len(r[9]) == 71
+                    })
+                    if referenced_digests:
+                        placeholders = ",".join("?" for _ in referenced_digests)
+                        with closing(self.store._connect()) as conn:
+                            rows = conn.execute(
+                                f"SELECT digest, length(content), extension FROM measurement_sources "
+                                f"WHERE digest IN ({placeholders})",
+                                referenced_digests,
+                            ).fetchall()
+                        if rows:
+                            source_meta = {row[0]: (int(row[1]), str(row[2])) for row in rows}
                 # Stage raw bytes durably BEFORE publishing observations to pod
                 staged = self._stage_source(source, mappings)
                 try:
