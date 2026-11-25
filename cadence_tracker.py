@@ -150,7 +150,11 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
         ("https://healthcoveragepros.com/guides/aca-subsidy-income-limits-2026/", "2026 ACA subsidy income limits federal poverty level chart"),
         ("https://healthcoveragepros.com/guides/special-enrollment-period-qualifying-life-events/", "ACA special enrollment period qualifying life events 60 day window"),
     ],
-    "rxrev.com": [("https://rxrev.com/", "telehealth prescription and pharmacy revenue platform")],
+    "rxrev.com": [
+        ("https://rxrev.com/", "RxRev medical practice revenue cycle denial management aging AR"),
+        ("https://rxrev.com/services/", "medical billing denial management credentialing services for practices"),
+        ("https://rxrev.com/resources/2027-medicare-plan-switch-guide/", "2027 Medicare plan switch guide for medical practices"),
+    ],
     "brazenkitchen.com": [
         ("https://brazenkitchen.com/vitamix-6300-review-is-the-vitamix-6300-good-youll-see/", "Vitamix 6300 review specs pros cons"),
         ("https://brazenkitchen.com/vitamix-5200-vs-vitamix-7500/", "Vitamix 5200 vs 7500 comparison"),
@@ -170,11 +174,20 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
         ("https://futr.work/missed-call-textback", "automated missed call text back AI pod"),
         ("https://futr.work/blog/death-of-zapier-autonomous-edge-pods", "replacing Zapier with Cloudflare Workers AI pods"),
     ],
-    "5bestsupplements.com": [("https://5bestsupplements.com/", "best daily health supplements compared")],
+    "5bestsupplements.com": [
+        ("https://5bestsupplements.com/", "label-first supplement buying guides compared"),
+        ("https://5bestsupplements.com/5-best-whey-protein-powders/", "whey protein powder label comparison amino spiking"),
+        ("https://5bestsupplements.com/magnesium-glycinate-vs-citrate-vs-threonate/", "magnesium glycinate vs citrate vs threonate comparison"),
+        ("https://5bestsupplements.com/creatine-monohydrate-vs-hcl-comparison/", "creatine monohydrate vs HCl dosing comparison"),
+    ],
     "golfinggurus.com": [("https://golfinggurus.com/", "golf clubs and gear buying guides")],
     "nailfungusalert.com": [("https://nailfungusalert.com/", "toenail fungus treatment options guide")],
     "backflowfittings.com": [("https://backflowfittings.com/", "backflow preventer testing and fittings guide")],
-    "solarpowersurvey.com": [("https://solarpowersurvey.com/", "residential solar panel eligibility and savings survey")],
+    "solarpowersurvey.com": [
+        ("https://solarpowersurvey.com/", "residential solar panel eligibility and property savings survey"),
+        ("https://solarpowersurvey.com/solar-lease-vs-loan-vs-cash-purchase", "solar lease vs solar loan vs cash purchase 2026"),
+        ("https://solarpowersurvey.com/solar-panel-payback-period-and-battery-cost", "solar panel payback period and home battery cost"),
+    ],
     "redcloudventures.co": [("https://redcloudventures.co/", "Red Cloud Ventures digital portfolio")],
     "birthverse.com": [
         ("https://birthverse.com/", "birthday bible verse calculator find your birth verse"),
@@ -185,7 +198,11 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
         ("https://caryemergencytreeremoval.com/storm-damage-cleanup/", "storm damage tree cleanup Cary NC"),
         ("https://caryemergencytreeremoval.com/crane-assisted-tree-removal/", "crane assisted tree removal Cary NC"),
     ],
-    "medsafewaste.com": [("https://medsafewaste.com/", "medical waste disposal compliance quote")],
+    "medsafewaste.com": [
+        ("https://medsafewaste.com/", "medical waste disposal sharps pharmaceutical waste quotes"),
+        ("https://medsafewaste.com/services/medical-waste-disposal/", "regulated medical waste disposal container pickup quotes"),
+        ("https://medsafewaste.com/services/reusable-sharps-program/", "reusable sharps container exchange program clinics"),
+    ],
     "shredmotoco.com": [
         ("https://shredmotoco.com/", "Shred Pegs Harley road racing M8 footpeg brackets"),
         ("https://shredmotoco.com/guides/m8-shred-brackets-fitment", "M8 Shred Brackets Low Rider S ST footpeg fitment"),
