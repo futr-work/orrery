@@ -53,7 +53,7 @@ KNOWN_GSC_ACCOUNTS: dict[str, str] = {
 # Excludes cold-email redirect aliases and lost/dropped domains.
 PORTFOLIO_ACCOUNT_MAP: dict[str, dict[str, str]] = {
     # Walter Cloudflare + Netlify / External (GSC /u/2 - walterhudson462@gmail.com)
-    "birthverse.com": {"cf_account": "netlify", "gsc_account": "walterhudson462@gmail.com", "chrome_slot": "/u/2"},
+    "birthverse.com": {"cf_account": "walter", "gsc_account": "walterhudson462@gmail.com", "chrome_slot": "/u/2"},
     "5bestsupplements.com": {"cf_account": "walter", "gsc_account": "walterhudson462@gmail.com", "chrome_slot": "/u/2"},
     "aaa-credit.com": {"cf_account": "walter", "gsc_account": "walterhudson462@gmail.com", "chrome_slot": "/u/2"},
     "applyforsavings.com": {"cf_account": "walter", "gsc_account": "walterhudson462@gmail.com", "chrome_slot": "/u/2"},
@@ -129,7 +129,12 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
         ("https://brazenkitchen.com/vitamix-5200-vs-vitamix-7500/", "Vitamix 5200 vs 7500"),
         ("https://brazenkitchen.com/8-easy-food-blender-tips/", "best blender setup tips"),
     ],
-    "futr.work": [("https://futr.work/", "autonomous AI agent pods and workflows")],
+    "futr.work": [
+        ("https://futr.work/", "modular AI pods for small business automation"),
+        ("https://futr.work/compare/zapier-make", "futr.work vs Zapier and Make autonomous edge pods"),
+        ("https://futr.work/missed-call-textback", "automated missed call text back AI pod"),
+        ("https://futr.work/blog/death-of-zapier-autonomous-edge-pods", "replacing Zapier with Cloudflare Workers AI pods"),
+    ],
     "5bestsupplements.com": [("https://5bestsupplements.com/", "best daily health supplements compared")],
     "golfinggurus.com": [("https://golfinggurus.com/", "golf clubs and gear buying guides")],
     "nailfungusalert.com": [("https://nailfungusalert.com/", "toenail fungus treatment options guide")],
