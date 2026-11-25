@@ -140,9 +140,17 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
     "healthcoveragepros.com": [("https://healthcoveragepros.com/", "under 65 affordable health insurance plans")],
     "rxrev.com": [("https://rxrev.com/", "telehealth prescription and pharmacy revenue platform")],
     "brazenkitchen.com": [
-        ("https://brazenkitchen.com/vitamix-6300-review-is-the-vitamix-6300-good-youll-see/", "Vitamix 6300 review"),
-        ("https://brazenkitchen.com/vitamix-5200-vs-vitamix-7500/", "Vitamix 5200 vs 7500"),
-        ("https://brazenkitchen.com/8-easy-food-blender-tips/", "best blender setup tips"),
+        ("https://brazenkitchen.com/vitamix-6300-review-is-the-vitamix-6300-good-youll-see/", "Vitamix 6300 review specs pros cons"),
+        ("https://brazenkitchen.com/vitamix-5200-vs-vitamix-7500/", "Vitamix 5200 vs 7500 comparison"),
+        ("https://brazenkitchen.com/8-easy-food-blender-tips/", "best food blender layering tips"),
+        ("https://brazenkitchen.com/magic-bullet-vs-nutribullet-which-blender-to-choose/", "Magic Bullet vs NutriBullet comparison"),
+        ("https://brazenkitchen.com/masticating-juicer-vs-centrifugal-juicer-which-one-is-best/", "masticating vs centrifugal juicer yield comparison"),
+    ],
+    "supplementheadquarters.com": [
+        ("https://supplementheadquarters.com/", "Supplement Headquarters vitamins protein brands directory"),
+        ("https://supplementheadquarters.com/guides/read-a-supplement-label/", "how to read a supplement facts label serving size"),
+        ("https://supplementheadquarters.com/guides/third-party-tested-supplement-certifications/", "USP Verified vs NSF Certified for Sport vs ConsumerLab supplements"),
+        ("https://supplementheadquarters.com/guides/creatine-magnesium-omega-3-dosing-guide/", "creatine monohydrate magnesium glycinate omega-3 EPA DHA dosing guide"),
     ],
     "futr.work": [
         ("https://futr.work/", "modular AI pods for small business automation"),
@@ -156,8 +164,15 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
     "backflowfittings.com": [("https://backflowfittings.com/", "backflow preventer testing and fittings guide")],
     "solarpowersurvey.com": [("https://solarpowersurvey.com/", "residential solar panel eligibility and savings survey")],
     "redcloudventures.co": [("https://redcloudventures.co/", "Red Cloud Ventures digital portfolio")],
-    "birthverse.com": [("https://birthverse.com/", "life path and birth chart calculator")],
-    "caryemergencytreeremoval.com": [("https://caryemergencytreeremoval.com/", "emergency tree removal Cary NC")],
+    "birthverse.com": [
+        ("https://birthverse.com/", "birthday bible verse calculator find your birth verse"),
+    ],
+    "caryemergencytreeremoval.com": [
+        ("https://caryemergencytreeremoval.com/", "24/7 emergency tree removal Cary NC"),
+        ("https://caryemergencytreeremoval.com/fallen-tree-on-house/", "fallen tree on house removal Cary NC"),
+        ("https://caryemergencytreeremoval.com/storm-damage-cleanup/", "storm damage tree cleanup Cary NC"),
+        ("https://caryemergencytreeremoval.com/crane-assisted-tree-removal/", "crane assisted tree removal Cary NC"),
+    ],
     "medsafewaste.com": [("https://medsafewaste.com/", "medical waste disposal compliance quote")],
     "shredmotoco.com": [
         ("https://shredmotoco.com/", "Shred Pegs Harley road racing M8 footpeg brackets"),
