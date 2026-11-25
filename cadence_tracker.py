@@ -136,8 +136,20 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
         ("https://westhavenpartners.co/", "Westhaven Partners insurance distribution operating company"),
         ("https://westhavenpartners.co/insights/integrated-call-and-lead-marketplace-economics/", "integrated call and lead marketplace CPA CPC economics"),
     ],
-    "assuredfinalexpense.com": [("https://assuredfinalexpense.com/", "final expense life insurance burial coverage quotes")],
-    "healthcoveragepros.com": [("https://healthcoveragepros.com/", "under 65 affordable health insurance plans")],
+    "assuredfinalexpense.com": [
+        ("https://assuredfinalexpense.com/", "final expense life insurance burial coverage quotes"),
+        ("https://assuredfinalexpense.com/guides/how-much-final-expense-insurance-do-i-need/", "average funeral cost 2026 how much final expense insurance"),
+        ("https://assuredfinalexpense.com/guides/level-vs-graded-vs-guaranteed-issue-final-expense/", "level vs graded vs guaranteed issue final expense insurance"),
+        ("https://assuredfinalexpense.com/guides/burial-insurance-rates-by-age-50-to-85/", "burial insurance rates by age 50 to 85 monthly cost table"),
+        ("https://assuredfinalexpense.com/guides/final-expense-insurance-with-diabetes-or-copd/", "final expense insurance for diabetics COPD day one coverage"),
+    ],
+    "healthcoveragepros.com": [
+        ("https://healthcoveragepros.com/", "under 65 affordable health insurance plans compared"),
+        ("https://healthcoveragepros.com/guides/aca-bronze-vs-silver-vs-gold-and-csr-plans/", "ACA bronze vs silver vs gold CSR plans 2026"),
+        ("https://healthcoveragepros.com/guides/aca-marketplace-vs-short-term-vs-cobra-health-insurance/", "ACA marketplace vs short term health insurance vs COBRA"),
+        ("https://healthcoveragepros.com/guides/aca-subsidy-income-limits-2026/", "2026 ACA subsidy income limits federal poverty level chart"),
+        ("https://healthcoveragepros.com/guides/special-enrollment-period-qualifying-life-events/", "ACA special enrollment period qualifying life events 60 day window"),
+    ],
     "rxrev.com": [("https://rxrev.com/", "telehealth prescription and pharmacy revenue platform")],
     "brazenkitchen.com": [
         ("https://brazenkitchen.com/vitamix-6300-review-is-the-vitamix-6300-good-youll-see/", "Vitamix 6300 review specs pros cons"),
