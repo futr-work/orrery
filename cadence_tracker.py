@@ -119,8 +119,23 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
     ],
     "quoteotter.com": [("https://quoteotter.com/", "compare insurance quotes online")],
     "callexchange.io": [("https://callexchange.io/", "pay per call marketplace TCPA consent verification")],
-    "pearlfinancing.com": [("https://pearlfinancing.com/", "small business and personal financing options")],
-    "heritagefamilysolutions.com": [("https://heritagefamilysolutions.com/", "final expense and family life insurance options")],
+    "pearlfinancing.com": [
+        ("https://pearlfinancing.com/", "small business working capital and SBA loans"),
+        ("https://pearlfinancing.com/blog/equipment-financing-vs-leasing/", "equipment financing vs leasing small business"),
+        ("https://pearlfinancing.com/blog/merchant-cash-advance-3-questions/", "questions before taking a merchant cash advance"),
+    ],
+    "heritagefamilysolutions.com": [
+        ("https://heritagefamilysolutions.com/", "Medicare ACA and final expense insurance agents"),
+        ("https://heritagefamilysolutions.com/guides/burial-insurance-for-seniors-over-70/", "burial insurance for seniors over 70 no waiting period"),
+        ("https://heritagefamilysolutions.com/guides/medicare-advantage-vs-medigap-plan-g/", "Medicare Advantage vs Medigap Plan G 2026"),
+    ],
+    "callfinix.com": [
+        ("https://callfinix.com/", "pay per call tracking and call margin ledger"),
+    ],
+    "westhavenpartners.co": [
+        ("https://westhavenpartners.co/", "Westhaven Partners insurance distribution operating company"),
+        ("https://westhavenpartners.co/insights/integrated-call-and-lead-marketplace-economics/", "integrated call and lead marketplace CPA CPC economics"),
+    ],
     "assuredfinalexpense.com": [("https://assuredfinalexpense.com/", "final expense life insurance burial coverage quotes")],
     "healthcoveragepros.com": [("https://healthcoveragepros.com/", "under 65 affordable health insurance plans")],
     "rxrev.com": [("https://rxrev.com/", "telehealth prescription and pharmacy revenue platform")],
