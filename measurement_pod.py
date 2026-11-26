@@ -997,20 +997,19 @@ class MeasurementPodClient:
                         "conflicting replay: the measurement pod already recorded different evidence or values"
                     )
 
-    def record_receipts(
+    def validate_receipts_admission(
         self,
         receipts: list[tuple[Any, ...]],
         *,
-        source_meta: dict[str, tuple[int, str]] | None = None,
-        legacy_context: str = "unknown",
         allow_multi_group: bool = False,
-    ) -> dict[str, Any]:
-        """Translate and ingest validated Orrery receipts idempotently into the measurement pod.
-
-        Interactive API batches require a single (domain, source, evidence) envelope (<= 500 rows)
-        so every batch commits atomically in one pod db.batch() transaction. Multi-group/multi-chunk
-        migrations (allow_multi_group=True) run exhaustive preflight conflict checks before chunk 1.
-        """
+    ) -> tuple[
+        list[tuple[tuple[str, str, str], list[tuple[Any, ...]]]],
+        set[str],
+        bool,
+        bool,
+        bool,
+    ]:
+        """Validate receipt batch limits, explicit mappings, duplicates, and single-tenant atomicity before any network call."""
         if not receipts:
             raise ValueError("a batch must contain at least 1 receipt")
         if len(receipts) > MAX_POD_STAGED_OBSERVATIONS:
@@ -1067,6 +1066,25 @@ class MeasurementPodClient:
                 f"atomic import exceeds pod staged limit ({MAX_POD_STAGED_OBSERVATIONS} observations); "
                 "split into smaller imports rather than downgrading to non-atomic sequential writes"
             )
+        return groups, tenants, needs_multi_or_large, can_use_atomic, can_use_staged_atomic
+
+    def record_receipts(
+        self,
+        receipts: list[tuple[Any, ...]],
+        *,
+        source_meta: dict[str, tuple[int, str]] | None = None,
+        legacy_context: str = "unknown",
+        allow_multi_group: bool = False,
+    ) -> dict[str, Any]:
+        """Translate and ingest validated Orrery receipts idempotently into the measurement pod.
+
+        Interactive API batches require a single (domain, source, evidence) envelope (<= 500 rows)
+        so every batch commits atomically in one pod db.batch() transaction. Multi-group/multi-chunk
+        migrations (allow_multi_group=True) run exhaustive preflight conflict checks before chunk 1.
+        """
+        groups, tenants, needs_multi_or_large, can_use_atomic, can_use_staged_atomic = (
+            self.validate_receipts_admission(receipts, allow_multi_group=allow_multi_group)
+        )
 
         # Revalidate pod version fail-closed at every operation boundary.
         self.verify_version()

@@ -446,23 +446,74 @@ class MeasurementService:
                     digest, body, ext = source
                     source_meta = {digest: (len(body), ext)}
                 else:
-                    # Preserve recorded byteSize/extension when replaying or adding receipts
-                    # that reference an already-imported sha256 source handle (#11).
-                    referenced_digests = sorted({
-                        r[9].split("sha256:", 1)[1]
-                        for r in receipts
-                        if isinstance(r[9], str) and r[9].startswith("sha256:") and len(r[9]) == 71
-                    })
-                    if referenced_digests:
-                        placeholders = ",".join("?" for _ in referenced_digests)
-                        with closing(self.store._connect()) as conn:
-                            rows = conn.execute(
-                                f"SELECT digest, length(content), extension FROM measurement_sources "
+                    # Reference-only write (source=None):
+                    # Fail closed if any referenced sha256 digest exists locally in an uncommitted/pending
+                    # state so concurrent rollback of an in-flight import can NEVER delete evidence
+                    # referenced by this publish, and preserve recorded (byteSize, extension) ONLY for
+                    # committed local source blobs (#11).
+                    ref_targets: dict[str, set[tuple[str, str, str]]] = {}
+                    for r in receipts:
+                        if isinstance(r[9], str) and r[9].startswith("sha256:") and len(r[9]) == 71:
+                            dig = r[9].split("sha256:", 1)[1]
+                            m = self.pod_client.config.resolve_resource(r[0])
+                            ref_targets.setdefault(dig, set()).add((r[0], m.tenant_id, m.resource_id))
+                    if ref_targets:
+                        digests = sorted(ref_targets.keys())
+                        placeholders = ",".join("?" for _ in digests)
+                        with closing(self.store._connect()) as conn, conn:
+                            conn.execute("BEGIN IMMEDIATE")
+                            local_blobs = {
+                                row[0]: (int(row[1]), str(row[2]))
+                                for row in conn.execute(
+                                    f"SELECT digest, length(content), extension FROM measurement_sources "
+                                    f"WHERE digest IN ({placeholders})",
+                                    digests,
+                                ).fetchall()
+                            }
+                            staged_digests = {
+                                row[0]
+                                for row in conn.execute(
+                                    f"SELECT DISTINCT digest FROM measurement_evidence_staging "
+                                    f"WHERE digest IN ({placeholders})",
+                                    digests,
+                                ).fetchall()
+                            }
+                            indexed_rows = conn.execute(
+                                f"SELECT digest, tenant_id, resource_id, committed FROM measurement_evidence_index "
                                 f"WHERE digest IN ({placeholders})",
-                                referenced_digests,
+                                digests,
                             ).fetchall()
-                        if rows:
-                            source_meta = {row[0]: (int(row[1]), str(row[2])) for row in rows}
+                            indexed_digests = {row[0] for row in indexed_rows}
+                            committed_owners = {
+                                (row[0], row[1], row[2])
+                                for row in indexed_rows
+                                if row[3] == 1
+                            }
+                            legacy_owners = {
+                                (row[1].split("sha256:", 1)[1], row[0])
+                                for row in conn.execute(
+                                    f"SELECT DISTINCT domain, evidence FROM measurement_receipts "
+                                    f"WHERE evidence IN ({placeholders})",
+                                    [f"sha256:{d}" for d in digests],
+                                ).fetchall()
+                            }
+                        for dig, targets in ref_targets.items():
+                            is_local = dig in local_blobs or dig in staged_digests or dig in indexed_digests
+                            if not is_local:
+                                continue
+                            for dom, tid, rid in targets:
+                                if (dig, tid, rid) not in committed_owners and (dig, dom) not in legacy_owners:
+                                    raise ValueError(
+                                        "referenced local source evidence is not committed yet; "
+                                        "wait for the source import to commit before referencing it"
+                                    )
+                        committed_meta = {
+                            dig: local_blobs[dig]
+                            for dig in digests
+                            if dig in local_blobs
+                        }
+                        if committed_meta:
+                            source_meta = committed_meta
                 # Stage raw bytes durably BEFORE publishing observations to pod (or claim pre-staged hosted lease)
                 if pre_staged_token is not None:
                     staged = self._claim_pre_staged_source(source, mappings, pre_staged_token)

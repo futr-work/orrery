@@ -434,13 +434,22 @@ def migrate_snapshot_to_pod(
     sources = snap["sources"]
     declared = snap["declared_domains"]
 
-    # Fail closed before any write if ANY snapshot domain lacks an explicit resource_map entry.
+    # Fail closed BEFORE ANY network call if any snapshot domain lacks an explicit resource_map
+    # entry, spans multiple tenants, or exceeds the atomic staged observation ceiling (#11).
     all_domains = declared | {r[0] for r in receipts}
+    snapshot_tenants: set[str] = set()
     for domain in sorted(all_domains):
-        client.config.resolve_resource(domain)
+        snapshot_tenants.add(client.config.resolve_resource(domain).tenant_id)
+    if len(snapshot_tenants) > 1:
+        raise ValueError(
+            "pod authority requires a single tenant per atomic migration; "
+            "partition multi-tenant snapshots by tenant before migrating"
+        )
+    if receipts:
+        client.validate_receipts_admission(receipts, allow_multi_group=True)
 
     client.verify_version()
-    for tid in client.config.all_tenants():
+    for tid in sorted(snapshot_tenants) if snapshot_tenants else client.config.all_tenants():
         client.ensure_definitions(tid)
     for domain in sorted(all_domains):
         client.ensure_resource(domain)

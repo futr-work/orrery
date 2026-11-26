@@ -69,6 +69,7 @@ class _FakeMeasurementPodState:
         self.ingest_call_count = 0
         self.run_call_count = 0
         self.stage_call_count = 0
+        self.total_http_requests = 0
         self.next_record_seq = 0
         self.force_oversized = False
         self.malformed_publish_response = False
@@ -115,6 +116,8 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
             self.wfile.write(raw)
 
         def do_GET(self):
+            with state._lock:
+                state.total_http_requests += 1
             if state.redirect_to:
                 self.send_response(302)
                 self.send_header("Location", state.redirect_to)
@@ -223,6 +226,8 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
             self._send(404, {"error": "not found"})
 
         def do_POST(self):
+            with state._lock:
+                state.total_http_requests += 1
             if state.redirect_to:
                 self.send_response(307)
                 self.send_header("Location", state.redirect_to)
@@ -1752,6 +1757,112 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
         self.assertTrue(cfg.allow_loopback_http)
         self.assertEqual(cfg.raw_evidence_token, "scoped-raw-evidence-token")
         self.assertEqual(cfg.expected_api_version, "2026-07-28")
+
+    def test_reference_only_writer_rejects_uncommitted_local_source_so_rollback_cannot_orphan_observations(self):
+        svc_a = MeasurementService(MissionStore(self.data_dir), authority="pod", pod_client=self.pod_client)
+        svc_b = MeasurementService(MissionStore(self.data_dir), authority="pod", pod_client=self.pod_client)
+        raw_bytes = b"pending-source-cannot-be-referenced-early"
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        mappings = [self.pod_client.config.resolve_resource("callfinix.com")]
+
+        # 1. Importer A stages source (committed=0, lease active)
+        staged_a = svc_a._stage_source((digest, raw_bytes, "json"), mappings)
+        before_obs = len(self.pod_state.observations)
+        before_http = self.pod_state.total_http_requests
+
+        # 2. Reference-only writer B (source=None) MUST fail closed before any pod write!
+        with self.assertRaisesRegex(ValueError, "not committed yet"):
+            svc_b.record_many([{
+                "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property",
+                "method": "gsc:web", "start_date": "2026-11-21", "end_date": "2026-11-21",
+                "run_id": "ref-early-1", "numerator": 7, "evidence": f"sha256:{digest}",
+            }])
+        self.assertEqual(len(self.pod_state.observations), before_obs)
+        self.assertEqual(self.pod_state.total_http_requests, before_http)
+
+        # 3. Importer A rolls back cleanly (zero orphaned observations!)
+        svc_a._rollback_staged_source(staged_a)
+        with closing(svc_a.store._connect()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM measurement_sources WHERE digest=?", (digest,)).fetchone()[0], 0)
+
+        # 4. Once A actually imports & commits the source (committed=1), reference-only writer B succeeds cleanly!
+        svc_a.record_many(
+            [{
+                "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property",
+                "method": "gsc:web", "start_date": "2026-11-21", "end_date": "2026-11-21",
+                "run_id": "ref-commit-1", "numerator": 7, "evidence": f"sha256:{digest}",
+            }],
+            source=(digest, raw_bytes, "json"),
+        )
+        res_b = svc_b.record_many([{
+            "domain": "callfinix.com", "metric": "gsc_impressions", "scope": "Property",
+            "method": "gsc:web", "start_date": "2026-11-21", "end_date": "2026-11-21",
+            "run_id": "ref-commit-2", "numerator": 70, "evidence": f"sha256:{digest}",
+        }])
+        self.assertEqual(res_b, {"inserted": 1, "duplicates": 0})
+        self.assertEqual(svc_b.source(digest), (raw_bytes, "json"))
+
+    def test_migrate_snapshot_rejects_multi_tenant_and_oversized_before_any_network_call(self):
+        # 1. Two-tenant snapshot MUST fail closed with ZERO HTTP requests to pod (no /health, /definitions, /resources!)
+        mt_dir = self.data_dir / "mt-mig"
+        mt_dir.mkdir()
+        mt_store = MissionStore(mt_dir)
+        local_svc = MeasurementService(mt_store, authority="local")
+        ev = "sha256:" + "c" * 64
+        local_svc.record({
+            "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property",
+            "method": "gsc:web", "start_date": "2026-11-21", "end_date": "2026-11-21",
+            "run_id": "mt-1", "numerator": 3, "evidence": ev,
+        })
+        local_svc.record({
+            "domain": "mediwells.com", "metric": "gsc_clicks", "scope": "Property",
+            "method": "gsc:web", "start_date": "2026-11-21", "end_date": "2026-11-21",
+            "run_id": "mt-2", "numerator": 4, "evidence": ev,
+        })
+        snap_path = mt_dir / "mt-snap.sqlite3"
+        manifest_path = mt_dir / "mt-snap.manifest.json"
+        create_protected_snapshot(mt_dir / "orrery.sqlite3", snap_path, manifest_path)
+
+        mt_map = {
+            "callfinix.com": ResourceMapping(tenant_id="tenant-a", resource_id="site:callfinix.com"),
+            "mediwells.com": ResourceMapping(tenant_id="tenant-b", resource_id="site:mediwells.com"),
+            "quoteotter.com": ResourceMapping(tenant_id="tenant-a", resource_id="site:quoteotter.com"),
+        }
+        mt_client = MeasurementPodClient(MeasurementPodConfig(
+            base_url=self.pod_url,
+            bearer_token="scoped-orrery-token",
+            raw_evidence_token="scoped-raw-evidence-token",
+            resource_map=mt_map,
+            tenant_id="tenant-a",
+            allow_loopback_http=True,
+        ))
+        before_http = self.pod_state.total_http_requests
+        with self.assertRaisesRegex(ValueError, "single tenant"):
+            migrate_snapshot_to_pod(snap_path, manifest_path, mt_client)
+        self.assertEqual(self.pod_state.total_http_requests, before_http)
+
+        # 2. Oversized (>20,000 rows) single-tenant snapshot MUST ALSO fail with ZERO HTTP requests!
+        over_dir = self.data_dir / "over-mig"
+        over_dir.mkdir()
+        over_store = MissionStore(over_dir)
+        MeasurementService(over_store, authority="local")
+        with closing(over_store._connect()) as conn, conn:
+            conn.executemany(
+                "INSERT INTO measurement_receipts (domain, metric, scope, method, start_date, end_date, run_id, numerator, denominator, evidence) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("callfinix.com", "gsc_clicks", f"https://callfinix.com/p/{i}", "gsc:web",
+                     "2026-11-21", "2026-11-21", "over-run", i, None, ev)
+                    for i in range(20_001)
+                ],
+            )
+        over_snap = over_dir / "over-snap.sqlite3"
+        over_manifest = over_dir / "over-snap.manifest.json"
+        create_protected_snapshot(over_dir / "orrery.sqlite3", over_snap, over_manifest)
+        before_http_2 = self.pod_state.total_http_requests
+        with self.assertRaisesRegex(ValueError, "20000"):
+            migrate_snapshot_to_pod(over_snap, over_manifest, self.pod_client)
+        self.assertEqual(self.pod_state.total_http_requests, before_http_2)
 
 
 if __name__ == "__main__":
