@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import hashlib
+import hmac
 import http.client
 import json
 import math
@@ -354,6 +355,12 @@ class MeasurementPodConfig:
             )
         if self.raw_evidence_token is not None and not self.raw_evidence_token.strip():
             object.__setattr__(self, "raw_evidence_token", None)
+        if self.raw_evidence_token is not None and hmac.compare_digest(
+            self.raw_evidence_token.strip(), self.bearer_token.strip()
+        ):
+            raise ValueError(
+                "ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN must be distinct from ORRERY_MEASUREMENT_POD_TOKEN"
+            )
         if self.timeout_s <= 0 or self.timeout_s > 60:
             raise ValueError("timeout_s must be in (0, 60]")
         if self.max_response_bytes < 1024 or self.max_response_bytes > 64 * 1024 * 1024:
@@ -616,6 +623,16 @@ def observation_to_receipt_row(
     # Match coverage strictly by exact (source, windowStart, windowEnd); never inherit unrelated windows.
     cov = (coverage_lookup or {}).get((source_name, win_start, win_end)) or {}
 
+    # Build a browser-safe dimensions projection: NEVER expose raw private locators nested inside dimensions.
+    safe_dims: dict[str, Any] = {}
+    for k, v in dims.items():
+        if k == "evidence_ref":
+            safe_dims[k] = evidence_ref
+        elif isinstance(v, str) and "evidence" in str(k).lower():
+            safe_dims[k] = sanitize_evidence_ref(v)
+        else:
+            safe_dims[k] = v
+
     return {
         "domain": domain,
         "metric": metric,
@@ -636,7 +653,7 @@ def observation_to_receipt_row(
         "window": {"start_date": win_start, "end_date": win_end},
         # Enriched shared-core provenance & comparability fields (#11)
         "definition_version": point.get("definitionVersion"),
-        "dimensions": dims,
+        "dimensions": safe_dims,
         "grain": point.get("grain"),
         "window_tz": point.get("windowTz"),
         "legacy_context": legacy_context,
@@ -678,8 +695,8 @@ def _coverage_status_for_items(observations: list[dict[str, Any]], *, is_last: b
     if not is_last:
         return "partial"
     unknown_count = sum(1 for o in observations if (o.get("dimensions") or {}).get("value_status") == "unknown")
-    if unknown_count == len(observations):
-        return "not-collected"
+    # Preserve unknown values without falsely reporting measured zero AND stay within the shared-core
+    # contract (which forbids ingesting observations under 'not-collected').
     if unknown_count > 0:
         return "partial"
     all_measured_zero = all(
@@ -687,6 +704,28 @@ def _coverage_status_for_items(observations: list[dict[str, Any]], *, is_last: b
         for o in observations
     )
     return "zero" if all_measured_zero else "successful"
+
+
+def _parse_publish_counts(status: int, body: Any, *, context: str) -> dict[str, int]:
+    """Validate post-dispatch publish response counters; mark any malformed/non-200 outcome ambiguous."""
+    if status != 200 or not isinstance(body, dict):
+        err = MeasurementUnavailableError(f"{context} failed with HTTP {status}")
+        err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+        raise err
+    ins = body.get("inserted")
+    dup = body.get("replayedNoop", 0)
+    if (
+        isinstance(ins, bool)
+        or not isinstance(ins, int)
+        or ins < 0
+        or isinstance(dup, bool)
+        or not isinstance(dup, int)
+        or dup < 0
+    ):
+        err = MeasurementUnavailableError(f"{context} returned malformed counters")
+        err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+        raise err
+    return {"inserted": ins, "duplicates": dup}
 
 
 class MeasurementPodClient:
@@ -1005,6 +1044,11 @@ class MeasurementPodClient:
                 f"atomic batch exceeds pod limits (at most {self.config.max_atomic_observations} observations "
                 f"and {MAX_POD_ATOMIC_GROUPS} groups)"
             )
+        if allow_multi_group and needs_multi_or_large and len(tenants) == 1 and self.config.max_atomic_observations > 0 and not can_use_atomic and not can_use_staged_atomic:
+            raise ValueError(
+                f"atomic import exceeds pod staged limit ({MAX_POD_STAGED_OBSERVATIONS} observations); "
+                "split into smaller imports rather than downgrading to non-atomic sequential writes"
+            )
 
         # Revalidate pod version fail-closed at every operation boundary.
         self.verify_version()
@@ -1063,7 +1107,7 @@ class MeasurementPodClient:
                         "observations": sub_obs,
                         "coverage": {
                             "status": cov_status,
-                            "reconciliationStatus": "matched",
+                            "reconciliationStatus": "partial" if cov_status == "partial" else "matched",
                             "freshnessAt": f"{max_end}T00:00:00Z",
                         },
                     }
@@ -1086,21 +1130,16 @@ class MeasurementPodClient:
             except MeasurementUnavailableError as exc:
                 exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
                 raise
-            if status != 200 or not isinstance(body, dict):
-                err = MeasurementUnavailableError(f"Atomic ingest failed with HTTP {status}")
-                err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
-                raise err
-            return {
-                "inserted": int(body.get("inserted", 0)),
-                "duplicates": int(body.get("replayedNoop", 0)),
-            }
+            return _parse_publish_counts(status, body, context="Atomic ingest")
 
         # Large single-tenant imports (1,001..20,000 observations): stage invisibly then commit atomically (#11)
         if needs_multi_or_large and allow_multi_group and can_use_staged_atomic:
             tenant_id = next(iter(tenants))
             self.ensure_definitions(tenant_id)
-            stage_chunk_limit = min(self.config.batch_size, MAX_POD_BATCH_OBSERVATIONS)
+            # Staged chunks support up to 1,000 observations and 1,000 groups per chunk (matching /imports/stage).
+            stage_chunk_limit = min(self.config.max_atomic_observations, MAX_POD_ATOMIC_OBSERVATIONS)
             stage_byte_limit = 1_000_000
+            import_id = f"imp_{uuid.uuid4().hex[:24]}"
 
             def _encoded_bytes(obj: Any) -> int:
                 return max(
@@ -1108,108 +1147,150 @@ class MeasurementPodClient:
                     len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")),
                 )
 
+            def _stage_payload_bytes(chunk_groups: list[dict[str, Any]], chunk_idx: int) -> int:
+                return _encoded_bytes({
+                    "tenantId": tenant_id,
+                    "importId": import_id,
+                    "chunkIndex": chunk_idx,
+                    "groups": chunk_groups,
+                })
+
             envelopes = _build_atomic_group_envelopes(groups, max_obs_per_envelope=stage_chunk_limit)
-            # Ensure no single envelope exceeds the pod's D1-safe serialized chunk byte budget
+            # Exact greedy byte-bounded splitting: guarantees EVERY final staged HTTP payload <= 1,000,000 bytes
+            # even with wildly uneven observation sizes and full request/envelope overhead!
             bounded_envelopes: list[dict[str, Any]] = []
             for env_item in envelopes:
-                env_bytes = _encoded_bytes(env_item)
-                if env_bytes <= stage_byte_limit or len(env_item["observations"]) <= 1:
+                if _stage_payload_bytes([env_item], MAX_POD_STAGED_CHUNKS - 1) <= stage_byte_limit:
                     bounded_envelopes.append(env_item)
-                else:
-                    obs_all = env_item["observations"]
-                    pieces = max(2, (env_bytes + stage_byte_limit - 1) // stage_byte_limit)
-                    step = max(1, (len(obs_all) + pieces - 1) // pieces)
-                    sub_slices = [obs_all[i : i + step] for i in range(0, len(obs_all), step)]
-                    for s_idx, sub_slice in enumerate(sub_slices):
-                        is_last_slice = s_idx == len(sub_slices) - 1
-                        cov_copy = dict(env_item["coverage"])
-                        if not is_last_slice:
-                            cov_copy["status"] = "partial"
-                        bounded_envelopes.append({
+                    continue
+                obs_all = env_item["observations"]
+                sub_slices: list[list[dict[str, Any]]] = []
+                cur_slice: list[dict[str, Any]] = []
+                base_cursor = env_item.get("cursor", "chunk")
+                for obs_row in obs_all:
+                    candidate_slice = cur_slice + [obs_row]
+                    candidate_env = {
+                        **env_item,
+                        "observations": candidate_slice,
+                        "runStatus": "partial",
+                        "coverage": {**env_item["coverage"], "status": "partial", "reconciliationStatus": "partial"},
+                        "cursor": f"{base_cursor}-part-{len(sub_slices) + 1}",
+                    }
+                    if _stage_payload_bytes([candidate_env], MAX_POD_STAGED_CHUNKS - 1) > stage_byte_limit:
+                        if not cur_slice:
+                            raise ValueError(
+                                f"Single observation envelope exceeds {stage_byte_limit}-byte staged chunk limit"
+                            )
+                        sub_slices.append(cur_slice)
+                        cur_slice = [obs_row]
+                        single_env = {
                             **env_item,
-                            "observations": sub_slice,
-                            "runStatus": env_item["runStatus"] if is_last_slice else "partial",
-                            "coverage": cov_copy,
-                            "cursor": f"{env_item.get('cursor', 'chunk')}-part-{s_idx + 1}",
-                        })
+                            "observations": cur_slice,
+                            "runStatus": "partial",
+                            "coverage": {**env_item["coverage"], "status": "partial", "reconciliationStatus": "partial"},
+                            "cursor": f"{base_cursor}-part-{len(sub_slices) + 1}",
+                        }
+                        if _stage_payload_bytes([single_env], MAX_POD_STAGED_CHUNKS - 1) > stage_byte_limit:
+                            raise ValueError(
+                                f"Single observation envelope exceeds {stage_byte_limit}-byte staged chunk limit"
+                            )
+                    else:
+                        cur_slice = candidate_slice
+                if cur_slice:
+                    sub_slices.append(cur_slice)
+                for s_idx, sub_slice in enumerate(sub_slices):
+                    is_last_slice = s_idx == len(sub_slices) - 1
+                    cov_copy = dict(env_item["coverage"])
+                    if not is_last_slice:
+                        cov_copy["status"] = "partial"
+                        cov_copy["reconciliationStatus"] = "partial"
+                    bounded_envelopes.append({
+                        **env_item,
+                        "observations": sub_slice,
+                        "runStatus": env_item["runStatus"] if is_last_slice else "partial",
+                        "coverage": cov_copy,
+                        "cursor": f"{base_cursor}-part-{s_idx + 1}",
+                    })
+
             chunks: list[list[dict[str, Any]]] = []
             cur_chunk: list[dict[str, Any]] = []
             cur_obs = 0
-            cur_bytes = 0
             for env_item in bounded_envelopes:
                 env_len = len(env_item["observations"])
-                env_bytes = _encoded_bytes(env_item)
+                next_idx = len(chunks)
                 if cur_chunk and (
                     cur_obs + env_len > stage_chunk_limit
                     or len(cur_chunk) >= stage_chunk_limit
-                    or cur_bytes + env_bytes > stage_byte_limit
+                    or _stage_payload_bytes(cur_chunk + [env_item], next_idx) > stage_byte_limit
                 ):
                     chunks.append(cur_chunk)
                     cur_chunk = []
                     cur_obs = 0
-                    cur_bytes = 0
                 cur_chunk.append(env_item)
                 cur_obs += env_len
-                cur_bytes += env_bytes
             if cur_chunk:
                 chunks.append(cur_chunk)
 
-            if len(chunks) <= MAX_POD_STAGED_CHUNKS:
-                import_id = f"imp_{uuid.uuid4().hex[:24]}"
-                try:
-                    for chunk_idx, chunk_groups in enumerate(chunks):
-                        st_status, _ = self._request_json(
-                            "POST",
-                            "/api/measurement/imports/stage",
-                            payload={
-                                "tenantId": tenant_id,
-                                "importId": import_id,
-                                "chunkIndex": chunk_idx,
-                                "groups": chunk_groups,
-                            },
-                        )
-                        if st_status not in (200, 201):
-                            raise MeasurementUnavailableError(f"Failed to stage import chunk {chunk_idx} (HTTP {st_status})")
-                except Exception:
-                    # Staging never writes to ms_observations; best-effort discard staged chunks and roll back cleanly!
-                    try:
-                        self._request_json(
-                            "POST",
-                            f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/abort",
-                            payload={"tenantId": tenant_id},
-                        )
-                    except Exception:
-                        pass
-                    raise
-
-                try:
-                    c_status, c_body = self._request_json(
-                        "POST",
-                        f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/commit",
-                        payload={"tenantId": tenant_id, "expectedChunks": len(chunks)},
+            # Fail closed BEFORE staging chunk 0 if plan exceeds pod limits; NEVER silently downgrade to sequential writes!
+            if len(chunks) > MAX_POD_STAGED_CHUNKS:
+                raise ValueError(
+                    f"Atomic staged import requires {len(chunks)} chunks, exceeding pod limit of "
+                    f"{MAX_POD_STAGED_CHUNKS} chunks; split the import rather than downgrading to non-atomic writes"
+                )
+            for chunk_idx, chunk_groups in enumerate(chunks):
+                payload_bytes = _stage_payload_bytes(chunk_groups, chunk_idx)
+                if payload_bytes > stage_byte_limit:
+                    raise ValueError(
+                        f"Staged import chunk {chunk_idx} size ({payload_bytes} bytes) exceeds {stage_byte_limit}-byte limit"
                     )
-                except ValueError:
-                    # Pod rolled back the atomic commit on 400/409; best-effort discard staged chunks
-                    try:
-                        self._request_json(
-                            "POST",
-                            f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/abort",
-                            payload={"tenantId": tenant_id},
-                        )
-                    except Exception:
-                        pass
-                    raise
-                except MeasurementUnavailableError as exc:
-                    exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
-                    raise
-                if c_status != 200 or not isinstance(c_body, dict):
-                    err = MeasurementUnavailableError(f"Staged import commit failed with HTTP {c_status}")
-                    err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
-                    raise err
-                return {
-                    "inserted": int(c_body.get("inserted", 0)),
-                    "duplicates": int(c_body.get("replayedNoop", 0)),
-                }
+
+            try:
+                for chunk_idx, chunk_groups in enumerate(chunks):
+                    st_status, _ = self._request_json(
+                        "POST",
+                        "/api/measurement/imports/stage",
+                        payload={
+                            "tenantId": tenant_id,
+                            "importId": import_id,
+                            "chunkIndex": chunk_idx,
+                            "groups": chunk_groups,
+                        },
+                    )
+                    if st_status not in (200, 201):
+                        raise MeasurementUnavailableError(f"Failed to stage import chunk {chunk_idx} (HTTP {st_status})")
+            except Exception:
+                # Staging never writes to ms_observations; best-effort discard staged chunks and roll back cleanly!
+                try:
+                    self._request_json(
+                        "POST",
+                        f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/abort",
+                        payload={"tenantId": tenant_id},
+                    )
+                except Exception:
+                    pass
+                raise
+
+            try:
+                c_status, c_body = self._request_json(
+                    "POST",
+                    f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/commit",
+                    payload={"tenantId": tenant_id, "expectedChunks": len(chunks)},
+                )
+            except ValueError:
+                # Pod rolled back the atomic commit on 400/409; best-effort discard staged chunks
+                try:
+                    self._request_json(
+                        "POST",
+                        f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/abort",
+                        payload={"tenantId": tenant_id},
+                    )
+                except Exception:
+                    pass
+                raise
+            except MeasurementUnavailableError as exc:
+                exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+                raise
+            return _parse_publish_counts(c_status, c_body, context="Staged import commit")
 
         # Exhaustive preflight conflict check for multi-group or multi-chunk fallback operations BEFORE any write.
         needs_preflight = len(groups) > 1 or any(len(v) > self.config.batch_size for _k, v in groups)
@@ -1299,7 +1380,7 @@ class MeasurementPodClient:
                                 "observations": chunk,
                                 "coverage": {
                                     "status": cov_status,
-                                    "reconciliationStatus": "matched",
+                                    "reconciliationStatus": "partial" if cov_status == "partial" else "matched",
                                     "freshnessAt": f"{max_end}T00:00:00Z",
                                 },
                             },
@@ -1324,12 +1405,9 @@ class MeasurementPodClient:
                     except MeasurementUnavailableError as exc:
                         exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
                         raise
-                    if status != 200 or not isinstance(body, dict):
-                        err = MeasurementUnavailableError(f"Ingest failed with HTTP {status}")
-                        err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
-                        raise err
-                    total_inserted += int(body.get("inserted", 0))
-                    total_duplicates += int(body.get("replayedNoop", 0))
+                    counts = _parse_publish_counts(status, body, context="Ingest")
+                    total_inserted += counts["inserted"]
+                    total_duplicates += counts["duplicates"]
         except Exception as exc:
             # Once ANY ingest call has been attempted in this operation, preserve staged local
             # evidence bytes regardless of which subsequent group/run/resource step fails!
@@ -1477,8 +1555,9 @@ class MeasurementPodClient:
 
         Requires:
         1. Explicit per-resource `rawEvidenceAllowed: true` in ORRERY_MEASUREMENT_RESOURCE_MAP,
-        2. A dedicated `ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN` (aggregate read token alone fails closed),
-        3. Pod-side verification that the evidence handle exists for `(tenant_id, resource_id)` with exact `sha256`.
+        2. A dedicated `ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN` distinct from the aggregate token,
+        3. Pod-side authoritative `evidence:read` capability check via `/api/measurement/evidence/:id/authorize`
+           verifying `(tenant_id, resource_id)` ownership and exact `sha256`.
         """
         mapping = self.config.resolve_by_target(tenant_id, resource_id)
         if mapping is None or not mapping.raw_evidence_allowed:
@@ -1487,15 +1566,22 @@ class MeasurementPodClient:
             raise MeasurementPodAuthError(
                 "Raw evidence download requires a dedicated ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN"
             )
+        if hmac.compare_digest(self.config.raw_evidence_token.strip(), self.config.bearer_token.strip()):
+            raise MeasurementPodAuthError(
+                "ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN must be distinct from ORRERY_MEASUREMENT_POD_TOKEN"
+            )
         self.verify_version()
-        meta = self.query_evidence_metadata(
-            evidence_id,
-            tenant_id,
-            _verify=False,
+        tid = tenant_id.strip()
+        status, meta = self._request_json(
+            "GET",
+            f"/api/measurement/evidence/{urllib.parse.quote(evidence_id, safe='')}/authorize",
+            query={"tenantId": tid},
             token_override=self.config.raw_evidence_token,
         )
-        if meta is None:
-            raise MeasurementPodAuthError("Evidence metadata not found or not authorized for tenant")
+        if status == 404 or not isinstance(meta, dict):
+            raise MeasurementPodAuthError("Evidence download capability not granted or handle not found")
+        if status != 200:
+            raise MeasurementUnavailableError(f"Evidence authorization check failed (HTTP {status})")
         if (
             meta.get("tenantId") != tenant_id
             or meta.get("resourceId") != resource_id

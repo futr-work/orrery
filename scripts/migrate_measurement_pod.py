@@ -27,7 +27,7 @@ import time
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from measurement import PRIORITY_DOMAINS, _observation, _previous, _weekly_search  # noqa: E402
+from measurement import PRIORITY_DOMAINS, _observation, build_overview_from_rows  # noqa: E402
 from measurement_pod import (  # noqa: E402
     MeasurementPodClient,
     MeasurementPodConfig,
@@ -35,6 +35,7 @@ from measurement_pod import (  # noqa: E402
     PINNED_MEASUREMENT_API_VERSION,
     evidence_id_for_ref,
     format_decimal_ratio,
+    infer_source_name,
     parse_resource_map,
     sanitize_evidence_ref,
 )
@@ -205,44 +206,12 @@ def _snapshot_data(snapshot_path: Path, manifest_path: Path) -> dict[str, Any]:
     }
 
 
-def _overview_from_rows(rows: list[dict[str, Any]], declared_domains: set[str], membership: dict[str, Any]) -> dict[str, Any]:
-    by_domain: dict[str, dict[tuple[str, str, str], list[dict[str, Any]]]] = {d: {} for d in declared_domains}
-    for obs in rows:
-        by_series = by_domain.setdefault(obs["domain"], {})
-        by_series.setdefault((obs["metric"], obs["scope"], obs["method"]), []).append(obs)
-    properties = []
-    for domain, series in sorted(by_domain.items()):
-        summaries = []
-        for _key, observations in sorted(series.items()):
-            latest = observations[0]
-            prior = _previous(latest, observations[1:])
-            previous = prior["value"] if prior else None
-            value = latest["value"]
-            summaries.append({
-                **latest,
-                "previous": previous,
-                "previous_window": prior["window"] if prior else None,
-                "previous_denominator": prior["denominator"] if prior else None,
-                "previous_evidence": prior["evidence"] if prior else None,
-                "delta": value - previous if value is not None and previous is not None else None,
-                "history": observations,
-            })
-        missing = sorted(set(ORRERY_METRIC_DEFINITIONS) - {k[0] for k in series})
-        properties.append({
-            "domain": domain,
-            "inventory": membership.get(domain),
-            "series": summaries,
-            "missing_metrics": missing,
-        })
-    return {"properties": properties, "weekly_search": _weekly_search(properties)}
-
-
 def reconcile_snapshot_with_pod(
     snapshot_path: Path,
     manifest_path: Path,
     client: MeasurementPodClient,
 ) -> dict[str, Any]:
-    """Read-only reconciliation verifying stored values, evidence linkage, resource ownership, and weekly parity."""
+    """Read-only reconciliation verifying stored values, evidence linkage, provenance, comparability, and runtime projection parity."""
     snap = _snapshot_data(snapshot_path, manifest_path)
     receipts = snap["receipts"]
     sources = snap["sources"]
@@ -255,7 +224,7 @@ def reconcile_snapshot_with_pod(
     for rec in receipts:
         expected_by_id[rec[:7]] = rec[7:]
 
-    pod_rows, _cov, all_domains = client.read_observations(declared)
+    pod_rows, pod_cov, all_domains = client.read_observations(declared)
     actual_by_id: dict[tuple[Any, ...], dict[str, Any]] = {}
     duplicate_pod_identities = 0
     for row in pod_rows:
@@ -271,6 +240,7 @@ def reconcile_snapshot_with_pod(
     extra_in_pod = len(set(actual_by_id) - set(expected_by_id))
     value_mismatches = 0
     evidence_link_mismatches = 0
+    provenance_mismatches = 0
 
     for ident, exp_tail in expected_by_id.items():
         act_row = actual_by_id.get(ident)
@@ -311,18 +281,48 @@ def reconcile_snapshot_with_pod(
         if act_row.get("evidence_id") != expected_ev_id:
             evidence_link_mismatches += 1
 
-    # Compare weekly_search AND full current/previous/delta series projections (exact insertion-order parity)
+        expected_source = infer_source_name(metric)
+        expected_def_version = defn["version"]
+        if (
+            act_row.get("source") != expected_source
+            or act_row.get("definition_version") != expected_def_version
+            or act_row.get("comparable") is not True
+        ):
+            provenance_mismatches += 1
+
+    # Reuse the EXACT canonical runtime projection (including comparability suppression & weekly_search)
     snap_obs_rows = [
-        _observation({
-            "domain": r[0], "metric": r[1], "scope": r[2], "method": r[3],
-            "start_date": r[4], "end_date": r[5], "run_id": r[6],
-            "numerator": r[7], "denominator": r[8], "evidence": sanitize_evidence_ref(r[9]),
-        })
+        {
+            **_observation({
+                "domain": r[0], "metric": r[1], "scope": r[2], "method": r[3],
+                "start_date": r[4], "end_date": r[5], "run_id": r[6],
+                "numerator": r[7], "denominator": r[8], "evidence": sanitize_evidence_ref(r[9]),
+            }),
+            "source": infer_source_name(r[1]),
+            "definition_version": ORRERY_METRIC_DEFINITIONS[r[1]]["version"],
+            "comparable": True,
+            "incompatibility_reason": None,
+        }
         for r in snap["receipts_desc"]
     ]
-    snap_overview = _overview_from_rows(snap_obs_rows, declared, membership)
-    pod_overview = _overview_from_rows(pod_rows, all_domains, membership)
+    snap_overview = build_overview_from_rows(snap_obs_rows, declared, membership, authority="local")
+    pod_overview = build_overview_from_rows(
+        pod_rows,
+        all_domains,
+        membership,
+        authority="pod",
+        coverage_by_domain=pod_cov,
+        api_version=client.api_version,
+        tenants=client.config.all_tenants(),
+    )
     weekly_match = snap_overview["weekly_search"] == pod_overview["weekly_search"]
+
+    incompatible_series = sum(
+        1
+        for prop in pod_overview["properties"]
+        for s in prop["series"]
+        if s.get("comparable") is not True
+    )
 
     def _series_fingerprint(overview: dict[str, Any]) -> dict[str, list[tuple[Any, ...]]]:
         fp: dict[str, list[tuple[Any, ...]]] = {}
@@ -334,6 +334,8 @@ def reconcile_snapshot_with_pod(
                     s["numerator"], s["denominator"], s["value"], s["evidence"],
                     s["previous"], s["previous_window"], s["previous_denominator"], s["previous_evidence"],
                     s["delta"],
+                    s.get("source"), s.get("definition_version"),
+                    s.get("comparable"), s.get("incompatibility_reason"),
                 )
                 for s in prop["series"]
             ]
@@ -387,6 +389,8 @@ def reconcile_snapshot_with_pod(
         and extra_in_pod == 0
         and value_mismatches == 0
         and evidence_link_mismatches == 0
+        and provenance_mismatches == 0
+        and incompatible_series == 0
         and duplicate_pod_identities == 0
         and len(corrupted_sources) == 0
         and missing_evidence_handles == 0
@@ -402,6 +406,8 @@ def reconcile_snapshot_with_pod(
         "extra_in_pod": extra_in_pod,
         "value_mismatches": value_mismatches,
         "evidence_link_mismatches": evidence_link_mismatches,
+        "provenance_mismatches": provenance_mismatches,
+        "incompatible_series": incompatible_series,
         "duplicate_pod_identities": duplicate_pod_identities,
         "weekly_search_match": weekly_match,
         "series_projection_match": series_projection_match,

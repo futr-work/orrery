@@ -438,53 +438,78 @@ class MeasurementService:
         else:
             rows = [_observation(row) for row in local_rows]
 
-        by_domain = {domain: {} for domain in domains}
-        for obs in rows:
-            by_series = by_domain.setdefault(obs["domain"], {})
-            key = (obs["metric"], obs["scope"], obs["method"])
-            by_series.setdefault(key, []).append(obs)
+        return build_overview_from_rows(
+            rows,
+            domains,
+            membership,
+            authority=self.authority,
+            coverage_by_domain=coverage_by_domain,
+            api_version=self.pod_client.api_version if self.pod_client is not None else None,
+            tenants=self.pod_client.config.all_tenants() if self.pod_client is not None else None,
+        )
 
-        properties = []
-        for domain, series in sorted(by_domain.items()):
-            summaries = []
-            for key, observations in sorted(series.items()):
-                latest = observations[0]
-                prior = _previous(latest, observations[1:])
-                previous = prior["value"] if prior else None
-                value = latest["value"]
-                compatible = bool(latest.get("comparable", True))
-                incompat_reason = latest.get("incompatibility_reason")
-                if not compatible:
-                    previous = None
-                    prior = None
-                    delta = None
-                else:
-                    delta = value - previous if value is not None and previous is not None else None
-                summaries.append({**latest, "previous": previous,
-                                  "previous_window": prior["window"] if prior else None,
-                                  "previous_denominator": prior["denominator"] if prior else None,
-                                  "previous_evidence": prior["evidence"] if prior else None,
-                                  "delta": delta,
-                                  "comparable": compatible,
-                                  "incompatibility_reason": incompat_reason,
-                                  "history": observations})
-            missing = sorted(set(METRIC_UNITS) - {key[0] for key in series})
-            prop_entry = {
-                "domain": domain,
-                "inventory": membership.get(domain),
-                "series": summaries,
-                "missing_metrics": missing,
-            }
-            if self.authority == "pod":
-                prop_entry["coverage"] = coverage_by_domain.get(domain, [])
-            properties.append(prop_entry)
 
-        result = {"properties": properties, "weekly_search": _weekly_search(properties)}
-        if self.authority == "pod":
-            result["authority"] = "pod"
-            result["api_version"] = self.pod_client.api_version
-            result["tenants"] = self.pod_client.config.all_tenants()
-        return result
+def build_overview_from_rows(
+    rows,
+    domains,
+    membership,
+    *,
+    authority="local",
+    coverage_by_domain=None,
+    api_version=None,
+    tenants=None,
+):
+    """Canonical runtime overview projection (shared by MeasurementService.overview and migration reconciliation)."""
+    cov_map = coverage_by_domain or {}
+    by_domain = {domain: {} for domain in domains}
+    for obs in rows:
+        by_series = by_domain.setdefault(obs["domain"], {})
+        key = (obs["metric"], obs["scope"], obs["method"])
+        by_series.setdefault(key, []).append(obs)
+
+    properties = []
+    for domain, series in sorted(by_domain.items()):
+        summaries = []
+        for key, observations in sorted(series.items()):
+            latest = observations[0]
+            prior = _previous(latest, observations[1:])
+            previous = prior["value"] if prior else None
+            value = latest["value"]
+            compatible = bool(latest.get("comparable", True))
+            incompat_reason = latest.get("incompatibility_reason")
+            if not compatible:
+                previous = None
+                prior = None
+                delta = None
+            else:
+                delta = value - previous if value is not None and previous is not None else None
+            summaries.append({**latest, "previous": previous,
+                              "previous_window": prior["window"] if prior else None,
+                              "previous_denominator": prior["denominator"] if prior else None,
+                              "previous_evidence": prior["evidence"] if prior else None,
+                              "delta": delta,
+                              "comparable": compatible,
+                              "incompatibility_reason": incompat_reason,
+                              "history": observations})
+        missing = sorted(set(METRIC_UNITS) - {key[0] for key in series})
+        prop_entry = {
+            "domain": domain,
+            "inventory": membership.get(domain),
+            "series": summaries,
+            "missing_metrics": missing,
+        }
+        if authority == "pod":
+            prop_entry["coverage"] = cov_map.get(domain, [])
+        properties.append(prop_entry)
+
+    result = {"properties": properties, "weekly_search": _weekly_search(properties)}
+    if authority == "pod":
+        result["authority"] = "pod"
+        if api_version is not None:
+            result["api_version"] = api_version
+        if tenants is not None:
+            result["tenants"] = tenants
+    return result
 
 
 def _weekly_search(properties):
