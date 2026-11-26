@@ -155,7 +155,18 @@ def _open_readonly_snapshot(snapshot_path: Path, manifest_path: Path) -> sqlite3
 
 def _snapshot_data(snapshot_path: Path, manifest_path: Path) -> dict[str, Any]:
     with closing(_open_readonly_snapshot(snapshot_path, manifest_path)) as conn:
-        receipts = [
+        receipts_asc = [
+            (
+                row["domain"], row["metric"], row["scope"], row["method"],
+                row["start_date"], row["end_date"], row["run_id"],
+                row["numerator"], row["denominator"], row["evidence"],
+            )
+            for row in conn.execute(
+                "SELECT domain, metric, scope, method, start_date, end_date, run_id, numerator, denominator, evidence "
+                "FROM measurement_receipts ORDER BY rowid ASC"
+            ).fetchall()
+        ]
+        receipts_desc = [
             (
                 row["domain"], row["metric"], row["scope"], row["method"],
                 row["start_date"], row["end_date"], row["run_id"],
@@ -186,7 +197,8 @@ def _snapshot_data(snapshot_path: Path, manifest_path: Path) -> dict[str, Any]:
         }
     declared = set(PRIORITY_DOMAINS) | portfolio_domains | project_domains
     return {
-        "receipts": receipts,
+        "receipts": receipts_asc,
+        "receipts_desc": receipts_desc,
         "sources": sources,
         "declared_domains": declared,
         "membership": membership,
@@ -299,18 +311,37 @@ def reconcile_snapshot_with_pod(
         if act_row.get("evidence_id") != expected_ev_id:
             evidence_link_mismatches += 1
 
-    # Compare weekly_search projections
+    # Compare weekly_search AND full current/previous/delta series projections (exact insertion-order parity)
     snap_obs_rows = [
         _observation({
             "domain": r[0], "metric": r[1], "scope": r[2], "method": r[3],
             "start_date": r[4], "end_date": r[5], "run_id": r[6],
             "numerator": r[7], "denominator": r[8], "evidence": sanitize_evidence_ref(r[9]),
         })
-        for r in receipts
+        for r in snap["receipts_desc"]
     ]
     snap_overview = _overview_from_rows(snap_obs_rows, declared, membership)
     pod_overview = _overview_from_rows(pod_rows, all_domains, membership)
     weekly_match = snap_overview["weekly_search"] == pod_overview["weekly_search"]
+
+    def _series_fingerprint(overview: dict[str, Any]) -> dict[str, list[tuple[Any, ...]]]:
+        fp: dict[str, list[tuple[Any, ...]]] = {}
+        for prop in overview["properties"]:
+            rows_fp = [
+                (
+                    s["metric"], s["scope"], s["method"],
+                    s["start_date"], s["end_date"], s["run_id"],
+                    s["numerator"], s["denominator"], s["value"], s["evidence"],
+                    s["previous"], s["previous_window"], s["previous_denominator"], s["previous_evidence"],
+                    s["delta"],
+                )
+                for s in prop["series"]
+            ]
+            if rows_fp:
+                fp[prop["domain"]] = rows_fp
+        return fp
+
+    series_projection_match = _series_fingerprint(snap_overview) == _series_fingerprint(pod_overview)
 
     # Verify every receipt-referenced source blob: pod metadata, tenantId, resourceId ownership, byteSize & SHA-256
     referenced_by_domain: dict[str, set[str]] = {}
@@ -360,6 +391,7 @@ def reconcile_snapshot_with_pod(
         and len(corrupted_sources) == 0
         and missing_evidence_handles == 0
         and weekly_match
+        and series_projection_match
     )
     return {
         "reconciled": ok,
@@ -372,6 +404,7 @@ def reconcile_snapshot_with_pod(
         "evidence_link_mismatches": evidence_link_mismatches,
         "duplicate_pod_identities": duplicate_pod_identities,
         "weekly_search_match": weekly_match,
+        "series_projection_match": series_projection_match,
         "snapshot_sources": len(sources),
         "referenced_sources": len(referenced_by_domain),
         "unreferenced_sources": unreferenced_sources,

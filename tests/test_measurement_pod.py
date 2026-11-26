@@ -63,10 +63,13 @@ class _FakeMeasurementPodState:
         self.force_500 = False
         self.fail_on_ingest_call: int | None = None
         self.fail_on_run_call: int | None = None
+        self.fail_on_stage_call: int | None = None
         self.fail_run_status: int = 500
         self.commit_then_drop_response = False
         self.ingest_call_count = 0
         self.run_call_count = 0
+        self.stage_call_count = 0
+        self.next_record_seq = 0
         self.force_oversized = False
         self.redirect_to: str | None = None
         self.resources: dict[tuple[str, str], dict] = {}
@@ -76,6 +79,7 @@ class _FakeMeasurementPodState:
         # Global PRIMARY KEY on evidence_id (mirrors real pods/measurement schema.sql!)
         self.evidence_by_id: dict[str, dict] = {}
         self.observations: dict[tuple[str, str], dict] = {}
+        self.staged_imports: dict[tuple[str, str], dict[int, list[dict]]] = {}
         self.coverage: dict[tuple[str, str, str, str, str], dict] = {}
         self.events: list[dict] = []
         self._lock = threading.RLock()
@@ -199,9 +203,9 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
             tenant_id = str(payload.get("tenantId") or "")
             path = urllib.parse.urlsplit(self.path).path
-            if path == "/api/measurement/ingest-atomic":
+            if path in ("/api/measurement/ingest-atomic", "/api/measurement/imports/stage"):
                 groups = payload.get("groups")
-                if not isinstance(groups, list) or not 1 <= len(groups) <= 100:
+                if not isinstance(groups, list) or not 1 <= len(groups) <= 1000:
                     self._send(400, {"error": "invalid groups"})
                     return
                 for g in groups:
@@ -211,6 +215,11 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                     if err:
                         self._send(code, {"error": err})
                         return
+            elif path.startswith("/api/measurement/imports/") and (path.endswith("/commit") or path.endswith("/abort")):
+                code, err = state._auth_ok(self.headers.get("Authorization"), tenant_id, resource_id=None)
+                if err and state.allowed_resources is None:
+                    self._send(code, {"error": err})
+                    return
             else:
                 rid = payload.get("resourceId")
                 code, err = state._auth_ok(self.headers.get("Authorization"), tenant_id, resource_id=rid)
@@ -248,10 +257,40 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                 if path.endswith("/attempts"):
                     self._send(201, {"attemptId": "att_1", **payload})
                     return
-                if path == "/api/measurement/ingest-atomic":
-                    groups = payload["groups"]
+                if path == "/api/measurement/imports/stage":
+                    state.stage_call_count += 1
+                    if state.fail_on_stage_call is not None and state.stage_call_count == state.fail_on_stage_call:
+                        self._send(500, {"error": "simulated stage failure"})
+                        return
+                    imp_id = str(payload["importId"])
+                    c_idx = int(payload["chunkIndex"])
+                    chunks = state.staged_imports.setdefault((tenant_id, imp_id), {})
+                    chunks[c_idx] = payload["groups"]
+                    self._send(201, {"importId": imp_id, "chunkIndex": c_idx, "existing": False})
+                    return
+                if path.startswith("/api/measurement/imports/") and path.endswith("/abort"):
+                    imp_id = urllib.parse.unquote(path.split("/api/measurement/imports/", 1)[1].rsplit("/abort", 1)[0])
+                    discarded = len(state.staged_imports.pop((tenant_id, imp_id), {}))
+                    self._send(200, {"aborted": True, "discardedChunks": discarded})
+                    return
+                if path == "/api/measurement/ingest-atomic" or (path.startswith("/api/measurement/imports/") and path.endswith("/commit")):
+                    is_staged_commit = path.endswith("/commit")
+                    if is_staged_commit:
+                        imp_id = urllib.parse.unquote(path.split("/api/measurement/imports/", 1)[1].rsplit("/commit", 1)[0])
+                        chunks = state.staged_imports.get((tenant_id, imp_id))
+                        if not chunks or len(chunks) != int(payload.get("expectedChunks") or 0):
+                            self._send(400, {"error": "incomplete staged import"})
+                            return
+                        groups = []
+                        for idx in range(len(chunks)):
+                            groups.extend(chunks[idx])
+                        max_obs = 20000
+                    else:
+                        imp_id = None
+                        groups = payload["groups"]
+                        max_obs = 1000
                     total_obs = sum(len(g.get("observations") or []) for g in groups)
-                    if total_obs > 1000:
+                    if total_obs > max_obs:
                         self._send(400, {"error": "exceeds atomic batch size"})
                         return
                     staged_ev: dict[str, dict] = {}
@@ -362,9 +401,13 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                         state.runs_by_idem[(tenant_id, r["idempotencyKey"])] = r
                     state.evidence_by_id.update(staged_ev)
                     for ikey, rec in staged_obs:
+                        state.next_record_seq += 1
+                        rec["recordSeq"] = state.next_record_seq
                         state.observations[ikey] = rec
                     for ckey, cval in staged_cov:
                         state.coverage[ckey] = cval
+                    if is_staged_commit and imp_id is not None:
+                        state.staged_imports.pop((tenant_id, imp_id), None)
                     if staged_obs:
                         state.events.append({
                             "cursor": len(state.events) + 1,
@@ -373,6 +416,7 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                             "eventType": "observation.recorded",
                         })
                     self._send(200, {
+                        **({"importId": imp_id} if is_staged_commit else {}),
                         "inserted": len(staged_obs),
                         "replayedNoop": replayed,
                         "groups": [{"runId": g["runId"], "evidenceId": g["evidence"]["evidenceId"]} for g in groups],
@@ -460,6 +504,8 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                         "resourceId": payload["resourceId"],
                     }
                     for ikey, rec in staged:
+                        state.next_record_seq += 1
+                        rec["recordSeq"] = state.next_record_seq
                         state.observations[ikey] = rec
                     if payload.get("coverage"):
                         cov = payload["coverage"]
@@ -1182,6 +1228,136 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
         rec = reconcile_snapshot_with_pod(snap_path, manifest_path, self.pod_client)
         self.assertFalse(rec["reconciled"])
         self.assertEqual(rec["value_mismatches"], 1)
+
+    def test_large_manual_gsc_zip_import_over_1000_rows_is_atomic_on_stage_failure(self):
+        # Build a valid GSC ZIP producing > 1,000 receipts (260 pages -> 1,072+ observations)
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("Chart.csv", "Date,Clicks,Impressions,CTR,Position\n2026-11-02,10,100,10%,4\n")
+            pages = ["Top pages,Clicks,Impressions,CTR,Position"]
+            for i in range(260):
+                pages.append(f"https://callfinix.com/p/{i},1,10,10%,4")
+            archive.writestr("Pages.csv", "\n".join(pages) + "\n")
+            archive.writestr("Queries.csv", "Top queries,Clicks,Impressions,CTR,Position\ncallfinix,10,100,10%,4\n")
+            archive.writestr("Filters.csv", "Filter,Value\nSearch type,Web\n")
+        big_zip = stream.getvalue()
+        digest = hashlib.sha256(big_zip).hexdigest()
+
+        svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
+        self.pod_state.observations.clear()
+        self.pod_state.stage_call_count = 0
+        self.pod_state.fail_on_stage_call = 2
+        with self.assertRaises(MeasurementUnavailableError):
+            import_receipt(svc, big_zip, "gsc", "callfinix.com", "https://callfinix.com/")
+        self.pod_state.fail_on_stage_call = None
+
+        # ZERO rows committed in pod, ZERO visible in overview, staged import discarded, local source rolled back!
+        self.assertEqual(len(self.pod_state.observations), 0)
+        self.assertEqual(len(self.pod_state.staged_imports), 0)
+        cf = next(p for p in svc.overview()["properties"] if p["domain"] == "callfinix.com")
+        self.assertEqual(cf["series"], [])
+        with closing(svc.store._connect()) as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM measurement_sources WHERE digest=?", (digest,)).fetchone()[0], 0
+            )
+
+        # Clean retry commits all 1,048+ observations atomically in ONE commit transaction!
+        res = import_receipt(svc, big_zip, "gsc", "callfinix.com", "https://callfinix.com/")
+        self.assertGreater(res["inserted"], 1000)
+        self.assertEqual(len(self.pod_state.observations), res["inserted"])
+
+    def test_same_window_tie_break_preserves_insertion_order_across_migration_and_post_cutover(self):
+        local_svc = MeasurementService(self.store, authority="local")
+        ev = "sha256:" + "c" * 64
+        # Insert z-first=1, then a-second=0 for the exact same window
+        local_svc.record({
+            "domain": "callfinix.com", "metric": "gsc_indexed", "scope": "https://callfinix.com/tie",
+            "method": "url_inspection", "start_date": "2026-11-10", "end_date": "2026-11-10",
+            "run_id": "z-first", "numerator": 1, "denominator": 1, "evidence": ev,
+        })
+        local_svc.record({
+            "domain": "callfinix.com", "metric": "gsc_indexed", "scope": "https://callfinix.com/tie",
+            "method": "url_inspection", "start_date": "2026-11-10", "end_date": "2026-11-10",
+            "run_id": "a-second", "numerator": 0, "denominator": 1, "evidence": ev,
+        })
+        local_series = next(
+            s for p in local_svc.overview()["properties"] if p["domain"] == "callfinix.com"
+            for s in p["series"] if s["scope"] == "https://callfinix.com/tie"
+        )
+        self.assertEqual((local_series["run_id"], local_series["value"]), ("a-second", 0.0))
+
+        snap_path = self.data_dir / "tie-snap.sqlite3"
+        manifest_path = self.data_dir / "tie-snap.manifest.json"
+        create_protected_snapshot(self.data_dir / "orrery.sqlite3", snap_path, manifest_path)
+        mig = migrate_snapshot_to_pod(snap_path, manifest_path, self.pod_client, verify_replay=True)
+        self.assertTrue(mig["reconciliation"]["reconciled"], mig)
+        self.assertTrue(mig["reconciliation"]["series_projection_match"])
+
+        pod_svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
+        pod_series = next(
+            s for p in pod_svc.overview()["properties"] if p["domain"] == "callfinix.com"
+            for s in p["series"] if s["scope"] == "https://callfinix.com/tie"
+        )
+        self.assertEqual((pod_series["run_id"], pod_series["value"]), ("a-second", 0.0))
+
+        # Post-cutover writes also preserve insertion order: z-post=1 then a-post=0 -> displays 0 (a-post)
+        pod_svc.record({
+            "domain": "mediwells.com", "metric": "gsc_indexed", "scope": "https://mediwells.com/tie",
+            "method": "url_inspection", "start_date": "2026-11-11", "end_date": "2026-11-11",
+            "run_id": "z-post", "numerator": 1, "denominator": 1, "evidence": ev,
+        })
+        pod_svc.record({
+            "domain": "mediwells.com", "metric": "gsc_indexed", "scope": "https://mediwells.com/tie",
+            "method": "url_inspection", "start_date": "2026-11-11", "end_date": "2026-11-11",
+            "run_id": "a-post", "numerator": 0, "denominator": 1, "evidence": ev,
+        })
+        mw_series = next(
+            s for p in pod_svc.overview()["properties"] if p["domain"] == "mediwells.com"
+            for s in p["series"] if s["scope"] == "https://mediwells.com/tie"
+        )
+        self.assertEqual((mw_series["run_id"], mw_series["value"]), ("a-post", 0.0))
+
+    def test_101_distinct_evidence_group_batch_commits_atomically(self):
+        svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
+        batch_101 = [
+            {
+                "domain": "callfinix.com", "metric": "gsc_clicks", "scope": f"page:/g101/{i}",
+                "method": "gsc:web", "start_date": "2026-11-12", "end_date": "2026-11-12",
+                "run_id": f"g101-{i}", "numerator": i, "evidence": f"distinct-report-{i}",
+            }
+            for i in range(101)
+        ]
+        self.assertEqual(svc.record_many(batch_101), {"inserted": 101, "duplicates": 0})
+        self.assertEqual(svc.record_many(batch_101), {"inserted": 0, "duplicates": 101})
+
+    def test_returned_opaque_evidence_ref_replays_unchanged(self):
+        svc = MeasurementService(self.store, authority="pod", pod_client=self.pod_client)
+        private_ref = "/Users/admin/private/url-inspection-report-42.json"
+        self.assertEqual(
+            svc.record({
+                "domain": "callfinix.com", "metric": "gsc_indexed", "scope": "https://callfinix.com/opaque",
+                "method": "url_inspection", "start_date": "2026-11-13", "end_date": "2026-11-13",
+                "run_id": "opaque-1", "numerator": 1, "denominator": 1, "evidence": private_ref,
+            }),
+            {"inserted": 1, "duplicates": 0},
+        )
+        ov = svc.overview()
+        self.assertNotIn(private_ref, json.dumps(ov))
+        series = next(
+            s for p in ov["properties"] if p["domain"] == "callfinix.com"
+            for s in p["series"] if s["scope"] == "https://callfinix.com/opaque"
+        )
+        self.assertTrue(series["evidence"].startswith("evidence:ev_"))
+        # Replaying the exact returned fields from overview() MUST succeed as an idempotent no-op!
+        self.assertEqual(
+            svc.record({
+                "domain": "callfinix.com", "metric": series["metric"], "scope": series["scope"],
+                "method": series["method"], "start_date": series["start_date"], "end_date": series["end_date"],
+                "run_id": series["run_id"], "numerator": series["numerator"],
+                "denominator": series["denominator"], "evidence": series["evidence"],
+            }),
+            {"inserted": 0, "duplicates": 1},
+        )
 
 
 if __name__ == "__main__":

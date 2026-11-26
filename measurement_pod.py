@@ -21,6 +21,7 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 
 PINNED_MEASUREMENT_API_VERSION = "2026-07-28"
@@ -33,11 +34,13 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_POD_BATCH_OBSERVATIONS = 500
 MAX_POD_ATOMIC_OBSERVATIONS = 1000
-MAX_POD_ATOMIC_GROUPS = 100
+MAX_POD_ATOMIC_GROUPS = 1000
+MAX_POD_STAGED_OBSERVATIONS = 20_000
+MAX_POD_STAGED_CHUNKS = 50
 DEFAULT_PAGE_LIMIT = 500
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SHA256_PREFIX_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
-_OPAQUE_EVIDENCE_RE = re.compile(r"^evidence:ev_[0-9a-f]{32}$")
+_OPAQUE_EVIDENCE_RE = re.compile(r"^evidence:ev_([0-9a-f]{64})$")
 
 
 class MeasurementUnavailableError(RuntimeError):
@@ -441,23 +444,27 @@ def format_decimal_ratio(numerator: int | float, denominator: int) -> str:
 
 
 def sanitize_evidence_ref(evidence_ref: str) -> str:
-    """Return an opaque browser-safe evidence identifier (idempotent); never expose raw private paths."""
+    """Return an opaque browser-safe evidence identifier (idempotent & replayable); never expose raw private paths."""
     cleaned = evidence_ref.strip()
     match = _SHA256_PREFIX_RE.fullmatch(cleaned)
     if match:
         return f"sha256:{match.group(1)}"
-    if _OPAQUE_EVIDENCE_RE.fullmatch(cleaned):
+    opaque_match = _OPAQUE_EVIDENCE_RE.fullmatch(cleaned)
+    if opaque_match:
         return cleaned
     digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
-    return f"evidence:ev_{digest[:32]}"
+    return f"evidence:ev_{digest}"
 
 
 def evidence_id_for_ref(evidence_ref: str, *, tenant_id: str, resource_id: str) -> tuple[str, str]:
     """Return globally collision-free (tenant/resource-scoped evidenceId, content sha256)."""
     cleaned = evidence_ref.strip()
     match = _SHA256_PREFIX_RE.fullmatch(cleaned)
+    opaque_match = _OPAQUE_EVIDENCE_RE.fullmatch(cleaned)
     if match:
         digest = match.group(1)
+    elif opaque_match:
+        digest = opaque_match.group(1)
     else:
         digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
     scoped_payload = json.dumps([tenant_id, resource_id, digest], separators=(",", ":"), ensure_ascii=True)
@@ -622,6 +629,7 @@ def observation_to_receipt_row(
         "evidence": evidence_ref,
         "value": value,
         "value_status": "unknown" if is_unknown else "measured",
+        "_record_seq": int(point.get("recordSeq") or 0),
         "stored_value_num": point.get("valueNum"),
         "stored_value_text": point.get("valueText"),
         "unit": (ORRERY_METRIC_DEFINITIONS.get(metric) or {}).get("unit", "unknown"),
@@ -873,20 +881,20 @@ class MeasurementPodClient:
 
     def _preflight_conflict_check(
         self,
-        groups: dict[tuple[str, str, str], list[tuple[Any, ...]]],
+        groups: list[tuple[tuple[str, str, str], list[tuple[Any, ...]]]],
         *,
         source_meta: dict[str, tuple[int, str]] | None = None,
         legacy_context: str = "unknown",
     ) -> None:
         """Exhaustively check evidence metadata and exact canonical observation payloads BEFORE writing."""
         # 1. Check evidence handle metadata conflicts across every group
-        for (domain, _source_name, evidence_ref), _items in groups.items():
+        for (domain, _source_name, evidence_ref), _items in groups:
             mapping = self.config.resolve_resource(domain)
             self._resolve_evidence_handle(evidence_ref, mapping=mapping, source_meta=source_meta)
 
         # 2. Check existing observations across every target (domain, metric) using exact canonical equality
         by_dm: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
-        for items in groups.values():
+        for _key, items in groups:
             for rec in items:
                 by_dm.setdefault((rec[0], rec[1]), []).append(rec)
 
@@ -967,19 +975,27 @@ class MeasurementPodClient:
                 raise ValueError("conflicting replay: the run already recorded different evidence or values")
             seen[identity] = tail
 
-        # Group strictly by (domain, metric-derived source_name, evidence) so batch composition
-        # never alters source identity across replays.
-        groups: dict[tuple[str, str, str], list[tuple[Any, ...]]] = {}
+        # Group contiguous runs by (domain, metric-derived source_name, evidence) so batch composition
+        # never alters source identity AND insertion order (recordSeq) is preserved 100% faithfully.
+        groups: list[tuple[tuple[str, str, str], list[tuple[Any, ...]]]] = []
         for rec in receipts:
             key = (rec[0], infer_source_name(rec[1]), rec[9])
-            groups.setdefault(key, []).append(rec)
+            if groups and groups[-1][0] == key:
+                groups[-1][1].append(rec)
+            else:
+                groups.append((key, [rec]))
 
-        tenants = {self.config.resolve_resource(domain).tenant_id for (domain, _, _) in groups}
+        tenants = {self.config.resolve_resource(domain).tenant_id for (domain, _, _), _items in groups}
         needs_multi_or_large = len(groups) > 1 or len(receipts) > self.config.batch_size
         can_use_atomic = (
             len(tenants) == 1
             and len(groups) <= MAX_POD_ATOMIC_GROUPS
             and len(receipts) <= self.config.max_atomic_observations
+        )
+        can_use_staged_atomic = (
+            len(tenants) == 1
+            and self.config.max_atomic_observations > 0
+            and len(receipts) <= MAX_POD_STAGED_OBSERVATIONS
         )
 
         if not allow_multi_group and needs_multi_or_large and not can_use_atomic:
@@ -993,12 +1009,13 @@ class MeasurementPodClient:
         # Revalidate pod version fail-closed at every operation boundary.
         self.verify_version()
 
-        # Single-tenant multi-group or 501..1000 batches commit atomically in ONE pod transaction (#11)
-        if needs_multi_or_large and can_use_atomic:
-            tenant_id = next(iter(tenants))
-            self.ensure_definitions(tenant_id)
-            atomic_groups: list[dict[str, Any]] = []
-            for (domain, source_name, evidence_ref), items in groups.items():
+        def _build_atomic_group_envelopes(
+            run_groups: list[tuple[tuple[str, str, str], list[tuple[Any, ...]]]],
+            *,
+            max_obs_per_envelope: int,
+        ) -> list[dict[str, Any]]:
+            envelopes: list[dict[str, Any]] = []
+            for (domain, source_name, evidence_ref), items in run_groups:
                 mapping = self.ensure_resource(domain)
                 min_start = min(r[4] for r in items)
                 max_end = max(r[5] for r in items)
@@ -1028,24 +1045,38 @@ class MeasurementPodClient:
                     receipt_to_observation(r, legacy_context=legacy_context)
                     for r in items
                 ]
-                cov_status = _coverage_status_for_items(observations, is_last=True)
-                atomic_groups.append({
-                    "resourceId": mapping.resource_id,
-                    "source": source_name,
-                    "runId": pod_rid,
-                    "runIdempotencyKey": run_idem,
-                    "sourceResourceId": mapping.source_resource_id,
-                    "windowStart": min_start,
-                    "windowEnd": max_end,
-                    "runStatus": "succeeded",
-                    "evidence": ev_payload,
-                    "observations": observations,
-                    "coverage": {
-                        "status": cov_status,
-                        "reconciliationStatus": "matched",
-                        "freshnessAt": f"{max_end}T00:00:00Z",
-                    },
-                })
+                num_sub = (len(observations) + max_obs_per_envelope - 1) // max_obs_per_envelope
+                for sub_idx in range(num_sub):
+                    sub_obs = observations[sub_idx * max_obs_per_envelope : (sub_idx + 1) * max_obs_per_envelope]
+                    is_last = sub_idx == num_sub - 1
+                    cov_status = _coverage_status_for_items(observations, is_last=is_last)
+                    env_entry: dict[str, Any] = {
+                        "resourceId": mapping.resource_id,
+                        "source": source_name,
+                        "runId": pod_rid,
+                        "runIdempotencyKey": run_idem,
+                        "sourceResourceId": mapping.source_resource_id,
+                        "windowStart": min_start,
+                        "windowEnd": max_end,
+                        "runStatus": "succeeded" if is_last else "partial",
+                        "evidence": ev_payload,
+                        "observations": sub_obs,
+                        "coverage": {
+                            "status": cov_status,
+                            "reconciliationStatus": "matched",
+                            "freshnessAt": f"{max_end}T00:00:00Z",
+                        },
+                    }
+                    if num_sub > 1:
+                        env_entry["cursor"] = f"chunk-{sub_idx + 1}-of-{num_sub}"
+                    envelopes.append(env_entry)
+            return envelopes
+
+        # Single-tenant multi-group or 501..1000 batches commit atomically in ONE pod transaction (#11)
+        if needs_multi_or_large and can_use_atomic:
+            tenant_id = next(iter(tenants))
+            self.ensure_definitions(tenant_id)
+            atomic_groups = _build_atomic_group_envelopes(groups, max_obs_per_envelope=self.config.max_atomic_observations)
             try:
                 status, body = self._request_json(
                     "POST",
@@ -1064,8 +1095,124 @@ class MeasurementPodClient:
                 "duplicates": int(body.get("replayedNoop", 0)),
             }
 
-        # Exhaustive preflight conflict check for multi-group or multi-chunk operations BEFORE any write.
-        needs_preflight = len(groups) > 1 or any(len(v) > self.config.batch_size for v in groups.values())
+        # Large single-tenant imports (1,001..20,000 observations): stage invisibly then commit atomically (#11)
+        if needs_multi_or_large and allow_multi_group and can_use_staged_atomic:
+            tenant_id = next(iter(tenants))
+            self.ensure_definitions(tenant_id)
+            stage_chunk_limit = min(self.config.batch_size, MAX_POD_BATCH_OBSERVATIONS)
+            stage_byte_limit = 1_000_000
+
+            def _encoded_bytes(obj: Any) -> int:
+                return max(
+                    len(json.dumps(obj, separators=(",", ":"), ensure_ascii=True).encode("utf-8")),
+                    len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")),
+                )
+
+            envelopes = _build_atomic_group_envelopes(groups, max_obs_per_envelope=stage_chunk_limit)
+            # Ensure no single envelope exceeds the pod's D1-safe serialized chunk byte budget
+            bounded_envelopes: list[dict[str, Any]] = []
+            for env_item in envelopes:
+                env_bytes = _encoded_bytes(env_item)
+                if env_bytes <= stage_byte_limit or len(env_item["observations"]) <= 1:
+                    bounded_envelopes.append(env_item)
+                else:
+                    obs_all = env_item["observations"]
+                    pieces = max(2, (env_bytes + stage_byte_limit - 1) // stage_byte_limit)
+                    step = max(1, (len(obs_all) + pieces - 1) // pieces)
+                    sub_slices = [obs_all[i : i + step] for i in range(0, len(obs_all), step)]
+                    for s_idx, sub_slice in enumerate(sub_slices):
+                        is_last_slice = s_idx == len(sub_slices) - 1
+                        cov_copy = dict(env_item["coverage"])
+                        if not is_last_slice:
+                            cov_copy["status"] = "partial"
+                        bounded_envelopes.append({
+                            **env_item,
+                            "observations": sub_slice,
+                            "runStatus": env_item["runStatus"] if is_last_slice else "partial",
+                            "coverage": cov_copy,
+                            "cursor": f"{env_item.get('cursor', 'chunk')}-part-{s_idx + 1}",
+                        })
+            chunks: list[list[dict[str, Any]]] = []
+            cur_chunk: list[dict[str, Any]] = []
+            cur_obs = 0
+            cur_bytes = 0
+            for env_item in bounded_envelopes:
+                env_len = len(env_item["observations"])
+                env_bytes = _encoded_bytes(env_item)
+                if cur_chunk and (
+                    cur_obs + env_len > stage_chunk_limit
+                    or len(cur_chunk) >= stage_chunk_limit
+                    or cur_bytes + env_bytes > stage_byte_limit
+                ):
+                    chunks.append(cur_chunk)
+                    cur_chunk = []
+                    cur_obs = 0
+                    cur_bytes = 0
+                cur_chunk.append(env_item)
+                cur_obs += env_len
+                cur_bytes += env_bytes
+            if cur_chunk:
+                chunks.append(cur_chunk)
+
+            if len(chunks) <= MAX_POD_STAGED_CHUNKS:
+                import_id = f"imp_{uuid.uuid4().hex[:24]}"
+                try:
+                    for chunk_idx, chunk_groups in enumerate(chunks):
+                        st_status, _ = self._request_json(
+                            "POST",
+                            "/api/measurement/imports/stage",
+                            payload={
+                                "tenantId": tenant_id,
+                                "importId": import_id,
+                                "chunkIndex": chunk_idx,
+                                "groups": chunk_groups,
+                            },
+                        )
+                        if st_status not in (200, 201):
+                            raise MeasurementUnavailableError(f"Failed to stage import chunk {chunk_idx} (HTTP {st_status})")
+                except Exception:
+                    # Staging never writes to ms_observations; best-effort discard staged chunks and roll back cleanly!
+                    try:
+                        self._request_json(
+                            "POST",
+                            f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/abort",
+                            payload={"tenantId": tenant_id},
+                        )
+                    except Exception:
+                        pass
+                    raise
+
+                try:
+                    c_status, c_body = self._request_json(
+                        "POST",
+                        f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/commit",
+                        payload={"tenantId": tenant_id, "expectedChunks": len(chunks)},
+                    )
+                except ValueError:
+                    # Pod rolled back the atomic commit on 400/409; best-effort discard staged chunks
+                    try:
+                        self._request_json(
+                            "POST",
+                            f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/abort",
+                            payload={"tenantId": tenant_id},
+                        )
+                    except Exception:
+                        pass
+                    raise
+                except MeasurementUnavailableError as exc:
+                    exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+                    raise
+                if c_status != 200 or not isinstance(c_body, dict):
+                    err = MeasurementUnavailableError(f"Staged import commit failed with HTTP {c_status}")
+                    err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+                    raise err
+                return {
+                    "inserted": int(c_body.get("inserted", 0)),
+                    "duplicates": int(c_body.get("replayedNoop", 0)),
+                }
+
+        # Exhaustive preflight conflict check for multi-group or multi-chunk fallback operations BEFORE any write.
+        needs_preflight = len(groups) > 1 or any(len(v) > self.config.batch_size for _k, v in groups)
         if needs_preflight:
             self._preflight_conflict_check(groups, source_meta=source_meta, legacy_context=legacy_context)
 
@@ -1074,7 +1221,7 @@ class MeasurementPodClient:
         ingest_attempted = False
 
         try:
-            for (domain, source_name, evidence_ref), items in groups.items():
+            for (domain, source_name, evidence_ref), items in groups:
                 mapping = self.ensure_resource(domain)
                 self.ensure_definitions(mapping.tenant_id)
 
@@ -1424,7 +1571,7 @@ class MeasurementPodClient:
                     )
 
         all_rows.sort(
-            key=lambda r: (r["end_date"], r["start_date"], r["run_id"], r["scope"], r["method"]),
+            key=lambda r: (r["end_date"], r["start_date"], int(r.get("_record_seq") or 0), r["run_id"], r["scope"], r["method"]),
             reverse=True,
         )
         all_domains = (set(declared_domains) | set(self.config.resource_map.keys()) | domains_to_query)
