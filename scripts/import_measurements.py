@@ -23,7 +23,7 @@ def main():
         parser.error("Choose an existing Orrery database")
     if args.file.stat().st_size > 16_000_000:
         parser.error("Receipt exceeds 16 MB")
-    service = MeasurementService(MissionStore(args.data_dir))
+    service = MeasurementService.from_env(MissionStore(args.data_dir))
     result = import_receipt(service, args.file.read_bytes(), args.kind, args.domain, args.property, args.brand)
     print(json.dumps(result))
 

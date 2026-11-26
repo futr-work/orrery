@@ -147,6 +147,126 @@ test('restores once behind a readiness gate before concurrent public requests', 
   assert.deepEqual(events.find(([name]) => name === 'start')[1].env, { ORRERY_CLOUD_TOKEN: token, ORRERY_PUBLIC_ORIGIN: origin });
 });
 
+test('forwards configured measurement-pod cutover and freeze environment variables to the container', async () => {
+  const f = fixture();
+  f.env.ORRERY_MEASUREMENT_AUTHORITY = 'pod';
+  f.env.ORRERY_MEASUREMENT_FREEZE_WRITES = '1';
+  f.env.ORRERY_MEASUREMENT_POD_URL = 'https://measurement-pod.example';
+  f.env.ORRERY_MEASUREMENT_POD_TOKEN = 'scoped-pod-token';
+  f.env.ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN = 'scoped-raw-token';
+  f.env.ORRERY_MEASUREMENT_TENANT_ID = 'orrery';
+  f.env.ORRERY_MEASUREMENT_RESOURCE_MAP = '{"callfinix.com":{"tenantId":"orrery","resourceId":"site:callfinix.com"}}';
+  f.env.ORRERY_MEASUREMENT_POD_VERSION = '2026-07-28';
+  f.env.ORRERY_MEASUREMENT_POD_TIMEOUT_S = '45';
+  f.env.ORRERY_MEASUREMENT_POD_MAX_BYTES = '2097152';
+  f.env.ORRERY_MEASUREMENT_POD_BATCH_SIZE = '125';
+  f.env.ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP = '1';
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
+  const startEnv = f.events.find(([name]) => name === 'start')[1].env;
+  assert.deepEqual(startEnv, {
+    ORRERY_CLOUD_TOKEN: token,
+    ORRERY_PUBLIC_ORIGIN: origin,
+    ORRERY_MEASUREMENT_AUTHORITY: 'pod',
+    ORRERY_MEASUREMENT_FREEZE_WRITES: '1',
+    ORRERY_MEASUREMENT_POD_URL: 'https://measurement-pod.example',
+    ORRERY_MEASUREMENT_POD_TOKEN: 'scoped-pod-token',
+    ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN: 'scoped-raw-token',
+    ORRERY_MEASUREMENT_TENANT_ID: 'orrery',
+    ORRERY_MEASUREMENT_RESOURCE_MAP: '{"callfinix.com":{"tenantId":"orrery","resourceId":"site:callfinix.com"}}',
+    ORRERY_MEASUREMENT_POD_VERSION: '2026-07-28',
+    ORRERY_MEASUREMENT_POD_TIMEOUT_S: '45',
+    ORRERY_MEASUREMENT_POD_MAX_BYTES: '2097152',
+    ORRERY_MEASUREMENT_POD_BATCH_SIZE: '125',
+    ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP: '1',
+  });
+});
+
+test('pod measurement import durably checkpoints staged bytes to R2 before remote publication and preserves durability on 503', async () => {
+  const phases = [];
+  let publishStatus = 503;
+  const f = fixture({
+    onPublic: async (req) => {
+      const phase = req.headers.get('X-Orrery-Measurement-Phase');
+      const stageTok = req.headers.get('X-Orrery-Stage-Token');
+      assert.equal(req.headers.get('X-Orrery-Cloud-Token'), token);
+      phases.push({ phase, stageTok });
+      if (phase === 'stage') {
+        assert.equal(stageTok, null);
+        return Response.json({ staged: true, stage_token: 'stg_durable_123', digest: 'a'.repeat(64) });
+      }
+      assert.equal(phase, 'publish');
+      assert.equal(stageTok, 'stg_durable_123');
+      return Response.json(
+        { error: 'ambiguous pod publish', status: 'unavailable' },
+        { status: publishStatus, headers: { 'X-Orrery-State-Dirty': '1' } },
+      );
+    },
+  });
+  f.env.ORRERY_MEASUREMENT_AUTHORITY = 'pod';
+  const res = await f.controller.fetch(new Request(`${origin}/api/measurement/import`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Orrery-Measurement-Phase': 'spoofed',
+      'X-Orrery-Stage-Token': 'spoofed',
+    },
+    body: JSON.stringify({ kind: 'gsc', data: 'AA==' }),
+  }));
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get('X-Orrery-State-Dirty'), null);
+  assert.deepEqual(phases, [
+    { phase: 'stage', stageTok: null },
+    { phase: 'publish', stageTok: 'stg_durable_123' },
+  ]);
+  // Verify exact causal ordering: stage fetch -> R2 put-durable -> publish fetch -> second R2 put-durable!
+  const stageIdx = f.events.findIndex(([name, path, req]) => name === 'fetch' && path === '/api/measurement/import' && req.headers.get('X-Orrery-Measurement-Phase') === 'stage');
+  const firstDurablePut = f.events.findIndex(([name]) => name === 'put-durable');
+  const publishIdx = f.events.findIndex(([name, path, req]) => name === 'fetch' && path === '/api/measurement/import' && req.headers.get('X-Orrery-Measurement-Phase') === 'publish');
+  const lastDurablePut = f.events.findLastIndex(([name]) => name === 'put-durable');
+  assert.ok(stageIdx >= 0 && firstDurablePut > stageIdx, 'staged SQLite must checkpoint to R2 before remote publish');
+  assert.ok(publishIdx > firstDurablePut, 'remote publish must not start until R2 checkpoint is durable');
+  assert.ok(lastDurablePut > publishIdx, 'post-publish 503 outcome must also checkpoint to R2');
+  assert.equal(f.values.get('checkpointUnconfirmed'), undefined);
+});
+
+test('pod measurement import fails closed before remote publish when pre-publish R2 checkpoint fails', async () => {
+  const phases = [];
+  const f = fixture({
+    putFails: true,
+    onPublic: async (req) => {
+      const phase = req.headers.get('X-Orrery-Measurement-Phase');
+      phases.push(phase);
+      return Response.json({ staged: true, stage_token: 'stg_never_published', digest: 'b'.repeat(64) });
+    },
+  });
+  f.env.ORRERY_MEASUREMENT_AUTHORITY = 'pod';
+  const res = await f.controller.fetch(new Request(`${origin}/api/measurement/import`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'gsc', data: 'AA==' }),
+  }));
+  assert.equal(res.status, 503);
+  assert.deepEqual(phases, ['stage']);
+  assert.equal(f.values.get('checkpointUnconfirmed'), true);
+});
+
+test('non-2xx backend response with X-Orrery-State-Dirty checkpoints to R2 and strips internal header', async () => {
+  const f = fixture({
+    onPublic: async () => Response.json(
+      { error: 'ambiguous publish' },
+      { status: 503, headers: { 'X-Orrery-State-Dirty': '1' } },
+    ),
+  });
+  const res = await f.controller.fetch(new Request(`${origin}/api/measurement`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  }));
+  assert.equal(res.status, 503);
+  assert.equal(res.headers.get('X-Orrery-State-Dirty'), null);
+  assert.equal(f.events.filter(([name]) => name === 'put-durable').length, 1);
+});
+
 test('one cold request waits beyond 30 immediate failures and restores successfully', async () => {
   const f = fixture({ healthFailures: 40, advanceClockOnSleep: true });
   assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);

@@ -29,7 +29,7 @@ from nvidia import NVIDIA_MODEL_NAME, NvidiaChatProvider
 from swarm import MissionRunner, iso_now, new_id
 from sitescan import SiteScanner, compare_scans, normalize_scan_url, normalize_scan_limits
 from growth import GrowthService
-from measurement import MeasurementService
+from measurement import MeasurementPodAuthError, MeasurementService, MeasurementUnavailableError
 from discovery import DiscoveryService
 from worker_integration import WorkerIntegrationService
 
@@ -883,7 +883,7 @@ class OrreryHTTPServer(ThreadingHTTPServer):
         self.config = config
         self.scan_runner = scan_runner or SiteScanManager(store)
         self.growth = GrowthService(store, getattr(runner, "nvidia", None))
-        self.measurement = MeasurementService(store)
+        self.measurement = MeasurementService.from_env(store)
         self.discovery = DiscoveryService(store)
         self.workers = WorkerIntegrationService(store, self.growth)
         self.csrf_token = secrets.token_urlsafe(32)
@@ -987,7 +987,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and not self._csrf_allowed():
                 self.json_error(403, "csrf validation failed")
                 return
-            parsed = urllib.parse.urlparse(self.path)
+            parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path.rstrip("/") or "/"
             if method == "GET":
                 self.route_get(path, parsed)
@@ -996,13 +996,27 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.json_error(405, "method not allowed")
         except ValueError as exc:
-            self.json_error(400, str(exc))
+            self.json_error(400, str(exc), extra_headers=self._dirty_headers(exc))
         except KeyError as exc:
             self.json_error(404, str(exc).strip("'") or "not found")
+        except MeasurementPodAuthError as exc:
+            self.json_response({"error": str(exc), "status": "forbidden"}, 403, extra_headers=self._dirty_headers(exc))
+        except MeasurementUnavailableError as exc:
+            self.json_response({"error": str(exc), "status": "unavailable"}, 503, extra_headers=self._dirty_headers(exc))
         except (TimeoutError, socket.timeout):
             self.json_error(408, "request timed out")
         except Exception:
             self.json_error(500, "server error")
+
+    @staticmethod
+    def _dirty_headers(exc: BaseException) -> dict[str, str] | None:
+        if (
+            getattr(exc, "_orrery_state_dirty", False)
+            or getattr(exc, "_orrery_ambiguous_publish", False)
+            or getattr(exc, "_orrery_partial_publish", False)
+        ):
+            return {"X-Orrery-State-Dirty": "1"}
+        return None
 
     def _host_allowed(self) -> bool:
         host = self.headers.get("Host", "")
@@ -1044,7 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("request body must be a JSON object")
         return payload
 
-    def route_get(self, path: str, parsed: urllib.parse.ParseResult) -> None:
+    def route_get(self, path: str, parsed: urllib.parse.SplitResult) -> None:
         match = re.fullmatch(r"/api/measurement/evidence/([a-f0-9]{64})", path)
         if match:
             digest = match.group(1)
@@ -1095,6 +1109,9 @@ class Handler(BaseHTTPRequestHandler):
                         "nvidia_configured": self.server.config.nvidia_configured(),
                         "nvidia_available": self.server.config.nvidia_configured(),
                         "nvidia_model": NVIDIA_MODEL_NAME,
+                        "measurement_authority": self.server.measurement.authority,
+                        "measurement_api_version": self.server.measurement.status_summary()["api_version"],
+                        "measurement_writes_frozen": self.server.measurement.freeze_writes,
                     },
                 }
             )
@@ -1230,7 +1247,7 @@ class Handler(BaseHTTPRequestHandler):
     def route_post(self, path: str) -> None:
         payload = self.read_json_body()
         if path == "/api/measurement/import":
-            from measurement_import import import_receipt
+            from measurement_import import import_receipt, stage_import_receipt
 
             encoded = payload.get("data")
             if not isinstance(encoded, str) or not encoded:
@@ -1253,7 +1270,26 @@ class Handler(BaseHTTPRequestHandler):
             required = property_id if kind == "gsc" else brand
             if not isinstance(required, str) or not required.strip():
                 raise ValueError("Enter the Search Console property or Governor brand for this file")
-            self.json_response(import_receipt(self.server.measurement, body, kind, domain, property_id, brand))
+            phase = getattr(self, "_measurement_phase", None)
+            if phase == "stage":
+                self.json_response(stage_import_receipt(self.server.measurement, body, kind, domain, property_id, brand))
+            elif phase == "publish":
+                stage_token = getattr(self, "_measurement_stage_token", "")
+                if not stage_token:
+                    raise ValueError("missing measurement stage token")
+                self.json_response(
+                    import_receipt(
+                        self.server.measurement,
+                        body,
+                        kind,
+                        domain,
+                        property_id,
+                        brand,
+                        pre_staged_token=stage_token,
+                    )
+                )
+            else:
+                self.json_response(import_receipt(self.server.measurement, body, kind, domain, property_id, brand))
             return
         if path == "/api/measurement":
             if "observations" in payload:
@@ -1449,17 +1485,20 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def json_response(self, data: Any, status: int = 200) -> None:
+    def json_response(self, data: Any, status: int = 200, *, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(data, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
-    def json_error(self, status: int, message: str) -> None:
-        self.json_response({"error": clean_text(message, 1000)}, status=status)
+    def json_error(self, status: int, message: str, *, extra_headers: dict[str, str] | None = None) -> None:
+        self.json_response({"error": clean_text(message, 1000)}, status=status, extra_headers=extra_headers)
 
     def download_bytes(self, body: bytes, content_type: str, filename: str) -> None:
         self.send_response(HTTPStatus.OK)

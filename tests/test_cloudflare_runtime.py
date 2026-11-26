@@ -226,6 +226,251 @@ class CloudflareRuntimeTests(unittest.TestCase):
                 cloud.build_server(0, Path(self.tmp.name) / "invalid", cloud_token=token, public_origin=PUBLIC_ORIGIN)
         self.assertFalse((Path(self.tmp.name) / "invalid").exists())
 
+    def test_two_phase_measurement_import_requires_cloud_token_and_checkpoints_staged_bytes(self):
+        import base64
+        from tests.test_measurement_pod import _FakeMeasurementPodState, _sample_gsc_zip, _start_fake_pod
+        from measurement_pod import MeasurementPodClient, MeasurementPodConfig, build_explicit_resource_map
+        from measurement import MeasurementService
+
+        self.empty_restore()
+        pod_state = _FakeMeasurementPodState()
+        pod_server, pod_url = _start_fake_pod(pod_state)
+        try:
+            rmap = build_explicit_resource_map(["callfinix.com"], tenant_id="orrery", raw_evidence_allowed=True)
+            pod_client = MeasurementPodClient(MeasurementPodConfig(
+                base_url=pod_url,
+                bearer_token="scoped-orrery-token",
+                raw_evidence_token="scoped-raw-evidence-token",
+                resource_map=rmap,
+                tenant_id="orrery",
+                allow_loopback_http=True,
+            ))
+            self.server.measurement = MeasurementService(self.server.store, authority="pod", pod_client=pod_client)
+            self.server.measurement.max_db_bytes = cloud.MAX_DATABASE_BYTES
+
+            bootstrap = json.loads(self.request("GET", "/api/bootstrap")[2])
+            zip_bytes = _sample_gsc_zip("callfinix.com")
+            import_payload = json.dumps({
+                "kind": "gsc",
+                "filename": "export.zip",
+                "domain": "callfinix.com",
+                "property": "https://callfinix.com/",
+                "data": base64.b64encode(zip_bytes).decode("ascii"),
+            }).encode("utf-8")
+            base_headers = {
+                "X-CSRF-Token": bootstrap["csrf_token"],
+                "Content-Type": "application/json",
+                "Origin": PUBLIC_ORIGIN,
+            }
+            # Untrusted caller attempting to spoof X-Orrery-Measurement-Phase without cloud token MUST get 403
+            st_spoof, _, _ = self.request(
+                "POST", "/api/measurement/import", import_payload,
+                {**base_headers, "X-Orrery-Measurement-Phase": "stage"},
+            )
+            self.assertEqual(st_spoof, 403)
+            # Unphased direct POST /api/measurement/import under pod authority MUST fail closed with 403!
+            st_unphased, _, _ = self.request("POST", "/api/measurement/import", import_payload, base_headers)
+            self.assertEqual(st_unphased, 403)
+            # Semicolon route alias (/api/measurement/import;bypass) MUST NOT reach import handler (urlsplit -> 404)!
+            st_alias, _, _ = self.request("POST", "/api/measurement/import;bypass", import_payload, base_headers)
+            self.assertEqual(st_alias, 404)
+            self.assertEqual(len(pod_state.observations), 0)
+
+            # Integrated cross-layer check: real JS OrreryController -> live CloudflareHTTPServer -> live HTTP pod
+            # with forced R2 write failure on BOTH canonical /api/measurement/import AND semicolon alias /api/measurement/import;bypass
+            import os
+            import subprocess
+            node_script = """
+import http from 'node:http';
+import { webcrypto } from 'node:crypto';
+import { OrreryController } from './cloudflare/controller.mjs';
+
+const port = Number(process.env.TEST_BACKEND_PORT);
+const token = process.env.TEST_CLOUD_TOKEN;
+const origin = process.env.TEST_PUBLIC_ORIGIN;
+const csrf = process.env.TEST_CSRF_TOKEN;
+const payload = process.env.TEST_IMPORT_PAYLOAD;
+
+class TestFixedLengthStream {
+  constructor(length) {
+    let received = 0;
+    const stream = new TransformStream({
+      transform(chunk, controller) { received += chunk.byteLength; controller.enqueue(chunk); },
+      flush() { if (received !== length) throw new Error(`Length mismatch: ${received} != ${length}`); },
+    });
+    this.readable = stream.readable;
+    this.writable = stream.writable;
+  }
+}
+
+let publishPhaseCalls = 0;
+function tcpFetch(input, init) {
+  return new Promise(async (resolve, reject) => {
+    try {
+      const reqObj = input instanceof Request ? input : new Request(input, init);
+      const u = new URL(reqObj.url);
+      const headers = {};
+      for (const [k, v] of reqObj.headers.entries()) headers[k] = v;
+      if (!headers['host']) headers['host'] = `container:${port}`;
+      if (headers['x-orrery-measurement-phase'] === 'publish') publishPhaseCalls++;
+      const bodyBuf = reqObj.body ? Buffer.from(await reqObj.arrayBuffer()) : null;
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port,
+        path: `${u.pathname}${u.search}`,
+        method: reqObj.method,
+        headers,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const respHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) v.forEach((item) => respHeaders.append(k, item));
+            else if (v !== undefined) respHeaders.set(k, String(v));
+          }
+          resolve(new Response(Buffer.concat(chunks), { status: res.statusCode || 500, headers: respHeaders }));
+        });
+      });
+      req.on('error', reject);
+      if (bodyBuf) req.write(bodyBuf);
+      req.end();
+    } catch (err) { reject(err); }
+  });
+}
+
+let r2PutCalls = 0;
+let r2PutBytes = 0;
+const diagnostics = [];
+const values = new Map();
+const ctx = {
+  storage: {
+    get: async (k) => values.get(k),
+    put: async (k, v) => { values.set(k, v); },
+    delete: async (k) => values.delete(k),
+    setAlarm: async () => {},
+    deleteAlarm: async () => {},
+  },
+  container: {
+    running: true,
+    start() {},
+    setInactivityTimeout: async () => {},
+    destroy: async () => {},
+    getTcpPort: () => ({ fetch: tcpFetch }),
+  },
+};
+const env = {
+  PUBLIC_ORIGIN: origin,
+  ORRERY_CLOUD_TOKEN: token,
+  STATE_REQUIRED: 'false',
+  ORRERY_MEASUREMENT_AUTHORITY: 'pod',
+  ORRERY_STATE: {
+    get: async () => null,
+    put: async (_key, body) => {
+      r2PutCalls++;
+      const buf = await new Response(body).arrayBuffer();
+      r2PutBytes += buf.byteLength;
+      throw new Error('Simulated R2 outage');
+    },
+  },
+};
+const controller = new OrreryController(ctx, env, {
+  authorize: async () => null,
+  cryptoImpl: webcrypto,
+  FixedLengthStreamImpl: TestFixedLengthStream,
+  now: () => Date.now(),
+  sleep: async () => {},
+  report: (d) => { diagnostics.push(d); },
+});
+const headers = {
+  'Content-Type': 'application/json',
+  'X-CSRF-Token': csrf,
+  'Origin': origin,
+};
+const r1 = await controller.fetch(new Request(`${origin}/api/measurement/import`, { method: 'POST', headers, body: payload }));
+const r2 = await controller.fetch(new Request(`${origin}/api/measurement/import;bypass`, { method: 'POST', headers, body: payload }));
+console.log(JSON.stringify({
+  canonical: r1.status,
+  alias: r2.status,
+  r2_put_calls: r2PutCalls,
+  r2_put_bytes: r2PutBytes,
+  publish_phase_calls: publishPhaseCalls,
+  diagnostics,
+}));
+"""
+            proc = subprocess.run(
+                ["node", "--input-type=module", "-e", node_script],
+                cwd=str(Path(__file__).resolve().parent.parent),
+                env={
+                    **os.environ,
+                    "TEST_BACKEND_PORT": str(self.server.server_port),
+                    "TEST_CLOUD_TOKEN": TEST_TOKEN,
+                    "TEST_PUBLIC_ORIGIN": PUBLIC_ORIGIN,
+                    "TEST_CSRF_TOKEN": bootstrap["csrf_token"],
+                    "TEST_IMPORT_PAYLOAD": import_payload.decode("utf-8"),
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            integrated = json.loads(proc.stdout.strip())
+            self.assertEqual(integrated["canonical"], 503)
+            self.assertEqual(integrated["alias"], 404)
+            self.assertEqual(integrated["r2_put_calls"], 1)
+            self.assertGreater(integrated["r2_put_bytes"], 0)
+            self.assertEqual(integrated["publish_phase_calls"], 0)
+            self.assertTrue(all(d.get("error_name") != "TypeError" for d in integrated["diagnostics"]))
+            self.assertEqual(len(pod_state.observations), 0)
+
+            # Phase 1: Stage bytes into SQLite without publishing to pod
+            st_stage, _, stage_raw = self.request(
+                "POST", "/api/measurement/import", import_payload,
+                {**base_headers, "X-Orrery-Measurement-Phase": "stage"},
+                internal=True,
+            )
+            self.assertEqual(st_stage, 200)
+            stage_body = json.loads(stage_raw)
+            self.assertTrue(stage_body["staged"])
+            self.assertEqual(len(pod_state.observations), 0)
+
+            # Phase 2: Checkpoint SQLite before remote publish (bytes are now in the checkpoint!)
+            st_ckpt, ckpt_headers, ckpt_bytes = self.request("GET", "/__cloud/checkpoint", internal=True)
+            self.assertEqual(st_ckpt, 200)
+
+            # Phase 3: Simulate ambiguous remote publish failure -> 503 with X-Orrery-State-Dirty: 1
+            pod_state.raw_publish_body = b'{"inserted":0}'
+            st_pub, pub_headers, _ = self.request(
+                "POST", "/api/measurement/import", import_payload,
+                {**base_headers, "X-Orrery-Measurement-Phase": "publish", "X-Orrery-Stage-Token": stage_body["stage_token"]},
+                internal=True,
+            )
+            pod_state.raw_publish_body = None
+            self.assertEqual(st_pub, 503)
+            self.assertEqual(pub_headers.get("X-Orrery-State-Dirty"), "1")
+            self.assertGreater(len(pod_state.observations), 0)
+
+            # Simulate container loss & restore from the PRE-PUBLISH Phase-2 checkpoint:
+            # raw evidence bytes MUST survive and be downloadable via read-repair!
+            target = cloud.build_server(0, Path(self.tmp.name) / "restored-pod", cloud_token=TEST_TOKEN, public_origin=PUBLIC_ORIGIN)
+            target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+            target_thread.start()
+            try:
+                st_res, _, _ = self.request(
+                    "POST", "/__cloud/restore", ckpt_bytes,
+                    {"X-Orrery-DB-SHA256": ckpt_headers["X-Orrery-DB-SHA256"]},
+                    server=target, internal=True,
+                )
+                self.assertEqual(st_res, 200)
+                target.measurement = MeasurementService(target.store, authority="pod", pod_client=pod_client)
+                self.assertEqual(target.measurement.source(stage_body["digest"]), (zip_bytes, "zip"))
+            finally:
+                target.shutdown()
+                target.server_close()
+        finally:
+            pod_server.shutdown()
+            pod_server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
