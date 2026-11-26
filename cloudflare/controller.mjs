@@ -299,10 +299,31 @@ export class OrreryController {
         this.readinessStage = 'start';
         startAttempts++;
         nextStartAt = this.now() + 30000;
-        this.ctx.container.start({ env: {
+        const containerEnv = {
           ORRERY_CLOUD_TOKEN: this.env.ORRERY_CLOUD_TOKEN,
           ORRERY_PUBLIC_ORIGIN: this.env.PUBLIC_ORIGIN,
-        }, enableInternet: true });
+        };
+        for (const key of [
+          'ORRERY_MEASUREMENT_AUTHORITY',
+          'ORRERY_MEASUREMENT_FREEZE_WRITES',
+          'ORRERY_MEASUREMENT_POD_URL',
+          'ORRERY_MEASUREMENT_POD_TOKEN',
+          'ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN',
+          'ORRERY_MEASUREMENT_TENANT_ID',
+          'ORRERY_MEASUREMENT_RESOURCE_MAP',
+          'ORRERY_MEASUREMENT_RESOURCE_MAP_FILE',
+          'ORRERY_MEASUREMENT_POD_VERSION',
+          'ORRERY_MEASUREMENT_TIMEOUT_SECONDS',
+          'ORRERY_MEASUREMENT_BATCH_SIZE',
+          'ORRERY_MEASUREMENT_MAX_ATOMIC_OBSERVATIONS',
+          'ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP',
+        ]) {
+          const value = this.env[key];
+          if (typeof value === 'string' && value.length > 0) {
+            containerEnv[key] = value;
+          }
+        }
+        this.ctx.container.start({ env: containerEnv, enableInternet: true });
         return true;
       };
       if (!this.ctx.container.running) await startContainer();

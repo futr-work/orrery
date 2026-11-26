@@ -147,6 +147,30 @@ test('restores once behind a readiness gate before concurrent public requests', 
   assert.deepEqual(events.find(([name]) => name === 'start')[1].env, { ORRERY_CLOUD_TOKEN: token, ORRERY_PUBLIC_ORIGIN: origin });
 });
 
+test('forwards configured measurement-pod cutover and freeze environment variables to the container', async () => {
+  const f = fixture();
+  f.env.ORRERY_MEASUREMENT_AUTHORITY = 'pod';
+  f.env.ORRERY_MEASUREMENT_FREEZE_WRITES = '1';
+  f.env.ORRERY_MEASUREMENT_POD_URL = 'https://measurement-pod.example';
+  f.env.ORRERY_MEASUREMENT_POD_TOKEN = 'scoped-pod-token';
+  f.env.ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN = 'scoped-raw-token';
+  f.env.ORRERY_MEASUREMENT_RESOURCE_MAP = '{"callfinix.com":{"tenantId":"orrery","resourceId":"site:callfinix.com"}}';
+  f.env.ORRERY_MEASUREMENT_POD_VERSION = '2026-07-28';
+  assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
+  const startEnv = f.events.find(([name]) => name === 'start')[1].env;
+  assert.deepEqual(startEnv, {
+    ORRERY_CLOUD_TOKEN: token,
+    ORRERY_PUBLIC_ORIGIN: origin,
+    ORRERY_MEASUREMENT_AUTHORITY: 'pod',
+    ORRERY_MEASUREMENT_FREEZE_WRITES: '1',
+    ORRERY_MEASUREMENT_POD_URL: 'https://measurement-pod.example',
+    ORRERY_MEASUREMENT_POD_TOKEN: 'scoped-pod-token',
+    ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN: 'scoped-raw-token',
+    ORRERY_MEASUREMENT_RESOURCE_MAP: '{"callfinix.com":{"tenantId":"orrery","resourceId":"site:callfinix.com"}}',
+    ORRERY_MEASUREMENT_POD_VERSION: '2026-07-28',
+  });
+});
+
 test('one cold request waits beyond 30 immediate failures and restores successfully', async () => {
   const f = fixture({ healthFailures: 40, advanceClockOnSleep: true });
   assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
