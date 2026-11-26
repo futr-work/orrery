@@ -226,6 +226,97 @@ class CloudflareRuntimeTests(unittest.TestCase):
                 cloud.build_server(0, Path(self.tmp.name) / "invalid", cloud_token=token, public_origin=PUBLIC_ORIGIN)
         self.assertFalse((Path(self.tmp.name) / "invalid").exists())
 
+    def test_two_phase_measurement_import_requires_cloud_token_and_checkpoints_staged_bytes(self):
+        import base64
+        from tests.test_measurement_pod import _FakeMeasurementPodState, _sample_gsc_zip, _start_fake_pod
+        from measurement_pod import MeasurementPodClient, MeasurementPodConfig, build_explicit_resource_map
+        from measurement import MeasurementService
+
+        self.empty_restore()
+        pod_state = _FakeMeasurementPodState()
+        pod_server, pod_url = _start_fake_pod(pod_state)
+        try:
+            rmap = build_explicit_resource_map(["callfinix.com"], tenant_id="orrery", raw_evidence_allowed=True)
+            pod_client = MeasurementPodClient(MeasurementPodConfig(
+                base_url=pod_url,
+                bearer_token="scoped-orrery-token",
+                raw_evidence_token="scoped-raw-evidence-token",
+                resource_map=rmap,
+                tenant_id="orrery",
+                allow_loopback_http=True,
+            ))
+            self.server.measurement = MeasurementService(self.server.store, authority="pod", pod_client=pod_client)
+            self.server.measurement.max_db_bytes = cloud.MAX_DATABASE_BYTES
+
+            bootstrap = json.loads(self.request("GET", "/api/bootstrap")[2])
+            zip_bytes = _sample_gsc_zip("callfinix.com")
+            import_payload = json.dumps({
+                "kind": "gsc",
+                "filename": "export.zip",
+                "domain": "callfinix.com",
+                "property": "https://callfinix.com/",
+                "data": base64.b64encode(zip_bytes).decode("ascii"),
+            }).encode("utf-8")
+            base_headers = {
+                "X-CSRF-Token": bootstrap["csrf_token"],
+                "Content-Type": "application/json",
+                "Origin": PUBLIC_ORIGIN,
+            }
+            # Untrusted caller attempting to spoof X-Orrery-Measurement-Phase without cloud token MUST get 403
+            st_spoof, _, _ = self.request(
+                "POST", "/api/measurement/import", import_payload,
+                {**base_headers, "X-Orrery-Measurement-Phase": "stage"},
+            )
+            self.assertEqual(st_spoof, 403)
+
+            # Phase 1: Stage bytes into SQLite without publishing to pod
+            st_stage, _, stage_raw = self.request(
+                "POST", "/api/measurement/import", import_payload,
+                {**base_headers, "X-Orrery-Measurement-Phase": "stage"},
+                internal=True,
+            )
+            self.assertEqual(st_stage, 200)
+            stage_body = json.loads(stage_raw)
+            self.assertTrue(stage_body["staged"])
+            self.assertEqual(len(pod_state.observations), 0)
+
+            # Phase 2: Checkpoint SQLite before remote publish (bytes are now in the checkpoint!)
+            st_ckpt, ckpt_headers, ckpt_bytes = self.request("GET", "/__cloud/checkpoint", internal=True)
+            self.assertEqual(st_ckpt, 200)
+
+            # Phase 3: Simulate ambiguous remote publish failure -> 503 with X-Orrery-State-Dirty: 1
+            pod_state.raw_publish_body = b'{"inserted":0}'
+            st_pub, pub_headers, _ = self.request(
+                "POST", "/api/measurement/import", import_payload,
+                {**base_headers, "X-Orrery-Measurement-Phase": "publish", "X-Orrery-Stage-Token": stage_body["stage_token"]},
+                internal=True,
+            )
+            pod_state.raw_publish_body = None
+            self.assertEqual(st_pub, 503)
+            self.assertEqual(pub_headers.get("X-Orrery-State-Dirty"), "1")
+            self.assertGreater(len(pod_state.observations), 0)
+
+            # Simulate container loss & restore from the PRE-PUBLISH Phase-2 checkpoint:
+            # raw evidence bytes MUST survive and be downloadable via read-repair!
+            target = cloud.build_server(0, Path(self.tmp.name) / "restored-pod", cloud_token=TEST_TOKEN, public_origin=PUBLIC_ORIGIN)
+            target_thread = threading.Thread(target=target.serve_forever, daemon=True)
+            target_thread.start()
+            try:
+                st_res, _, _ = self.request(
+                    "POST", "/__cloud/restore", ckpt_bytes,
+                    {"X-Orrery-DB-SHA256": ckpt_headers["X-Orrery-DB-SHA256"]},
+                    server=target, internal=True,
+                )
+                self.assertEqual(st_res, 200)
+                target.measurement = MeasurementService(target.store, authority="pod", pod_client=pod_client)
+                self.assertEqual(target.measurement.source(stage_body["digest"]), (zip_bytes, "zip"))
+            finally:
+                target.shutdown()
+                target.server_close()
+        finally:
+            pod_server.shutdown()
+            pod_server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

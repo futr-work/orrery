@@ -313,9 +313,9 @@ export class OrreryController {
           'ORRERY_MEASUREMENT_RESOURCE_MAP',
           'ORRERY_MEASUREMENT_RESOURCE_MAP_FILE',
           'ORRERY_MEASUREMENT_POD_VERSION',
-          'ORRERY_MEASUREMENT_TIMEOUT_SECONDS',
-          'ORRERY_MEASUREMENT_BATCH_SIZE',
-          'ORRERY_MEASUREMENT_MAX_ATOMIC_OBSERVATIONS',
+          'ORRERY_MEASUREMENT_POD_TIMEOUT_S',
+          'ORRERY_MEASUREMENT_POD_MAX_BYTES',
+          'ORRERY_MEASUREMENT_POD_BATCH_SIZE',
           'ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP',
         ]) {
           const value = this.env[key];
@@ -498,6 +498,8 @@ export class OrreryController {
       const headers = new Headers(request.headers);
       headers.delete('X-Orrery-Cloud-Token');
       headers.delete('X-Orrery-Admin-Token');
+      headers.delete('X-Orrery-Measurement-Phase');
+      headers.delete('X-Orrery-Stage-Token');
       headers.delete('Transfer-Encoding');
       if (isAuditCall(request) && headers.has('Authorization')) {
         // Never forward a fleet credential to the application process.
@@ -516,14 +518,57 @@ export class OrreryController {
       // reject foreign origins. Only the transport address changes.
       headers.set('Host', url.host);
       const target = `http://container:8787${url.pathname}${url.search}`;
-      const backend = await this.ctx.container.getTcpPort(8787).fetch(new Request(target, {
-        method: request.method, headers, body, redirect: 'manual',
-      }));
-      // Establish the bounded housekeeping alarm even if R2 is temporarily
-      // unavailable. A successful mutation still waits for its own checkpoint.
-      const persist = backend.ok && (request.method === 'POST' || url.pathname.startsWith('/api/'));
-      await Promise.all([this.activity(true), ...(persist ? [this.checkpoint()] : [])]);
+      const normalizedPath = url.pathname.replace(/\/+$/, '') || '/';
+      const isPodMeasurementImport = request.method === 'POST'
+        && normalizedPath === '/api/measurement/import'
+        && String(this.env.ORRERY_MEASUREMENT_AUTHORITY || '').trim().toLowerCase() === 'pod';
+      let backend;
+      if (isPodMeasurementImport) {
+        // Two-phase hosted import durability (#11):
+        // 1. Stage raw evidence bytes & lease in SQLite without publishing to the pod.
+        // 2. Durably checkpoint SQLite to R2 BEFORE remote publication.
+        // 3. Publish observations to the pod using the durable stage token.
+        // 4. Checkpoint the post-publish state (commit, rollback, or ambiguous preservation).
+        const stageHeaders = new Headers(headers);
+        stageHeaders.set('X-Orrery-Cloud-Token', this.env.ORRERY_CLOUD_TOKEN);
+        stageHeaders.set('X-Orrery-Measurement-Phase', 'stage');
+        const stageRes = await this.ctx.container.getTcpPort(8787).fetch(new Request(target, {
+          method: 'POST', headers: stageHeaders, body: body ? body.slice() : null, redirect: 'manual',
+        }));
+        if (!stageRes.ok) {
+          await this.activity(true);
+          const response = new Response(stageRes.body, stageRes);
+          response.headers.delete('X-Orrery-State-Dirty');
+          response.headers.set('Cache-Control', 'no-store');
+          return response;
+        }
+        const stageData = await stageRes.json();
+        if (!stageData || typeof stageData.stage_token !== 'string' || !stageData.stage_token) {
+          throw new Error('Invalid container staged import response');
+        }
+        await this.checkpoint();
+        const publishHeaders = new Headers(headers);
+        publishHeaders.set('X-Orrery-Cloud-Token', this.env.ORRERY_CLOUD_TOKEN);
+        publishHeaders.set('X-Orrery-Measurement-Phase', 'publish');
+        publishHeaders.set('X-Orrery-Stage-Token', stageData.stage_token);
+        backend = await this.ctx.container.getTcpPort(8787).fetch(new Request(target, {
+          method: 'POST', headers: publishHeaders, body, redirect: 'manual',
+        }));
+        await Promise.all([this.activity(true), this.checkpoint()]);
+      } else {
+        backend = await this.ctx.container.getTcpPort(8787).fetch(new Request(target, {
+          method: request.method, headers, body, redirect: 'manual',
+        }));
+        // Establish the bounded housekeeping alarm even if R2 is temporarily
+        // unavailable. Persist on successful mutations/API calls OR whenever
+        // the backend signals local SQLite state changed (e.g. preserved staged
+        // evidence on an ambiguous remote publish 503).
+        const stateDirty = backend.headers.get('X-Orrery-State-Dirty') === '1';
+        const persist = stateDirty || (backend.ok && (request.method === 'POST' || url.pathname.startsWith('/api/')));
+        await Promise.all([this.activity(true), ...(persist ? [this.checkpoint()] : [])]);
+      }
       const response = new Response(backend.body, backend);
+      response.headers.delete('X-Orrery-State-Dirty');
       response.headers.set('Cache-Control', 'no-store');
       return response;
     } catch (error) {

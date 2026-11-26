@@ -160,6 +160,8 @@ class CloudflareHandler(Handler):
         self.handle_request("OPTIONS")
 
     def handle_request(self, method: str) -> None:
+        self._measurement_phase: str | None = None
+        self._measurement_stage_token: str = ""
         path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
         if not self._host_allowed():
             self.json_error(403, "foreign host rejected")
@@ -187,6 +189,22 @@ class CloudflareHandler(Handler):
         if not self.server.ready:
             self.json_error(503, "restore required")
             return
+        raw_phase = self.headers.get("X-Orrery-Measurement-Phase")
+        raw_stage_token = self.headers.get("X-Orrery-Stage-Token")
+        if raw_phase is not None or raw_stage_token is not None:
+            token = self.headers.get("X-Orrery-Cloud-Token", "").encode("utf-8")
+            if not hmac.compare_digest(token, self.server.cloud_token.encode("ascii")):
+                self.json_error(403, "internal authentication required")
+                return
+            if path != "/api/measurement/import" or method != "POST":
+                self.json_error(400, "invalid measurement import phase")
+                return
+            phase = (raw_phase or "").strip().lower()
+            if phase not in {"stage", "publish"}:
+                self.json_error(400, "invalid measurement import phase")
+                return
+            self._measurement_phase = phase
+            self._measurement_stage_token = (raw_stage_token or "").strip()
         if method == "OPTIONS":
             if self.headers.get("Origin") and self.headers["Origin"] not in self.server.allowed_origins:
                 self.json_error(403, "foreign origin rejected")
@@ -231,10 +249,10 @@ class CloudflareHandler(Handler):
         else:
             self.json_error(404, "internal endpoint not found")
 
-    def json_response(self, data: Any, status: int = 200) -> None:
+    def json_response(self, data: Any, status: int = 200, *, extra_headers: dict[str, str] | None = None) -> None:
         if isinstance(data, dict) and isinstance(data.get("capabilities"), dict):
             data = {**data, "capabilities": {**data["capabilities"], "local_only": False, "hosting": "cloudflare"}}
-        super().json_response(data, status)
+        super().json_response(data, status, extra_headers=extra_headers)
 
 
 def build_server(port: int, data_dir: Path, *, cloud_token: str | None = None,
