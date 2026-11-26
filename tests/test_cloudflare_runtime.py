@@ -268,6 +268,126 @@ class CloudflareRuntimeTests(unittest.TestCase):
                 {**base_headers, "X-Orrery-Measurement-Phase": "stage"},
             )
             self.assertEqual(st_spoof, 403)
+            # Unphased direct POST /api/measurement/import under pod authority MUST fail closed with 403!
+            st_unphased, _, _ = self.request("POST", "/api/measurement/import", import_payload, base_headers)
+            self.assertEqual(st_unphased, 403)
+            # Semicolon route alias (/api/measurement/import;bypass) MUST NOT reach import handler (urlsplit -> 404)!
+            st_alias, _, _ = self.request("POST", "/api/measurement/import;bypass", import_payload, base_headers)
+            self.assertEqual(st_alias, 404)
+            self.assertEqual(len(pod_state.observations), 0)
+
+            # Integrated cross-layer check: real JS OrreryController -> live CloudflareHTTPServer -> live HTTP pod
+            # with forced R2 write failure on BOTH canonical /api/measurement/import AND semicolon alias /api/measurement/import;bypass
+            import os
+            import subprocess
+            node_script = """
+import http from 'node:http';
+import { webcrypto } from 'node:crypto';
+import { OrreryController } from './cloudflare/controller.mjs';
+
+const port = Number(process.env.TEST_BACKEND_PORT);
+const token = process.env.TEST_CLOUD_TOKEN;
+const origin = process.env.TEST_PUBLIC_ORIGIN;
+const csrf = process.env.TEST_CSRF_TOKEN;
+const payload = process.env.TEST_IMPORT_PAYLOAD;
+
+function tcpFetch(input, init) {
+  return new Promise(async (resolve, reject) => {
+    try {
+      const reqObj = input instanceof Request ? input : new Request(input, init);
+      const u = new URL(reqObj.url);
+      const headers = {};
+      for (const [k, v] of reqObj.headers.entries()) headers[k] = v;
+      if (!headers['host']) headers['host'] = `container:${port}`;
+      const bodyBuf = reqObj.body ? Buffer.from(await reqObj.arrayBuffer()) : null;
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port,
+        path: `${u.pathname}${u.search}`,
+        method: reqObj.method,
+        headers,
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const respHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) v.forEach((item) => respHeaders.append(k, item));
+            else if (v !== undefined) respHeaders.set(k, String(v));
+          }
+          resolve(new Response(Buffer.concat(chunks), { status: res.statusCode || 500, headers: respHeaders }));
+        });
+      });
+      req.on('error', reject);
+      if (bodyBuf) req.write(bodyBuf);
+      req.end();
+    } catch (err) { reject(err); }
+  });
+}
+
+const values = new Map();
+const ctx = {
+  storage: {
+    get: async (k) => values.get(k),
+    put: async (k, v) => { values.set(k, v); },
+    delete: async (k) => values.delete(k),
+    setAlarm: async () => {},
+    deleteAlarm: async () => {},
+  },
+  container: {
+    running: true,
+    start() {},
+    setInactivityTimeout: async () => {},
+    destroy: async () => {},
+    getTcpPort: () => ({ fetch: tcpFetch }),
+  },
+};
+const env = {
+  PUBLIC_ORIGIN: origin,
+  ORRERY_CLOUD_TOKEN: token,
+  STATE_REQUIRED: 'false',
+  ORRERY_MEASUREMENT_AUTHORITY: 'pod',
+  ORRERY_STATE: {
+    get: async () => null,
+    put: async () => { throw new Error('Simulated R2 outage'); },
+  },
+};
+const controller = new OrreryController(ctx, env, {
+  authorize: async () => null,
+  cryptoImpl: webcrypto,
+  now: () => Date.now(),
+  sleep: async () => {},
+  report: () => {},
+});
+const headers = {
+  'Content-Type': 'application/json',
+  'X-CSRF-Token': csrf,
+  'Origin': origin,
+};
+const r1 = await controller.fetch(new Request(`${origin}/api/measurement/import`, { method: 'POST', headers, body: payload }));
+const r2 = await controller.fetch(new Request(`${origin}/api/measurement/import;bypass`, { method: 'POST', headers, body: payload }));
+console.log(JSON.stringify({ canonical: r1.status, alias: r2.status }));
+"""
+            proc = subprocess.run(
+                ["node", "--input-type=module", "-e", node_script],
+                cwd=str(Path(__file__).resolve().parent.parent),
+                env={
+                    **os.environ,
+                    "TEST_BACKEND_PORT": str(self.server.server_port),
+                    "TEST_CLOUD_TOKEN": TEST_TOKEN,
+                    "TEST_PUBLIC_ORIGIN": PUBLIC_ORIGIN,
+                    "TEST_CSRF_TOKEN": bootstrap["csrf_token"],
+                    "TEST_IMPORT_PAYLOAD": import_payload.decode("utf-8"),
+                },
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            integrated = json.loads(proc.stdout.strip())
+            self.assertEqual(integrated["canonical"], 503)
+            self.assertEqual(integrated["alias"], 404)
+            self.assertEqual(len(pod_state.observations), 0)
 
             # Phase 1: Stage bytes into SQLite without publishing to pod
             st_stage, _, stage_raw = self.request(

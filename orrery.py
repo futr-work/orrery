@@ -987,7 +987,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and not self._csrf_allowed():
                 self.json_error(403, "csrf validation failed")
                 return
-            parsed = urllib.parse.urlparse(self.path)
+            parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path.rstrip("/") or "/"
             if method == "GET":
                 self.route_get(path, parsed)
@@ -1058,7 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("request body must be a JSON object")
         return payload
 
-    def route_get(self, path: str, parsed: urllib.parse.ParseResult) -> None:
+    def route_get(self, path: str, parsed: urllib.parse.SplitResult) -> None:
         match = re.fullmatch(r"/api/measurement/evidence/([a-f0-9]{64})", path)
         if match:
             digest = match.group(1)

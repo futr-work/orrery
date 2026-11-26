@@ -205,6 +205,10 @@ class CloudflareHandler(Handler):
                 return
             self._measurement_phase = phase
             self._measurement_stage_token = (raw_stage_token or "").strip()
+        if method == "POST" and path == "/api/measurement/import" and self.server.measurement.authority == "pod":
+            if self._measurement_phase not in {"stage", "publish"}:
+                self.json_error(403, "hosted measurement import requires two-phase durable staging")
+                return
         if method == "OPTIONS":
             if self.headers.get("Origin") and self.headers["Origin"] not in self.server.allowed_origins:
                 self.json_error(403, "foreign origin rejected")
