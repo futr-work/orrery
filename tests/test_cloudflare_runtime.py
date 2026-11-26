@@ -291,6 +291,19 @@ const origin = process.env.TEST_PUBLIC_ORIGIN;
 const csrf = process.env.TEST_CSRF_TOKEN;
 const payload = process.env.TEST_IMPORT_PAYLOAD;
 
+class TestFixedLengthStream {
+  constructor(length) {
+    let received = 0;
+    const stream = new TransformStream({
+      transform(chunk, controller) { received += chunk.byteLength; controller.enqueue(chunk); },
+      flush() { if (received !== length) throw new Error(`Length mismatch: ${received} != ${length}`); },
+    });
+    this.readable = stream.readable;
+    this.writable = stream.writable;
+  }
+}
+
+let publishPhaseCalls = 0;
 function tcpFetch(input, init) {
   return new Promise(async (resolve, reject) => {
     try {
@@ -299,6 +312,7 @@ function tcpFetch(input, init) {
       const headers = {};
       for (const [k, v] of reqObj.headers.entries()) headers[k] = v;
       if (!headers['host']) headers['host'] = `container:${port}`;
+      if (headers['x-orrery-measurement-phase'] === 'publish') publishPhaseCalls++;
       const bodyBuf = reqObj.body ? Buffer.from(await reqObj.arrayBuffer()) : null;
       const req = http.request({
         hostname: '127.0.0.1',
@@ -325,6 +339,9 @@ function tcpFetch(input, init) {
   });
 }
 
+let r2PutCalls = 0;
+let r2PutBytes = 0;
+const diagnostics = [];
 const values = new Map();
 const ctx = {
   storage: {
@@ -349,15 +366,21 @@ const env = {
   ORRERY_MEASUREMENT_AUTHORITY: 'pod',
   ORRERY_STATE: {
     get: async () => null,
-    put: async () => { throw new Error('Simulated R2 outage'); },
+    put: async (_key, body) => {
+      r2PutCalls++;
+      const buf = await new Response(body).arrayBuffer();
+      r2PutBytes += buf.byteLength;
+      throw new Error('Simulated R2 outage');
+    },
   },
 };
 const controller = new OrreryController(ctx, env, {
   authorize: async () => null,
   cryptoImpl: webcrypto,
+  FixedLengthStreamImpl: TestFixedLengthStream,
   now: () => Date.now(),
   sleep: async () => {},
-  report: () => {},
+  report: (d) => { diagnostics.push(d); },
 });
 const headers = {
   'Content-Type': 'application/json',
@@ -366,7 +389,14 @@ const headers = {
 };
 const r1 = await controller.fetch(new Request(`${origin}/api/measurement/import`, { method: 'POST', headers, body: payload }));
 const r2 = await controller.fetch(new Request(`${origin}/api/measurement/import;bypass`, { method: 'POST', headers, body: payload }));
-console.log(JSON.stringify({ canonical: r1.status, alias: r2.status }));
+console.log(JSON.stringify({
+  canonical: r1.status,
+  alias: r2.status,
+  r2_put_calls: r2PutCalls,
+  r2_put_bytes: r2PutBytes,
+  publish_phase_calls: publishPhaseCalls,
+  diagnostics,
+}));
 """
             proc = subprocess.run(
                 ["node", "--input-type=module", "-e", node_script],
@@ -387,6 +417,10 @@ console.log(JSON.stringify({ canonical: r1.status, alias: r2.status }));
             integrated = json.loads(proc.stdout.strip())
             self.assertEqual(integrated["canonical"], 503)
             self.assertEqual(integrated["alias"], 404)
+            self.assertEqual(integrated["r2_put_calls"], 1)
+            self.assertGreater(integrated["r2_put_bytes"], 0)
+            self.assertEqual(integrated["publish_phase_calls"], 0)
+            self.assertTrue(all(d.get("error_name") != "TypeError" for d in integrated["diagnostics"]))
             self.assertEqual(len(pod_state.observations), 0)
 
             # Phase 1: Stage bytes into SQLite without publishing to pod
