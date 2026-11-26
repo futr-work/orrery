@@ -31,7 +31,7 @@ To reconcile the declared portfolio, run `scripts/import_portfolio_coverage.py` 
 
 ## Shared Measurement Pod Cutover & Rollback Runbook (#11)
 
-- **Reviewed shared-core contract**: `futr-work/factory-pods` `0.2.0` (`07c4cfb` / `pods/measurement`, MCP/API version pinned to `2026-07-28`, including single-transaction `POST /api/measurement/ingest-atomic` for up to 1,000 observations across up to 1,000 groups, invisible multi-chunk staged imports `POST /api/measurement/imports/{stage,:importId/commit,:importId/abort}` for up to 20,000 observations across up to 50 chunks, and durable monotonic `recordSeq`) and private deployment overlay `hdiesel323/factory-fleet` (`346ac6f` / `deploy/measurement/wrangler.jsonc`).
+- **Reviewed shared-core contract**: `futr-work/factory-pods` `0.2.0` (`ee8655c` / `pods/measurement`, MCP/API version pinned to `2026-07-28`, including single-transaction `POST /api/measurement/ingest-atomic` for up to 1,000 observations across up to 1,000 groups, invisible multi-chunk staged imports `POST /api/measurement/imports/{stage,:importId/commit,:importId/abort}` for up to 20,000 observations across up to 50 chunks, strict `evidence:read` authorization via `GET /api/measurement/evidence/:evidenceId/authorize`, and durable monotonic `recordSeq`) and private deployment overlay `hdiesel323/factory-fleet` (`346ac6f` / `deploy/measurement/wrangler.jsonc`).
 - **Required server-side environment variables** (never exposed to browser):
   - `ORRERY_MEASUREMENT_AUTHORITY=pod` (default: `local`)
   - `ORRERY_MEASUREMENT_POD_URL=https://measurement-pod.walterhudson462.workers.dev` (`https://` required; loopback `http://` requires explicit `ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP=1`)
@@ -55,7 +55,7 @@ To reconcile the declared portfolio, run `scripts/import_portfolio_coverage.py` 
      --snapshot "$SNAPSHOT" --manifest "$MANIFEST" \
      --resource-map "$RESOURCE_MAP_JSON"
    ```
-   Confirm `"reconciled": true`, `"missing_in_pod": 0`, `"value_mismatches": 0`, `"evidence_link_mismatches": 0`, `"weekly_search_match": true`, and `"missing_evidence_handles": 0`.
+   Confirm `"reconciled": true`, `"missing_in_pod": 0`, `"value_mismatches": 0`, `"evidence_link_mismatches": 0`, `"provenance_mismatches": 0`, `"incompatible_series": 0`, `"weekly_search_match": true`, and `"missing_evidence_handles": 0`.
 4. **Flip authority**: set `ORRERY_MEASUREMENT_AUTHORITY=pod`, unset `ORRERY_MEASUREMENT_FREEZE_WRITES`, and restart Orrery. Historical local `measurement_receipts` remain frozen read-only audit/rollback state; all post-cutover writes go solely to the pod.
 
 ### Rollback procedure
