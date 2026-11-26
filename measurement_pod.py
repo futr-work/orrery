@@ -712,8 +712,12 @@ def _parse_publish_counts(status: int, body: Any, *, context: str) -> dict[str, 
         err = MeasurementUnavailableError(f"{context} failed with HTTP {status}")
         err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
         raise err
-    ins = body.get("inserted")
-    dup = body.get("replayedNoop", 0)
+    if "inserted" not in body or "replayedNoop" not in body:
+        err = MeasurementUnavailableError(f"{context} returned incomplete counters")
+        err._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+        raise err
+    ins = body["inserted"]
+    dup = body["replayedNoop"]
     if (
         isinstance(ins, bool)
         or not isinstance(ins, int)
@@ -779,17 +783,23 @@ class MeasurementPodClient:
             finally:
                 exc.close()
             if exc.code in (401, 403):
-                raise MeasurementPodAuthError(
+                err = MeasurementPodAuthError(
                     f"Measurement pod rejected scoped authorization (HTTP {exc.code})"
-                ) from None
+                )
+                err._orrery_definitive_reject = True  # type: ignore[attr-defined]
+                raise err from None
             if exc.code == 409:
-                raise ValueError(
+                err_val = ValueError(
                     "conflicting replay: the measurement pod rejected conflicting evidence or values"
-                ) from None
+                )
+                err_val._orrery_definitive_reject = True  # type: ignore[attr-defined]
+                raise err_val from None
             if exc.code == 400:
-                raise ValueError(
+                err_val = ValueError(
                     "measurement pod rejected invalid observation payload"
-                ) from None
+                )
+                err_val._orrery_definitive_reject = True  # type: ignore[attr-defined]
+                raise err_val from None
             if exc.code == 404:
                 return 404, None
             raise MeasurementUnavailableError(
@@ -820,7 +830,7 @@ class MeasurementPodClient:
     def _parse_json(raw: bytes) -> Any:
         try:
             return json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             raise MeasurementUnavailableError("Measurement pod returned malformed JSON") from None
 
     def verify_version(self) -> dict[str, Any]:
@@ -1003,6 +1013,11 @@ class MeasurementPodClient:
         """
         if not receipts:
             raise ValueError("a batch must contain at least 1 receipt")
+        if len(receipts) > MAX_POD_STAGED_OBSERVATIONS:
+            raise ValueError(
+                f"atomic import exceeds pod staged limit ({MAX_POD_STAGED_OBSERVATIONS} observations); "
+                "split into smaller imports rather than downgrading to non-atomic sequential writes"
+            )
 
         # Fail fast on unmapped domains or in-batch conflicting duplicates before touching network.
         seen: dict[tuple[Any, ...], tuple[Any, ...]] = {}
@@ -1025,6 +1040,11 @@ class MeasurementPodClient:
                 groups.append((key, [rec]))
 
         tenants = {self.config.resolve_resource(domain).tenant_id for (domain, _, _), _items in groups}
+        if len(tenants) > 1:
+            raise ValueError(
+                "pod authority requires a single tenant per atomic batch; "
+                "partition multi-tenant imports by tenant rather than downgrading to non-atomic sequential writes"
+            )
         needs_multi_or_large = len(groups) > 1 or len(receipts) > self.config.batch_size
         can_use_atomic = (
             len(tenants) == 1
@@ -1038,13 +1058,11 @@ class MeasurementPodClient:
         )
 
         if not allow_multi_group and needs_multi_or_large and not can_use_atomic:
-            if len(tenants) > 1:
-                raise ValueError("pod authority requires a single tenant per atomic batch")
             raise ValueError(
                 f"atomic batch exceeds pod limits (at most {self.config.max_atomic_observations} observations "
                 f"and {MAX_POD_ATOMIC_GROUPS} groups)"
             )
-        if allow_multi_group and needs_multi_or_large and len(tenants) == 1 and self.config.max_atomic_observations > 0 and not can_use_atomic and not can_use_staged_atomic:
+        if allow_multi_group and needs_multi_or_large and self.config.max_atomic_observations > 0 and not can_use_atomic and not can_use_staged_atomic:
             raise ValueError(
                 f"atomic import exceeds pod staged limit ({MAX_POD_STAGED_OBSERVATIONS} observations); "
                 "split into smaller imports rather than downgrading to non-atomic sequential writes"
@@ -1127,8 +1145,9 @@ class MeasurementPodClient:
                     "/api/measurement/ingest-atomic",
                     payload={"tenantId": tenant_id, "groups": atomic_groups},
                 )
-            except MeasurementUnavailableError as exc:
-                exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+            except Exception as exc:
+                if not getattr(exc, "_orrery_definitive_reject", False):
+                    exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
                 raise
             return _parse_publish_counts(status, body, context="Atomic ingest")
 
@@ -1276,19 +1295,19 @@ class MeasurementPodClient:
                     f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/commit",
                     payload={"tenantId": tenant_id, "expectedChunks": len(chunks)},
                 )
-            except ValueError:
-                # Pod rolled back the atomic commit on 400/409; best-effort discard staged chunks
-                try:
-                    self._request_json(
-                        "POST",
-                        f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/abort",
-                        payload={"tenantId": tenant_id},
-                    )
-                except Exception:
-                    pass
-                raise
-            except MeasurementUnavailableError as exc:
-                exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+            except Exception as exc:
+                if isinstance(exc, ValueError) and getattr(exc, "_orrery_definitive_reject", False):
+                    # Pod rolled back the atomic commit on 400/409; best-effort discard staged chunks
+                    try:
+                        self._request_json(
+                            "POST",
+                            f"/api/measurement/imports/{urllib.parse.quote(import_id, safe='')}/abort",
+                            payload={"tenantId": tenant_id},
+                        )
+                    except Exception:
+                        pass
+                elif not getattr(exc, "_orrery_definitive_reject", False):
+                    exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
                 raise
             return _parse_publish_counts(c_status, c_body, context="Staged import commit")
 
@@ -1385,25 +1404,25 @@ class MeasurementPodClient:
                                 },
                             },
                         )
-                    except ValueError as exc:
-                        if prior_ingest_attempted:
-                            exc._orrery_partial_publish = True  # type: ignore[attr-defined]
-                            try:
-                                self._request_json(
-                                    "POST",
-                                    f"/api/measurement/runs/{urllib.parse.quote(pod_rid, safe='')}/attempts",
-                                    payload={
-                                        "tenantId": mapping.tenant_id,
-                                        "status": "failed",
-                                        "cursor": f"chunk-{chunk_idx + 1}-of-{num_chunks}",
-                                        "errorClass": "conflict_abort",
-                                    },
-                                )
-                            except Exception:
-                                pass
-                        raise
-                    except MeasurementUnavailableError as exc:
-                        exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
+                    except Exception as exc:
+                        if isinstance(exc, ValueError) and getattr(exc, "_orrery_definitive_reject", False):
+                            if prior_ingest_attempted:
+                                exc._orrery_partial_publish = True  # type: ignore[attr-defined]
+                                try:
+                                    self._request_json(
+                                        "POST",
+                                        f"/api/measurement/runs/{urllib.parse.quote(pod_rid, safe='')}/attempts",
+                                        payload={
+                                            "tenantId": mapping.tenant_id,
+                                            "status": "failed",
+                                            "cursor": f"chunk-{chunk_idx + 1}-of-{num_chunks}",
+                                            "errorClass": "conflict_abort",
+                                        },
+                                    )
+                                except Exception:
+                                    pass
+                        elif not getattr(exc, "_orrery_definitive_reject", False):
+                            exc._orrery_ambiguous_publish = True  # type: ignore[attr-defined]
                         raise
                     counts = _parse_publish_counts(status, body, context="Ingest")
                     total_inserted += counts["inserted"]

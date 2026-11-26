@@ -1,10 +1,11 @@
 """Immutable, evidence-backed SEO, AEO and conversion observations."""
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import math
 import os
 import re
 import threading
+import uuid
 
 from measurement_pod import (
     MeasurementPodAuthError,
@@ -140,6 +141,17 @@ class MeasurementService:
                 )
             """)
             conn.execute("""
+                CREATE TABLE IF NOT EXISTS measurement_evidence_staging (
+                    stage_token TEXT NOT NULL,
+                    digest TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    evidence_id TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(stage_token, digest, tenant_id, resource_id)
+                )
+            """)
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS measurement_receipts (
                     domain TEXT NOT NULL, metric TEXT NOT NULL, scope TEXT NOT NULL,
                     method TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
@@ -259,49 +271,105 @@ class MeasurementService:
             row = conn.execute("SELECT content, extension FROM measurement_sources WHERE digest=?", (digest,)).fetchone()
         return tuple(row) if row else None
 
-    def _stage_source(self, source, mappings):
-        """Durably stage raw immutable bytes BEFORE publishing observations to the pod."""
+    def _stage_source(self, source, mappings, *, stage_token=None):
+        """Durably stage raw immutable bytes BEFORE publishing observations to the pod.
+
+        Uses a per-operation lease in `measurement_evidence_staging` under SQLite BEGIN IMMEDIATE
+        so concurrent instances or processes sharing one database can never delete another active
+        importer's pending ownership row or source blob during rollback (#11).
+        """
         if source is None:
             return None
         digest, body, ext = source
+        token = stage_token or f"stg_{uuid.uuid4().hex}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        keys = []
         with closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            existed = conn.execute(
-                "SELECT 1 FROM measurement_sources WHERE digest=?", (digest,)
-            ).fetchone() is not None
             conn.execute("INSERT OR IGNORE INTO measurement_sources VALUES (?, ?, ?)", (digest, body, ext))
-            # Track BOTH newly-inserted and pre-existing uncommitted rows for commit recovery (#11)
-            pending_index_keys = []
-            newly_inserted_keys = []
             for m in mappings:
                 ev_id, _ = evidence_id_for_ref(
                     f"sha256:{digest}",
                     tenant_id=m.tenant_id,
                     resource_id=m.resource_id,
                 )
-                prior = conn.execute(
-                    "SELECT committed FROM measurement_evidence_index WHERE digest=? AND tenant_id=? AND resource_id=?",
-                    (digest, m.tenant_id, m.resource_id),
-                ).fetchone()
-                if prior is None:
-                    conn.execute(
-                        "INSERT INTO measurement_evidence_index (digest, tenant_id, resource_id, evidence_id, committed) "
-                        "VALUES (?, ?, ?, ?, 0)",
-                        (digest, m.tenant_id, m.resource_id, ev_id),
-                    )
-                    pending_index_keys.append((digest, m.tenant_id, m.resource_id))
-                    newly_inserted_keys.append((digest, m.tenant_id, m.resource_id))
-                elif prior["committed"] == 0:
-                    pending_index_keys.append((digest, m.tenant_id, m.resource_id))
+                conn.execute(
+                    "INSERT OR IGNORE INTO measurement_evidence_index (digest, tenant_id, resource_id, evidence_id, committed) "
+                    "VALUES (?, ?, ?, ?, 0)",
+                    (digest, m.tenant_id, m.resource_id, ev_id),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO measurement_evidence_staging "
+                    "(stage_token, digest, tenant_id, resource_id, evidence_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (token, digest, m.tenant_id, m.resource_id, ev_id, now_iso),
+                )
+                keys.append((digest, m.tenant_id, m.resource_id, ev_id))
             if self.max_db_bytes is not None:
                 size = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
                 if size >= self.max_db_bytes:
                     raise ValueError("Measurement import would exceed the hosted checkpoint capacity")
         return {
+            "stage_token": token,
             "digest": digest,
-            "existed": existed,
-            "pending_index_keys": pending_index_keys,
-            "newly_inserted_keys": newly_inserted_keys,
+            "keys": keys,
+        }
+
+    def _claim_pre_staged_source(self, source, mappings, stage_token):
+        """Verify and claim an already-staged (and R2-checkpointed) source lease for phase-2 publish."""
+        if source is None or not isinstance(stage_token, str) or not stage_token.strip():
+            raise ValueError("invalid or missing pre-staged evidence token")
+        token = stage_token.strip()
+        digest, _body, _ext = source
+        keys = []
+        with closing(self.store._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            has_blob = conn.execute(
+                "SELECT 1 FROM measurement_sources WHERE digest=?", (digest,)
+            ).fetchone() is not None
+            if not has_blob:
+                raise ValueError("invalid or missing pre-staged evidence token")
+            for m in mappings:
+                ev_id, _ = evidence_id_for_ref(
+                    f"sha256:{digest}",
+                    tenant_id=m.tenant_id,
+                    resource_id=m.resource_id,
+                )
+                lease = conn.execute(
+                    "SELECT evidence_id FROM measurement_evidence_staging "
+                    "WHERE stage_token=? AND digest=? AND tenant_id=? AND resource_id=?",
+                    (token, digest, m.tenant_id, m.resource_id),
+                ).fetchone()
+                if lease is None or lease["evidence_id"] != ev_id:
+                    raise ValueError("invalid or missing pre-staged evidence token")
+                keys.append((digest, m.tenant_id, m.resource_id, ev_id))
+        return {
+            "stage_token": token,
+            "digest": digest,
+            "keys": keys,
+        }
+
+    def stage_import_source(self, payloads, *, max_rows=1000, source):
+        """Phase-1 hosted import staging: validate & durably stage bytes in SQLite without publishing to pod."""
+        if self.authority != "pod":
+            raise ValueError("two-phase import staging requires pod authority")
+        if self.freeze_writes:
+            raise MeasurementWritesFrozenError("Measurement writes are frozen for cutover maintenance")
+        if not isinstance(payloads, list) or not 1 <= len(payloads) <= max_rows:
+            raise ValueError(f"a batch must contain 1 to {max_rows} receipts")
+        if source is None:
+            raise ValueError("source bytes are required for staged import")
+        receipts = [_validate(payload) for payload in payloads]
+        with self._write_lock:
+            mappings = list({self.pod_client.config.resolve_resource(r[0]) for r in receipts})
+            tenants = {m.tenant_id for m in mappings}
+            if len(tenants) > 1:
+                raise ValueError("pod authority requires a single tenant per atomic batch")
+            staged = self._stage_source(source, mappings)
+        return {
+            "staged": True,
+            "stage_token": staged["stage_token"],
+            "digest": staged["digest"],
         }
 
     def _commit_staged_source(self, staged):
@@ -309,41 +377,60 @@ class MeasurementService:
             return
         with closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            for digest, tid, rid in staged["pending_index_keys"]:
+            for digest, tid, rid, ev_id in staged["keys"]:
                 conn.execute(
-                    "UPDATE measurement_evidence_index SET committed = 1 "
-                    "WHERE digest=? AND tenant_id=? AND resource_id=?",
-                    (digest, tid, rid),
+                    "INSERT INTO measurement_evidence_index (digest, tenant_id, resource_id, evidence_id, committed) "
+                    "VALUES (?, ?, ?, ?, 1) "
+                    "ON CONFLICT(digest, tenant_id, resource_id) DO UPDATE SET "
+                    "evidence_id = excluded.evidence_id, committed = 1",
+                    (digest, tid, rid, ev_id),
                 )
+            conn.execute(
+                "DELETE FROM measurement_evidence_staging WHERE stage_token = ?",
+                (staged["stage_token"],),
+            )
 
     def _rollback_staged_source(self, staged):
-        """Remove newly-staged bytes ONLY when publication definitively failed before any commit."""
+        """Release this operation's staging lease and prune unreferenced bytes ONLY when no other lease or owner exists."""
         if not staged:
             return
         with closing(self.store._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            for digest, tid, rid in staged["newly_inserted_keys"]:
-                conn.execute(
-                    "DELETE FROM measurement_evidence_index "
-                    "WHERE digest=? AND tenant_id=? AND resource_id=? AND committed=0",
+            conn.execute(
+                "DELETE FROM measurement_evidence_staging WHERE stage_token = ?",
+                (staged["stage_token"],),
+            )
+            for digest, tid, rid, _ev_id in staged["keys"]:
+                other_lease = conn.execute(
+                    "SELECT 1 FROM measurement_evidence_staging "
+                    "WHERE digest=? AND tenant_id=? AND resource_id=? LIMIT 1",
                     (digest, tid, rid),
-                )
-            if not staged["existed"]:
-                still_ref = conn.execute(
-                    "SELECT 1 FROM measurement_evidence_index WHERE digest=? LIMIT 1",
-                    (staged["digest"],),
                 ).fetchone()
-                legacy_ref = conn.execute(
-                    "SELECT 1 FROM measurement_receipts WHERE evidence=? LIMIT 1",
-                    (f"sha256:{staged['digest']}",),
-                ).fetchone()
-                if not still_ref and not legacy_ref:
-                    conn.execute("DELETE FROM measurement_sources WHERE digest=?", (staged["digest"],))
+                if not other_lease:
+                    conn.execute(
+                        "DELETE FROM measurement_evidence_index "
+                        "WHERE digest=? AND tenant_id=? AND resource_id=? AND committed=0",
+                        (digest, tid, rid),
+                    )
+            still_staged = conn.execute(
+                "SELECT 1 FROM measurement_evidence_staging WHERE digest=? LIMIT 1",
+                (staged["digest"],),
+            ).fetchone()
+            still_ref = conn.execute(
+                "SELECT 1 FROM measurement_evidence_index WHERE digest=? LIMIT 1",
+                (staged["digest"],),
+            ).fetchone()
+            legacy_ref = conn.execute(
+                "SELECT 1 FROM measurement_receipts WHERE evidence=? LIMIT 1",
+                (f"sha256:{staged['digest']}",),
+            ).fetchone()
+            if not still_staged and not still_ref and not legacy_ref:
+                conn.execute("DELETE FROM measurement_sources WHERE digest=?", (staged["digest"],))
 
     def record(self, payload):
         return self.record_many([payload])
 
-    def record_many(self, payloads, *, max_rows=1000, source=None):
+    def record_many(self, payloads, *, max_rows=1000, source=None, pre_staged_token=None):
         if self.freeze_writes:
             raise MeasurementWritesFrozenError("Measurement writes are frozen for cutover maintenance")
         if not isinstance(payloads, list) or not 1 <= len(payloads) <= max_rows:
@@ -376,8 +463,11 @@ class MeasurementService:
                             ).fetchall()
                         if rows:
                             source_meta = {row[0]: (int(row[1]), str(row[2])) for row in rows}
-                # Stage raw bytes durably BEFORE publishing observations to pod
-                staged = self._stage_source(source, mappings)
+                # Stage raw bytes durably BEFORE publishing observations to pod (or claim pre-staged hosted lease)
+                if pre_staged_token is not None:
+                    staged = self._claim_pre_staged_source(source, mappings, pre_staged_token)
+                else:
+                    staged = self._stage_source(source, mappings)
                 try:
                     result = self.pod_client.record_receipts(
                         receipts,
@@ -385,13 +475,18 @@ class MeasurementService:
                         allow_multi_group=(source is not None),
                     )
                 except Exception as exc:
-                    # Only delete staged bytes when publication definitively failed BEFORE any pod commit.
-                    # Preserve staged bytes on ambiguous transport/timeout or multi-chunk partial errors
-                    # so committed pod observations NEVER lose their local evidence bytes!
+                    # Only delete this operation's staging lease when publication definitively failed
+                    # BEFORE any pod commit. Preserve staged bytes on ambiguous transport/timeout,
+                    # malformed responses, or multi-chunk partial errors so committed pod observations
+                    # NEVER lose their local evidence bytes!
                     ambiguous = bool(getattr(exc, "_orrery_ambiguous_publish", False))
                     partial = bool(getattr(exc, "_orrery_partial_publish", False))
                     if not ambiguous and not partial:
                         self._rollback_staged_source(staged)
+                        if pre_staged_token is not None:
+                            exc._orrery_state_dirty = True  # type: ignore[attr-defined]
+                    elif staged is not None:
+                        exc._orrery_state_dirty = True  # type: ignore[attr-defined]
                     raise
                 self._commit_staged_source(staged)
                 return result

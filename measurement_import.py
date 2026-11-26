@@ -75,7 +75,7 @@ def gsc_rows(path, domain, prop):
 
 
 
-def import_receipt(service, body, kind, domain, property_id=None, brand=None):
+def _parse_import_receipt(body, kind, domain, property_id=None, brand=None):
     if not isinstance(body, bytes) or not 0 < len(body) <= 16_000_000:
         raise ValueError("Receipt must contain at most 16 MB")
     if not isinstance(domain, str) or not domain.strip():
@@ -100,4 +100,14 @@ def import_receipt(service, body, kind, domain, property_id=None, brand=None):
         raise ValueError("No measured observations found in this receipt")
     for row in records:
         row.update(domain=domain, run_id=kind+"-"+digest, evidence="sha256:"+digest)
-    return service.record_many(records, max_rows=20_000, source=(digest, body, "zip" if kind == "gsc" else "json"))
+    return records, (digest, body, "zip" if kind == "gsc" else "json")
+
+
+def stage_import_receipt(service, body, kind, domain, property_id=None, brand=None):
+    records, source = _parse_import_receipt(body, kind, domain, property_id, brand)
+    return service.stage_import_source(records, max_rows=20_000, source=source)
+
+
+def import_receipt(service, body, kind, domain, property_id=None, brand=None, *, pre_staged_token=None):
+    records, source = _parse_import_receipt(body, kind, domain, property_id, brand)
+    return service.record_many(records, max_rows=20_000, source=source, pre_staged_token=pre_staged_token)

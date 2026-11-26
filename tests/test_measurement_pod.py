@@ -72,6 +72,7 @@ class _FakeMeasurementPodState:
         self.next_record_seq = 0
         self.force_oversized = False
         self.malformed_publish_response = False
+        self.raw_publish_body: bytes | None = None
         self.stage_payload_sizes: list[int] = []
         self.redirect_to: str | None = None
         self.resources: dict[tuple[str, str], dict] = {}
@@ -458,6 +459,14 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                             "resourceId": groups[0]["resourceId"],
                             "eventType": "observation.recorded",
                         })
+                    if state.raw_publish_body is not None:
+                        raw_body = state.raw_publish_body
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw_body)))
+                        self.end_headers()
+                        self.wfile.write(raw_body)
+                        return
                     self._send(200, {
                         **({"importId": imp_id} if is_staged_commit else {}),
                         "inserted": "bad-counter" if state.malformed_publish_response else len(staged_obs),
@@ -579,6 +588,14 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                         state.commit_then_drop_response = False
                         self.close_connection = True
                         self.wfile.close()
+                        return
+                    if state.raw_publish_body is not None:
+                        raw_body = state.raw_publish_body
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw_body)))
+                        self.end_headers()
+                        self.wfile.write(raw_body)
                         return
                     self._send(200, {
                         "runId": payload["runId"],
@@ -1144,14 +1161,24 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
             tenant_id="a",
             allow_loopback_http=True,
         ))
-        res = delim_client.record_receipts(
-            [
-                ("first.example", "gsc_clicks", "Property", "gsc:web", "2026-11-01", "2026-11-07", "d1", 1, None, "same-ref"),
-                ("second.example", "gsc_clicks", "Property", "gsc:web", "2026-11-01", "2026-11-07", "d2", 2, None, "same-ref"),
-            ],
-            allow_multi_group=True,
+        # Combined multi-tenant call MUST fail closed rather than downgrading to sequential writes!
+        with self.assertRaisesRegex(ValueError, "single tenant"):
+            delim_client.record_receipts(
+                [
+                    ("first.example", "gsc_clicks", "Property", "gsc:web", "2026-11-01", "2026-11-07", "d1", 1, None, "same-ref"),
+                    ("second.example", "gsc_clicks", "Property", "gsc:web", "2026-11-01", "2026-11-07", "d2", 2, None, "same-ref"),
+                ],
+                allow_multi_group=True,
+            )
+        # Publishing each tenant in its own single-tenant atomic call succeeds without evidence_id collision!
+        res1 = delim_client.record_receipts(
+            [("first.example", "gsc_clicks", "Property", "gsc:web", "2026-11-01", "2026-11-07", "d1", 1, None, "same-ref")],
         )
-        self.assertEqual(res, {"inserted": 2, "duplicates": 0})
+        res2 = delim_client.record_receipts(
+            [("second.example", "gsc_clicks", "Property", "gsc:web", "2026-11-01", "2026-11-07", "d2", 2, None, "same-ref")],
+        )
+        self.assertEqual(res1, {"inserted": 1, "duplicates": 0})
+        self.assertEqual(res2, {"inserted": 1, "duplicates": 0})
         self.assertIn(ev1, self.pod_state.evidence_by_id)
         self.assertIn(ev2, self.pod_state.evidence_by_id)
 
@@ -1582,6 +1609,149 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
         self.assertGreater(rec["provenance_mismatches"], 0)
         self.assertGreater(rec["incompatible_series"], 0)
         self.assertFalse(rec["series_projection_match"])
+
+    def test_huge_int_and_incomplete_publish_responses_preserve_staged_evidence(self):
+        # 1. HTTP 200 with 5,000-digit integer triggers ValueError in Python json.loads(); MUST be ambiguous & keep staged blob!
+        for case_label, raw_body in (
+            ("huge-int", (b'{"inserted":' + b"9" * 5000 + b',"replayedNoop":0}')),
+            ("missing-replayed-noop", b'{"inserted":0}'),
+        ):
+            with self.subTest(case=case_label):
+                case_dir = self.data_dir / f"malformed-{case_label}"
+                case_dir.mkdir()
+                svc = MeasurementService(MissionStore(case_dir), authority="pod", pod_client=self.pod_client)
+                raw_bytes = f"evidence-{case_label}".encode("utf-8")
+                digest = hashlib.sha256(raw_bytes).hexdigest()
+                self.pod_state.observations.clear()
+                self.pod_state.evidence_by_id.clear()
+                self.pod_state.raw_publish_body = raw_body
+                try:
+                    with self.assertRaises(MeasurementUnavailableError) as ctx:
+                        svc.record_many(
+                            [{
+                                "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property",
+                                "method": "gsc:web", "start_date": "2026-11-19", "end_date": "2026-11-19",
+                                "run_id": f"bad-{case_label}", "numerator": 4, "evidence": f"sha256:{digest}",
+                            }],
+                            source=(digest, raw_bytes, "json"),
+                        )
+                finally:
+                    self.pod_state.raw_publish_body = None
+                self.assertTrue(getattr(ctx.exception, "_orrery_ambiguous_publish", False))
+                self.assertTrue(getattr(ctx.exception, "_orrery_state_dirty", False))
+                self.assertEqual(len(self.pod_state.observations), 1)
+                with closing(svc.store._connect()) as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM measurement_sources WHERE digest=?", (digest,)).fetchone()[0], 1)
+                    self.assertEqual(conn.execute("SELECT committed FROM measurement_evidence_index WHERE digest=?", (digest,)).fetchone()[0], 0)
+                # Read-repair serves bytes and promotes committed=1
+                self.assertEqual(svc.source(digest), (raw_bytes, "json"))
+
+    def test_concurrent_importers_rollback_cannot_delete_other_importers_evidence(self):
+        # Two separate MeasurementService instances sharing one SQLite DB (e.g. server + CLI importer)
+        svc_a = MeasurementService(MissionStore(self.data_dir), authority="pod", pod_client=self.pod_client)
+        svc_b = MeasurementService(MissionStore(self.data_dir), authority="pod", pod_client=self.pod_client)
+        raw_bytes = b"shared-concurrent-evidence-payload"
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        mappings = [self.pod_client.config.resolve_resource("callfinix.com")]
+
+        # A stages, then B stages the same source before A rolls back definitively
+        staged_a = svc_a._stage_source((digest, raw_bytes, "json"), mappings)
+        staged_b = svc_b._stage_source((digest, raw_bytes, "json"), mappings)
+        svc_a._rollback_staged_source(staged_a)
+
+        # B's lease MUST have protected both the source blob and pending ownership row!
+        with closing(svc_b.store._connect()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM measurement_sources WHERE digest=?", (digest,)).fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM measurement_evidence_index WHERE digest=?", (digest,)).fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM measurement_evidence_staging WHERE digest=?", (digest,)).fetchone()[0], 1)
+
+        # B publishes and commits cleanly using its pre-staged lease
+        res = svc_b.record_many(
+            [{
+                "domain": "callfinix.com", "metric": "gsc_clicks", "scope": "Property",
+                "method": "gsc:web", "start_date": "2026-11-20", "end_date": "2026-11-20",
+                "run_id": "conc-b-1", "numerator": 11, "evidence": f"sha256:{digest}",
+            }],
+            source=(digest, raw_bytes, "json"),
+            pre_staged_token=staged_b["stage_token"],
+        )
+        self.assertEqual(res, {"inserted": 1, "duplicates": 0})
+        with closing(svc_b.store._connect()) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM measurement_sources WHERE digest=?", (digest,)).fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT committed FROM measurement_evidence_index WHERE digest=?", (digest,)).fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM measurement_evidence_staging WHERE digest=?", (digest,)).fetchone()[0], 0)
+        self.assertEqual(svc_b.source(digest), (raw_bytes, "json"))
+
+    def test_multi_tenant_and_oversized_multi_tenant_imports_fail_closed_without_sequential_downgrade(self):
+        self.pod_state.allowed_tenants.update({"tenant-a", "tenant-b"})
+        mt_map = {
+            "a.example": ResourceMapping(tenant_id="tenant-a", resource_id="site:a.example"),
+            "b.example": ResourceMapping(tenant_id="tenant-b", resource_id="site:b.example"),
+        }
+        mt_client = MeasurementPodClient(MeasurementPodConfig(
+            base_url=self.pod_url,
+            bearer_token="scoped-orrery-token",
+            raw_evidence_token="scoped-raw-evidence-token",
+            resource_map=mt_map,
+            tenant_id="tenant-a",
+            allow_loopback_http=True,
+        ))
+        ev_ref = "sha256:" + "a" * 64
+        oversized_mt = [
+            ("a.example" if i < 10_001 else "b.example", "gsc_clicks", f"https://s/{i}", "gsc:web",
+             "2026-11-20", "2026-11-20", "mt-over", i, None, ev_ref)
+            for i in range(20_001)
+        ]
+        before_runs = self.pod_state.run_call_count
+        before_ingest = self.pod_state.ingest_call_count
+        before_stage = self.pod_state.stage_call_count
+        with self.assertRaisesRegex(ValueError, "20000"):
+            mt_client.record_receipts(oversized_mt, allow_multi_group=True)
+        with self.assertRaisesRegex(ValueError, "single tenant"):
+            mt_client.record_receipts([oversized_mt[0], oversized_mt[-1]], allow_multi_group=True)
+        self.assertEqual(self.pod_state.run_call_count, before_runs)
+        self.assertEqual(self.pod_state.ingest_call_count, before_ingest)
+        self.assertEqual(self.pod_state.stage_call_count, before_stage)
+
+    def test_cloudflare_controller_env_allowlist_matches_python_from_env_1_to_1(self):
+        import re
+        controller_src = (Path(__file__).resolve().parent.parent / "cloudflare" / "controller.mjs").read_text(encoding="utf-8")
+        forwarded = re.findall(r"'(ORRERY_MEASUREMENT_[A-Z0-9_]+)'", controller_src)
+        self.assertEqual(len(forwarded), 13, forwarded)
+        self.assertNotIn("ORRERY_MEASUREMENT_TIMEOUT_SECONDS", forwarded)
+        self.assertNotIn("ORRERY_MEASUREMENT_BATCH_SIZE", forwarded)
+        self.assertNotIn("ORRERY_MEASUREMENT_MAX_ATOMIC_OBSERVATIONS", forwarded)
+        # Supply non-default values for every forwarded env var and assert from_env() consumes every single one
+        map_file = self.data_dir / "rmap.json"
+        map_json = json.dumps({"callfinix.com": {"tenantId": "custom-tenant", "resourceId": "site:callfinix.com", "rawEvidenceAllowed": True}})
+        map_file.write_text(map_json, encoding="utf-8")
+        env = {
+            "ORRERY_MEASUREMENT_AUTHORITY": "pod",
+            "ORRERY_MEASUREMENT_FREEZE_WRITES": "1",
+            "ORRERY_MEASUREMENT_POD_URL": self.pod_url,
+            "ORRERY_MEASUREMENT_POD_TOKEN": "scoped-orrery-token",
+            "ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN": "scoped-raw-evidence-token",
+            "ORRERY_MEASUREMENT_TENANT_ID": "custom-tenant",
+            "ORRERY_MEASUREMENT_RESOURCE_MAP": map_json,
+            "ORRERY_MEASUREMENT_RESOURCE_MAP_FILE": str(map_file),
+            "ORRERY_MEASUREMENT_POD_VERSION": "2026-07-28",
+            "ORRERY_MEASUREMENT_POD_TIMEOUT_S": "45",
+            "ORRERY_MEASUREMENT_POD_MAX_BYTES": "2097152",
+            "ORRERY_MEASUREMENT_POD_BATCH_SIZE": "125",
+            "ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP": "1",
+        }
+        self.assertEqual(set(forwarded), set(env.keys()))
+        svc = MeasurementService.from_env(self.store, env)
+        self.assertEqual(svc.authority, "pod")
+        self.assertTrue(svc.freeze_writes)
+        cfg = svc.pod_client.config
+        self.assertEqual(cfg.timeout_s, 45.0)
+        self.assertEqual(cfg.max_response_bytes, 2097152)
+        self.assertEqual(cfg.batch_size, 125)
+        self.assertEqual(cfg.tenant_id, "custom-tenant")
+        self.assertTrue(cfg.allow_loopback_http)
+        self.assertEqual(cfg.raw_evidence_token, "scoped-raw-evidence-token")
+        self.assertEqual(cfg.expected_api_version, "2026-07-28")
 
 
 if __name__ == "__main__":
