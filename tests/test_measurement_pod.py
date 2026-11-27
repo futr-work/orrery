@@ -70,6 +70,7 @@ class _FakeMeasurementPodState:
         self.run_call_count = 0
         self.stage_call_count = 0
         self.total_http_requests = 0
+        self.observed_user_agents: set[str] = set()
         self.next_record_seq = 0
         self.force_oversized = False
         self.malformed_publish_response = False
@@ -118,6 +119,7 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
         def do_GET(self):
             with state._lock:
                 state.total_http_requests += 1
+                state.observed_user_agents.add(self.headers.get("User-Agent") or "")
             if state.redirect_to:
                 self.send_response(302)
                 self.send_header("Location", state.redirect_to)
@@ -228,6 +230,7 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
         def do_POST(self):
             with state._lock:
                 state.total_http_requests += 1
+                state.observed_user_agents.add(self.headers.get("User-Agent") or "")
             if state.redirect_to:
                 self.send_response(307)
                 self.send_header("Location", state.redirect_to)
@@ -1863,6 +1866,11 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "20000"):
             migrate_snapshot_to_pod(over_snap, over_manifest, self.pod_client)
         self.assertEqual(self.pod_state.total_http_requests, before_http_2)
+
+    def test_client_sends_explicit_user_agent_header_for_cloudflare_edge_compatibility(self):
+        self.pod_state.observed_user_agents.clear()
+        self.pod_client.verify_version()
+        self.assertEqual(self.pod_state.observed_user_agents, {"Orrery-MeasurementClient/1.0"})
 
 
 if __name__ == "__main__":
