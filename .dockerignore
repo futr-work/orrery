@@ -1,9 +1,11 @@
 **
 !*.py
+!scripts/governor_measurements.py
+!scripts/run_question_benchmark.py
 !public/
 !public/**
-!docs/
-!docs/research/
-!docs/research/backlinko/
+!docs/inputs/callfinix-buyer-questions-v1.json
 !docs/research/backlinko/principles.jsonl
+!docs/research/directory-discovery/
+!docs/research/directory-discovery/**
 !Dockerfile
