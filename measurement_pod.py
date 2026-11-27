@@ -761,7 +761,10 @@ class MeasurementPodClient:
             if filtered:
                 url += "?" + urllib.parse.urlencode(filtered)
 
-        headers = {"Accept": "application/json"}
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "Orrery-MeasurementClient/1.0",
+        }
         data: bytes | None = None
         if authenticated:
             tok = token_override if token_override is not None else self.config.bearer_token
