@@ -105,7 +105,7 @@ PORTFOLIO_ACCOUNT_MAP: dict[str, dict[str, str]] = {
     "rxrev.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
     "totalbenefitsguide.com": {"cf_account": "huw", "gsc_account": "huw@mediwells.com", "chrome_slot": "/u/mediwells"},
     "westhavenpartners.co": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
-    "yellowtack.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
+    "yellowstake.com": {"cf_account": "huw", "gsc_account": "huw@quoteotter.com", "chrome_slot": "/u/4"},
 }
 
 CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
@@ -212,10 +212,10 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
     "aaa-credit.com": [("https://aaa-credit.com/", "credit repair and score rebuilding guide")],
     "applyforsavings.com": [("https://applyforsavings.com/", "best cash back apps and utility savings")],
     "fractionpath.com": [("https://fractionpath.com/", "FractionPath venture studio portfolio")],
-    "yellowtack.com": [
-        ("https://yellowtack.com/", "exclusive personal auto insurance leads for agencies"),
-        ("https://yellowtack.com/guides/exclusive-vs-shared-auto-insurance-leads", "exclusive vs shared auto insurance leads"),
-        ("https://yellowtack.com/guides/questions-to-ask-a-lead-vendor", "questions to ask an auto insurance lead vendor"),
+    "yellowstake.com": [
+        ("https://yellowstake.com/", "exclusive personal auto insurance leads for agencies"),
+        ("https://yellowstake.com/guides/exclusive-vs-shared-auto-insurance-leads", "exclusive vs shared auto insurance leads"),
+        ("https://yellowstake.com/guides/questions-to-ask-a-lead-vendor", "questions to ask an auto insurance lead vendor"),
     ],
 }
 

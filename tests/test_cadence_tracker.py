@@ -15,7 +15,7 @@ class CadenceTrackerTests(unittest.TestCase):
         self.assertEqual(cadence_tracker.PORTFOLIO_ACCOUNT_MAP["birthverse.com"]["chrome_slot"], "/u/2")
         self.assertEqual(cadence_tracker.PORTFOLIO_ACCOUNT_MAP["quoteotter.com"]["chrome_slot"], "/u/4")
         self.assertEqual(cadence_tracker.PORTFOLIO_ACCOUNT_MAP["caryemergencytreeremoval.com"]["cf_account"], "walter")
-        self.assertEqual(cadence_tracker.PORTFOLIO_ACCOUNT_MAP["yellowtack.com"]["cf_account"], "huw")
+        self.assertEqual(cadence_tracker.PORTFOLIO_ACCOUNT_MAP["yellowstake.com"]["cf_account"], "huw")
 
     def test_deduplicate_gsc_properties_prefers_sc_domain(self):
         entries = [
