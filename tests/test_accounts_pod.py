@@ -23,41 +23,65 @@ from orrery import Handler, MissionRunner, MissionStore, OrreryHTTPServer, Proce
 
 
 class FakeAccountsPod:
-    def __init__(self, *, expected_token: str = "acc_orr_test_tok", status_code: int = 200, tenant_id: str = "orrery", redirect_to: str | None = None):
+    def __init__(
+        self,
+        *,
+        expected_token: str = "acc_orr_test_tok",
+        status_code: int = 200,
+        tenant_id: str = "orrery",
+        redirect_to: str | None = None,
+        override_matrix: dict | None = None,
+        truncated_chunked: bool = False,
+    ):
         self.expected_token = expected_token
         self.status_code = status_code
         self.tenant_id = tenant_id
         self.redirect_to = redirect_to
+        self.override_matrix = override_matrix
+        self.truncated_chunked = truncated_chunked
         self.requests: list[tuple[str, str]] = []
         parent = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, format, *args):
                 return
 
             def do_GET(self):
                 auth = self.headers.get("Authorization", "")
                 parent.requests.append((self.path, auth))
+                if parent.truncated_chunked:
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n10\r\n{\"tenantId\"")
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
                 if parent.redirect_to:
                     self.send_response(302)
                     self.send_header("Location", parent.redirect_to)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
                 if auth != f"Bearer {parent.expected_token}":
                     self.send_response(401)
                     self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "24")
                     self.end_headers()
                     self.wfile.write(b'{"error":"unauthorized"}')
                     return
                 if parent.status_code != 200:
                     self.send_response(parent.status_code)
                     self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "20")
                     self.end_headers()
                     self.wfile.write(b'{"error":"upstream"}')
                     return
 
                 if self.path.startswith("/api/accounts/matrix"):
-                    body = {
+                    if parent.override_matrix is not None:
+                        body = parent.override_matrix
+                    else:
+                        body = {
                         "tenantId": parent.tenant_id,
                         "vaultBackends": [
                             {
@@ -178,6 +202,13 @@ class AccountsPodIntegrationTests(unittest.TestCase):
         })
         self.assertIsNotNone(cfg)
         self.assertEqual(cfg.base_url, "http://127.0.0.1:8792")
+        # Direct construction also enforces HTTPS fail-closed when allow_loopback_http=False
+        with self.assertRaises(AccountsPodConfigError):
+            AccountsPodConfig(base_url="http://127.0.0.1:8792", token="tok", allow_loopback_http=False)
+        with self.assertRaises(AccountsPodConfigError):
+            AccountsPodConfig(base_url="http://accounts-pod.example", token="tok", allow_loopback_http=True)
+        with self.assertRaises(AccountsPodConfigError):
+            AccountsPodConfig(base_url="https://accounts-pod.example", token="   ")
 
     def test_client_reads_matrix_strips_config_and_enforces_security(self):
         fake = FakeAccountsPod()
@@ -269,6 +300,43 @@ class AccountsPodIntegrationTests(unittest.TestCase):
             status, degraded = get_json("/api/measurement/collectors")
             self.assertEqual(status, 200)
             self.assertFalse(degraded["accounts_pod"]["available"])
+
+            # Regression: malformed upstream payloads (unhashable driver dict, non-list assets) must never HTTP 500!
+            fake.status_code = 200
+            fake.override_matrix = {
+                "tenantId": "orrery",
+                "vaultBackends": [{"backendId": "vb1", "driver": {"bad": 1}, "status": ["bad"], "capabilities": "not-a-list"}],
+                "accounts": [],
+                "assets": [],
+            }
+            status, mat_bad_driver = get_json("/api/accounts/matrix")
+            self.assertEqual(status, 200)
+            self.assertIsNone(mat_bad_driver["vault_backends"][0]["driver"])
+            self.assertEqual(mat_bad_driver["vault_backends"][0]["status"], "disabled")
+
+            fake.override_matrix = {"tenantId": "orrery", "assets": 1}
+            with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/accounts/matrix", timeout=5)
+            try:
+                self.assertEqual(ctx_bad.exception.code, 503)
+            finally:
+                ctx_bad.exception.close()
+            status, degraded_malformed = get_json("/api/measurement/collectors")
+            self.assertEqual(status, 200)
+            self.assertFalse(degraded_malformed["accounts_pod"]["available"])
+
+            # Regression: truncated chunked HTTP response (IncompleteRead) translates to 503 / graceful collector 200
+            fake.override_matrix = None
+            fake.truncated_chunked = True
+            with self.assertRaises(urllib.error.HTTPError) as ctx_trunc:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/accounts/matrix", timeout=5)
+            try:
+                self.assertEqual(ctx_trunc.exception.code, 503)
+            finally:
+                ctx_trunc.exception.close()
+            status, degraded_trunc = get_json("/api/measurement/collectors")
+            self.assertEqual(status, 200)
+            self.assertFalse(degraded_trunc["accounts_pod"]["available"])
         finally:
             if server is not None:
                 server.shutdown()

@@ -7,7 +7,9 @@ pinning, and strict scalar-only projection are enforced fail-closed server-side.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import http.client
 import json
+import math
 import os
 import re
 import socket
@@ -102,10 +104,10 @@ def _sanitize_binding_summary(raw: Any) -> dict[str, Any] | None:
             "external_resource_id": _clean_scalar_str(canonical.get("externalResourceId"), 256),
             "connection_id": _clean_scalar_str(canonical.get("connectionId"), 160),
             "vault_backend_id": _clean_scalar_str(canonical.get("vaultBackendId"), 120),
-            "vault_driver": vault_driver if vault_driver in _VALID_VAULT_DRIVERS else None,
+            "vault_driver": vault_driver if isinstance(vault_driver, str) and vault_driver in _VALID_VAULT_DRIVERS else None,
             "vault_uri": _clean_scalar_str(canonical.get("vaultUri"), 256),
-            "connection_status": conn_status if conn_status in _VALID_CONNECTION_STATUSES else None,
-            "discovery_state": disc_state if disc_state in _VALID_DISCOVERY_STATES else None,
+            "connection_status": conn_status if isinstance(conn_status, str) and conn_status in _VALID_CONNECTION_STATUSES else None,
+            "discovery_state": disc_state if isinstance(disc_state, str) and disc_state in _VALID_DISCOVERY_STATES else None,
         }
     return out
 
@@ -118,6 +120,20 @@ class AccountsPodConfig:
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
     allow_loopback_http: bool = False
+
+    def __post_init__(self) -> None:
+        normalized_url = _validate_base_url(self.base_url, allow_loopback_http=bool(self.allow_loopback_http))
+        object.__setattr__(self, "base_url", normalized_url)
+        if not isinstance(self.token, str) or not self.token.strip():
+            raise AccountsPodConfigError("ORRERY_ACCOUNTS_POD_TOKEN must be a non-empty string")
+        object.__setattr__(self, "token", self.token.strip())
+        if not isinstance(self.tenant_id, str) or not self.tenant_id.strip() or not _SAFE_ID_RE.fullmatch(self.tenant_id.strip()):
+            raise AccountsPodConfigError("ORRERY_ACCOUNTS_TENANT_ID must be a safe non-empty identifier")
+        object.__setattr__(self, "tenant_id", self.tenant_id.strip())
+        if type(self.timeout_seconds) not in (int, float) or not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
+            raise AccountsPodConfigError("timeout_seconds must be a positive finite number")
+        if type(self.max_response_bytes) is not int or self.max_response_bytes <= 0:
+            raise AccountsPodConfigError("max_response_bytes must be a positive integer")
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "AccountsPodConfig | None":
@@ -175,7 +191,7 @@ class AccountsPodClient:
             if 300 <= code < 400:
                 raise AccountsPodUnavailableError(f"Accounts Pod redirect blocked (HTTP {code})") from None
             raise AccountsPodUnavailableError(f"Accounts Pod returned HTTP {code}") from None
-        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError):
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, socket.timeout, OSError):
             raise AccountsPodUnavailableError("Accounts Pod is unavailable") from None
 
         try:
@@ -202,23 +218,38 @@ class AccountsPodClient:
             ov_query["assetKind"] = asset_kind
         ov_data = self._get_json("/api/accounts/overlaps-and-gaps", ov_query)
 
+        raw_vault_backends = matrix.get("vaultBackends")
+        raw_accounts = matrix.get("accounts")
+        raw_assets = matrix.get("assets")
+        raw_gaps = ov_data.get("gaps")
+        raw_overlaps = ov_data.get("overlaps")
+        if (
+            (raw_vault_backends is not None and not isinstance(raw_vault_backends, list))
+            or (raw_accounts is not None and not isinstance(raw_accounts, list))
+            or not isinstance(raw_assets, list)
+            or (raw_gaps is not None and not isinstance(raw_gaps, list))
+            or (raw_overlaps is not None and not isinstance(raw_overlaps, list))
+        ):
+            raise AccountsPodUnavailableError("Accounts Pod returned malformed collection fields")
+
         vault_backends: list[dict[str, Any]] = []
-        for vb in matrix.get("vaultBackends") or []:
+        for vb in raw_vault_backends or []:
             if not isinstance(vb, dict):
                 continue
             driver = vb.get("driver")
             status = vb.get("status")
-            caps = [c for c in (vb.get("capabilities") or []) if isinstance(c, str) and c.strip() and "*" not in c]
+            raw_caps = vb.get("capabilities")
+            caps = [c for c in raw_caps if isinstance(c, str) and c.strip() and "*" not in c] if isinstance(raw_caps, list) else []
             vault_backends.append({
                 "backend_id": _clean_scalar_str(vb.get("backendId"), 120),
-                "driver": driver if driver in _VALID_VAULT_DRIVERS else None,
+                "driver": driver if isinstance(driver, str) and driver in _VALID_VAULT_DRIVERS else None,
                 "label": _clean_scalar_str(vb.get("label"), 200),
-                "status": status if status in _VALID_BACKEND_STATUSES else "disabled",
+                "status": status if isinstance(status, str) and status in _VALID_BACKEND_STATUSES else "disabled",
                 "capabilities": caps[:16],
             })
 
         accounts: list[dict[str, Any]] = []
-        for acct in matrix.get("accounts") or []:
+        for acct in raw_accounts or []:
             if not isinstance(acct, dict):
                 continue
             accounts.append({
@@ -232,22 +263,24 @@ class AccountsPodClient:
 
         gaps_by_asset: dict[str, list[str]] = {}
         gaps: list[dict[str, Any]] = []
-        for g in ov_data.get("gaps") or []:
+        for g in raw_gaps or []:
             if not isinstance(g, dict):
                 continue
             aid = _clean_scalar_str(g.get("assetId"), 160)
-            missing = [p for p in (g.get("missingProviders") or []) if isinstance(p, str) and p.strip()]
+            raw_missing = g.get("missingProviders")
+            missing = [p for p in raw_missing if isinstance(p, str) and p.strip()] if isinstance(raw_missing, list) else []
             if aid:
                 gaps_by_asset[aid] = missing
                 gaps.append({"asset_id": aid, "missing_providers": missing})
 
         overlaps: list[dict[str, Any]] = []
-        for ov in ov_data.get("overlaps") or []:
+        for ov in raw_overlaps or []:
             if not isinstance(ov, dict):
                 continue
             aid = _clean_scalar_str(ov.get("assetId"), 160)
             prov = _clean_scalar_str(ov.get("provider"), 64)
-            accts = [a for a in (ov.get("accounts") or []) if isinstance(a, str) and a.strip()]
+            raw_accts = ov.get("accounts")
+            accts = [a for a in raw_accts if isinstance(a, str) and a.strip()] if isinstance(raw_accts, list) else []
             if aid and prov:
                 overlaps.append({
                     "asset_id": aid,
@@ -258,7 +291,7 @@ class AccountsPodClient:
 
         assets: list[dict[str, Any]] = []
         sites_by_domain: dict[str, dict[str, Any]] = {}
-        for row in matrix.get("assets") or []:
+        for row in raw_assets:
             if not isinstance(row, dict):
                 continue
             asset = row.get("asset")
