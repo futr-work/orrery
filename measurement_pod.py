@@ -99,20 +99,19 @@ def _sanitize_collector_item(
     raw_conn = item.get("connector")
     if not isinstance(raw_tid, str) or not isinstance(raw_rid, str) or not isinstance(raw_conn, str):
         return None
-    tid = raw_tid.strip()
-    rid = raw_rid.strip()
-    connector = raw_conn.strip()
-    if not tid or tid != expected_tenant_id:
+    if not raw_tid or raw_tid != expected_tenant_id or raw_tid != raw_tid.strip():
         return None
-    if not rid or (expected_resource_id is not None and rid != expected_resource_id):
+    if not raw_rid or raw_rid != raw_rid.strip():
         return None
-    if connector not in _COLLECTOR_VALID_CONNECTORS:
+    if expected_resource_id is not None and raw_rid != expected_resource_id:
+        return None
+    if raw_conn not in _COLLECTOR_VALID_CONNECTORS:
         return None
 
     out: dict[str, Any] = {
-        "tenantId": tid,
-        "resourceId": rid,
-        "connector": connector,
+        "tenantId": raw_tid,
+        "resourceId": raw_rid,
+        "connector": raw_conn,
     }
     for key in _COLLECTOR_STRING_FIELDS:
         if key not in item or item[key] is None:

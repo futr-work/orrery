@@ -2185,6 +2185,25 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
                     "credentialRef": "gsc:foreign",
                     "freshnessState": "fresh",
                 },
+                # Noncanonical whitespace-padded tenantId / resourceId MUST be rejected fail-closed
+                {
+                    "scheduleId": "sched_padded_tid",
+                    "tenantId": " orrery ",
+                    "resourceId": "site:quoteotter.com",
+                    "connector": "gsc",
+                    "sourceResourceId": "sc-domain:quoteotter.com",
+                    "credentialRef": "gsc:padded-tid-canary",
+                    "freshnessState": "fresh",
+                },
+                {
+                    "scheduleId": "sched_padded_rid",
+                    "tenantId": "orrery",
+                    "resourceId": " site:quoteotter.com ",
+                    "connector": "bing_webmaster",
+                    "sourceResourceId": "https://quoteotter.com/",
+                    "credentialRef": "bing:padded-rid-canary",
+                    "freshnessState": "fresh",
+                },
             ]
 
             matrix = self.pod_client.read_collector_matrix({"callfinix.com", "mediwells.com", "quoteotter.com"})
@@ -2192,6 +2211,8 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
             self.assertNotIn("RAW_APIKEY_CANARY_MUST_NOT_PASS", serialized)
             self.assertNotIn("NESTED_SECRET_CANARY", serialized)
             self.assertNotIn("gsc:foreign", serialized)
+            self.assertNotIn("gsc:padded-tid-canary", serialized)
+            self.assertNotIn("bing:padded-rid-canary", serialized)
 
             by_domain = {row["domain"]: row for row in matrix["sites"]}
             self.assertIsNotNone(by_domain["callfinix.com"]["gsc"])
