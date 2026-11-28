@@ -1072,6 +1072,9 @@ class Handler(BaseHTTPRequestHandler):
             filename = digest + ("." + suffix if suffix in {"zip", "json"} else ".bin")
             self.download_bytes(body, "application/octet-stream", filename)
             return
+        if path == "/api/measurement/collectors":
+            self.json_response(self.server.measurement.collector_matrix())
+            return
         if path == "/api/measurement":
             self.json_response(self.server.measurement.overview())
             return

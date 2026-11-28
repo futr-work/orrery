@@ -86,6 +86,8 @@ class _FakeMeasurementPodState:
         self.observations: dict[tuple[str, str], dict] = {}
         self.staged_imports: dict[tuple[str, str], dict[int, list[dict]]] = {}
         self.coverage: dict[tuple[str, str, str, str, str], dict] = {}
+        self.collector_schedules: list[dict] = []
+        self.bypass_collector_status_filtering = False
         self.events: list[dict] = []
         self._lock = threading.RLock()
 
@@ -193,6 +195,16 @@ def _start_fake_pod(state: _FakeMeasurementPodState):
                         if t == tenant_id and (rid is None or r == rid)
                     ]
                     self._send(200, {"items": items, "limit": 500, "offset": 0})
+                    return
+                if path == "/api/measurement/collectors/status":
+                    if state.bypass_collector_status_filtering:
+                        items = [dict(item) for item in state.collector_schedules]
+                    else:
+                        items = [
+                            dict(item) for item in state.collector_schedules
+                            if item.get("tenantId") == tenant_id and (rid is None or item.get("resourceId") == rid)
+                        ]
+                    self._send(200, {"items": items})
                     return
                 if path == "/api/measurement/events":
                     since = int((qs.get("sinceCursor") or ["0"])[0])
@@ -1871,6 +1883,442 @@ class MeasurementPodClientAndMigrationTests(unittest.TestCase):
         self.pod_state.observed_user_agents.clear()
         self.pod_client.verify_version()
         self.assertEqual(self.pod_state.observed_user_agents, {"Orrery-MeasurementClient/1.0"})
+
+    def test_collector_matrix_reads_multi_account_schedules_and_strips_unexpected_fields(self):
+        self.pod_state.collector_schedules = [
+            {
+                "scheduleId": "sched_cf_gsc",
+                "tenantId": "orrery",
+                "resourceId": "site:callfinix.com",
+                "connector": "gsc",
+                "sourceResourceId": "sc-domain:callfinix.com",
+                "credentialRef": "gsc:huw-quoteotter",
+                "dailyRequestBudget": 250,
+                "requestsUsedToday": 4,
+                "zeroSpendConfirmed": True,
+                "enabled": True,
+                "cursorDate": "2026-11-24",
+                "backlogDays": 0,
+                "credentialConfigured": True,
+                "credentialScopeAuthorized": True,
+                "freshnessState": "fresh",
+                "unexpectedCredentialLeak": "MUST_NEVER_PASS_THROUGH",
+            },
+            {
+                "scheduleId": "sched_cf_bing",
+                "tenantId": "orrery",
+                "resourceId": "site:callfinix.com",
+                "connector": "bing_webmaster",
+                "sourceResourceId": "https://callfinix.com/",
+                "credentialRef": "bing:huw-quoteotter",
+                "dailyRequestBudget": 100,
+                "requestsUsedToday": 1,
+                "zeroSpendConfirmed": True,
+                "enabled": True,
+                "cursorDate": "2026-11-20",
+                "backlogDays": 4,
+                "credentialConfigured": True,
+                "credentialScopeAuthorized": True,
+                "freshnessState": "stale",
+            },
+            {
+                "scheduleId": "sched_mw_gsc",
+                "tenantId": "orrery",
+                "resourceId": "site:mediwells.com",
+                "connector": "gsc",
+                "sourceResourceId": "sc-domain:mediwells.com",
+                "credentialRef": "gsc:huw-mediwells",
+                "dailyRequestBudget": 250,
+                "requestsUsedToday": 0,
+                "zeroSpendConfirmed": True,
+                "enabled": True,
+                "credentialConfigured": False,
+                "credentialScopeAuthorized": False,
+                "freshnessState": "blocked",
+                "lastErrorClass": "credential_missing",
+            },
+            {
+                "scheduleId": "sched_foreign_tenant",
+                "tenantId": "other-tenant",
+                "resourceId": "site:quoteotter.com",
+                "connector": "gsc",
+                "sourceResourceId": "sc-domain:quoteotter.com",
+                "credentialRef": "gsc:foreign",
+                "freshnessState": "fresh",
+            },
+        ]
+
+        matrix = self.pod_client.read_collector_matrix({"callfinix.com", "mediwells.com", "quoteotter.com"})
+        self.assertTrue(matrix["available"])
+        self.assertEqual(matrix["authority"], "pod")
+        self.assertEqual(matrix["summary"], {
+            "total_sites": 3,
+            "total_schedules": 3,
+            "gsc_schedules": 2,
+            "bing_schedules": 1,
+            "fresh": 1,
+            "stale": 1,
+            "failing": 0,
+            "blocked": 1,
+            "never_collected": 0,
+            "disabled": 0,
+            "unscheduled_sites": 1,
+        })
+        by_domain = {row["domain"]: row for row in matrix["sites"]}
+        self.assertEqual(by_domain["callfinix.com"]["gsc"]["credentialRef"], "gsc:huw-quoteotter")
+        self.assertNotIn("unexpectedCredentialLeak", by_domain["callfinix.com"]["gsc"])
+        self.assertEqual(by_domain["callfinix.com"]["bing"]["freshnessState"], "stale")
+        self.assertEqual(by_domain["mediwells.com"]["gsc"]["freshnessState"], "blocked")
+        self.assertIsNone(by_domain["mediwells.com"]["bing"])
+        self.assertIsNone(by_domain["quoteotter.com"]["gsc"])
+        self.assertIsNone(by_domain["quoteotter.com"]["bing"])
+
+        accounts = {(a["credential_ref"], a["connector"]): a for a in matrix["accounts"]}
+        self.assertEqual(accounts[("gsc:huw-quoteotter", "gsc")]["fresh_count"], 1)
+        self.assertTrue(accounts[("gsc:huw-quoteotter", "gsc")]["authorized"])
+        self.assertEqual(accounts[("bing:huw-quoteotter", "bing_webmaster")]["stale_count"], 1)
+        self.assertFalse(accounts[("gsc:huw-mediwells", "gsc")]["configured"])
+        self.assertFalse(accounts[("gsc:huw-mediwells", "gsc")]["authorized"])
+        self.assertEqual(accounts[("gsc:huw-mediwells", "gsc")]["blocked_count"], 1)
+
+    def test_collector_matrix_falls_back_to_resource_scoped_queries_and_fails_closed_when_unauthorized(self):
+        scoped_state = _FakeMeasurementPodState(allowed_resources={"site:callfinix.com"})
+        scoped_state.collector_schedules = [
+            {
+                "scheduleId": "sched_scoped_gsc",
+                "tenantId": "orrery",
+                "resourceId": "site:callfinix.com",
+                "connector": "gsc",
+                "sourceResourceId": "sc-domain:callfinix.com",
+                "credentialRef": "gsc:huw-quoteotter",
+                "credentialConfigured": True,
+                "credentialScopeAuthorized": True,
+                "freshnessState": "fresh",
+            },
+            {
+                "scheduleId": "sched_unauth_gsc",
+                "tenantId": "orrery",
+                "resourceId": "site:mediwells.com",
+                "connector": "gsc",
+                "sourceResourceId": "sc-domain:mediwells.com",
+                "credentialRef": "gsc:huw-mediwells",
+                "credentialConfigured": True,
+                "credentialScopeAuthorized": True,
+                "freshnessState": "fresh",
+            },
+        ]
+        server, url = _start_fake_pod(scoped_state)
+        try:
+            client = MeasurementPodClient(MeasurementPodConfig(
+                base_url=url,
+                bearer_token="scoped-orrery-token",
+                raw_evidence_token="scoped-raw-evidence-token",
+                resource_map=self.resource_map,
+                tenant_id="orrery",
+                allow_loopback_http=True,
+            ))
+            matrix = client.read_collector_matrix({"callfinix.com", "mediwells.com"})
+            by_domain = {row["domain"]: row for row in matrix["sites"]}
+            self.assertIsNotNone(by_domain["callfinix.com"]["gsc"])
+            self.assertIsNone(by_domain["mediwells.com"]["gsc"])
+            self.assertEqual(matrix["summary"]["total_schedules"], 1)
+
+            # When zero mapped resources are authorized for the caller token, fail closed with MeasurementPodAuthError
+            unauth_client = MeasurementPodClient(MeasurementPodConfig(
+                base_url=url,
+                bearer_token="scoped-orrery-token",
+                raw_evidence_token="scoped-raw-evidence-token",
+                resource_map={"mediwells.com": ResourceMapping(tenant_id="orrery", resource_id="site:mediwells.com")},
+                tenant_id="orrery",
+                allow_loopback_http=True,
+            ))
+            with self.assertRaises(MeasurementPodAuthError):
+                unauth_client.read_collector_matrix({"mediwells.com"})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_http_api_collector_matrix_in_local_and_pod_modes(self):
+        local_svc = MeasurementService(self.store, authority="local")
+        local_matrix = local_svc.collector_matrix()
+        self.assertEqual(local_matrix["authority"], "local")
+        self.assertFalse(local_matrix["available"])
+        self.assertEqual(local_matrix["summary"]["total_schedules"], 0)
+        self.assertGreater(local_matrix["summary"]["total_sites"], 0)
+
+        self.pod_state.collector_schedules = [
+            {
+                "scheduleId": "sched_http_1",
+                "tenantId": "orrery",
+                "resourceId": "site:callfinix.com",
+                "connector": "bing_webmaster",
+                "sourceResourceId": "https://callfinix.com/",
+                "credentialRef": "bing:walterhudson462",
+                "dailyRequestBudget": 100,
+                "requestsUsedToday": 2,
+                "credentialConfigured": True,
+                "credentialScopeAuthorized": True,
+                "freshnessState": "fresh",
+                "secretField": "DO_NOT_EXPOSURE",
+            }
+        ]
+        env_keys = (
+            "ORRERY_MEASUREMENT_AUTHORITY",
+            "ORRERY_MEASUREMENT_POD_URL",
+            "ORRERY_MEASUREMENT_POD_TOKEN",
+            "ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN",
+            "ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP",
+            "ORRERY_MEASUREMENT_RESOURCE_MAP",
+        )
+        backup = {k: os.environ.get(k) for k in env_keys}
+        os.environ["ORRERY_MEASUREMENT_AUTHORITY"] = "pod"
+        os.environ["ORRERY_MEASUREMENT_POD_URL"] = self.pod_url
+        os.environ["ORRERY_MEASUREMENT_POD_TOKEN"] = "scoped-orrery-token"
+        os.environ["ORRERY_MEASUREMENT_RAW_EVIDENCE_TOKEN"] = "scoped-raw-evidence-token"
+        os.environ["ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP"] = "1"
+        os.environ["ORRERY_MEASUREMENT_RESOURCE_MAP"] = json.dumps({
+            "callfinix.com": {"tenantId": "orrery", "resourceId": "site:callfinix.com", "rawEvidenceAllowed": True},
+            "mediwells.com": {"tenantId": "orrery", "resourceId": "site:mediwells.com", "rawEvidenceAllowed": False},
+            "quoteotter.com": {"tenantId": "orrery", "resourceId": "site:quoteotter.com", "rawEvidenceAllowed": False},
+        })
+        try:
+            http = InProcessOrreryServer(self)
+            http.start()
+            self.addCleanup(http.cleanup)
+            self.addCleanup(http.stop)
+
+            resp = http.get("/api/measurement/collectors")
+            self.assertEqual(resp.status, 200, resp.body)
+            payload = json.loads(resp.body.decode("utf-8"))
+            self.assertTrue(payload["available"])
+            self.assertEqual(payload["authority"], "pod")
+            self.assertEqual(payload["summary"]["bing_schedules"], 1)
+            self.assertEqual(payload["accounts"][0]["credential_ref"], "bing:walterhudson462")
+            self.assertNotIn("DO_NOT_EXPOSURE", resp.body.decode("utf-8"))
+
+            self.pod_state.force_500 = True
+            err_resp = http.get("/api/measurement/collectors")
+            self.assertEqual(err_resp.status, 503)
+            self.assertNotIn("PRIVATE_UPSTREAM_500_DETAIL", err_resp.body.decode("utf-8"))
+        finally:
+            self.pod_state.force_500 = False
+            for k, v in backup.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_collector_matrix_rejects_nested_secrets_raw_errors_malformed_types_missing_tenant_and_scoped_leakage(self):
+        # Bypass fake-pod filtering so the client itself MUST defend against hostile/misbehaving upstream responses
+        self.pod_state.bypass_collector_status_filtering = True
+        try:
+            self.pod_state.collector_schedules = [
+                # Valid row with raw lastErrorMessage (must be stripped) + valid lastErrorClass
+                {
+                    "scheduleId": "sched_valid",
+                    "tenantId": "orrery",
+                    "resourceId": "site:callfinix.com",
+                    "connector": "gsc",
+                    "sourceResourceId": "sc-domain:callfinix.com",
+                    "credentialRef": "gsc:huw-quoteotter",
+                    "dailyRequestBudget": 20,
+                    "requestsUsedToday": 1,
+                    "credentialConfigured": True,
+                    "credentialScopeAuthorized": True,
+                    "freshnessState": "failing",
+                    "lastErrorClass": "provider_rate_limited",
+                    "lastErrorMessage": "RAW_APIKEY_CANARY_MUST_NOT_PASS",
+                },
+                # Nested secret inside allowlisted sourceResourceId -> entire row rejected
+                {
+                    "scheduleId": "sched_nested_secret",
+                    "tenantId": "orrery",
+                    "resourceId": "site:callfinix.com",
+                    "connector": "bing_webmaster",
+                    "sourceResourceId": {"access_token": "NESTED_SECRET_CANARY"},
+                    "credentialRef": "bing:huw-quoteotter",
+                    "freshnessState": "fresh",
+                },
+                # Object-valued freshnessState -> entire row rejected (cannot crash UI .replace())
+                {
+                    "scheduleId": "sched_bad_state",
+                    "tenantId": "orrery",
+                    "resourceId": "site:mediwells.com",
+                    "connector": "gsc",
+                    "sourceResourceId": "sc-domain:mediwells.com",
+                    "credentialRef": "gsc:huw-mediwells",
+                    "freshnessState": {"not": "a-string"},
+                },
+                # Missing / null / empty / foreign tenantId -> all rejected fail-closed
+                {
+                    "scheduleId": "sched_missing_tid",
+                    "resourceId": "site:quoteotter.com",
+                    "connector": "gsc",
+                    "sourceResourceId": "sc-domain:quoteotter.com",
+                    "credentialRef": "gsc:huw-quoteotter",
+                    "freshnessState": "fresh",
+                },
+                {
+                    "scheduleId": "sched_null_tid",
+                    "tenantId": None,
+                    "resourceId": "site:quoteotter.com",
+                    "connector": "bing_webmaster",
+                    "sourceResourceId": "https://quoteotter.com/",
+                    "credentialRef": "bing:huw-quoteotter",
+                    "freshnessState": "fresh",
+                },
+                {
+                    "scheduleId": "sched_empty_tid",
+                    "tenantId": "   ",
+                    "resourceId": "site:mediwells.com",
+                    "connector": "bing_webmaster",
+                    "sourceResourceId": "https://mediwells.com/",
+                    "credentialRef": "bing:huw-mediwells",
+                    "freshnessState": "fresh",
+                },
+                {
+                    "scheduleId": "sched_foreign_tid",
+                    "tenantId": "tenant-other",
+                    "resourceId": "site:quoteotter.com",
+                    "connector": "gsc",
+                    "sourceResourceId": "sc-domain:quoteotter.com",
+                    "credentialRef": "gsc:foreign",
+                    "freshnessState": "fresh",
+                },
+                # Noncanonical whitespace-padded tenantId / resourceId MUST be rejected fail-closed
+                {
+                    "scheduleId": "sched_padded_tid",
+                    "tenantId": " orrery ",
+                    "resourceId": "site:quoteotter.com",
+                    "connector": "gsc",
+                    "sourceResourceId": "sc-domain:quoteotter.com",
+                    "credentialRef": "gsc:padded-tid-canary",
+                    "freshnessState": "fresh",
+                },
+                {
+                    "scheduleId": "sched_padded_rid",
+                    "tenantId": "orrery",
+                    "resourceId": " site:quoteotter.com ",
+                    "connector": "bing_webmaster",
+                    "sourceResourceId": "https://quoteotter.com/",
+                    "credentialRef": "bing:padded-rid-canary",
+                    "freshnessState": "fresh",
+                },
+            ]
+
+            matrix = self.pod_client.read_collector_matrix({"callfinix.com", "mediwells.com", "quoteotter.com"})
+            serialized = json.dumps(matrix)
+            self.assertNotIn("RAW_APIKEY_CANARY_MUST_NOT_PASS", serialized)
+            self.assertNotIn("NESTED_SECRET_CANARY", serialized)
+            self.assertNotIn("gsc:foreign", serialized)
+            self.assertNotIn("gsc:padded-tid-canary", serialized)
+            self.assertNotIn("bing:padded-rid-canary", serialized)
+
+            by_domain = {row["domain"]: row for row in matrix["sites"]}
+            self.assertIsNotNone(by_domain["callfinix.com"]["gsc"])
+            self.assertNotIn("lastErrorMessage", by_domain["callfinix.com"]["gsc"])
+            self.assertEqual(by_domain["callfinix.com"]["gsc"]["lastErrorClass"], "provider_rate_limited")
+            self.assertIsNone(by_domain["callfinix.com"]["bing"])
+            self.assertIsNone(by_domain["mediwells.com"]["gsc"])
+            self.assertIsNone(by_domain["mediwells.com"]["bing"])
+            self.assertIsNone(by_domain["quoteotter.com"]["gsc"])
+            self.assertIsNone(by_domain["quoteotter.com"]["bing"])
+        finally:
+            self.pod_state.bypass_collector_status_filtering = False
+
+        # Scoped fallback: wildcard 403, resource A returns 200 containing BOTH A and B rows, resource B returns 403.
+        # A's response MUST NEVER authorize or expose B!
+        scoped_state = _FakeMeasurementPodState(allowed_resources={"site:callfinix.com"})
+        scoped_state.bypass_collector_status_filtering = True
+        scoped_state.collector_schedules = [
+            {
+                "scheduleId": "sched_a",
+                "tenantId": "orrery",
+                "resourceId": "site:callfinix.com",
+                "connector": "gsc",
+                "sourceResourceId": "sc-domain:callfinix.com",
+                "credentialRef": "gsc:huw-quoteotter",
+                "credentialConfigured": True,
+                "credentialScopeAuthorized": True,
+                "freshnessState": "fresh",
+            },
+            {
+                "scheduleId": "sched_b_leaked_in_a",
+                "tenantId": "orrery",
+                "resourceId": "site:mediwells.com",
+                "connector": "gsc",
+                "sourceResourceId": "sc-domain:mediwells.com",
+                "credentialRef": "gsc:huw-mediwells",
+                "credentialConfigured": True,
+                "credentialScopeAuthorized": True,
+                "freshnessState": "fresh",
+            },
+        ]
+        server, url = _start_fake_pod(scoped_state)
+        try:
+            client = MeasurementPodClient(MeasurementPodConfig(
+                base_url=url,
+                bearer_token="scoped-orrery-token",
+                raw_evidence_token="scoped-raw-evidence-token",
+                resource_map=self.resource_map,
+                tenant_id="orrery",
+                allow_loopback_http=True,
+            ))
+            matrix = client.read_collector_matrix({"callfinix.com", "mediwells.com"})
+            by_domain = {row["domain"]: row for row in matrix["sites"]}
+            self.assertIsNotNone(by_domain["callfinix.com"]["gsc"])
+            self.assertIsNone(by_domain["mediwells.com"]["gsc"])
+            self.assertEqual(matrix["summary"]["total_schedules"], 1)
+            self.assertNotIn("gsc:huw-mediwells", json.dumps(matrix))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        # Identical resourceId across two tenants: tenant-a must never accept tenant-b or tenant-less rows
+        mt_state = _FakeMeasurementPodState(allowed_tenants={"tenant-a", "tenant-b"})
+        mt_state.bypass_collector_status_filtering = True
+        mt_state.collector_schedules = [
+            {
+                "scheduleId": "sched_tb",
+                "tenantId": "tenant-b",
+                "resourceId": "site:shared.example",
+                "connector": "gsc",
+                "sourceResourceId": "sc-domain:shared.example",
+                "credentialRef": "gsc:tenant-b-only",
+                "freshnessState": "fresh",
+            },
+            {
+                "scheduleId": "sched_notenant",
+                "resourceId": "site:shared.example",
+                "connector": "bing_webmaster",
+                "sourceResourceId": "https://shared.example/",
+                "credentialRef": "bing:no-tenant",
+                "freshnessState": "fresh",
+            },
+        ]
+        mt_server, mt_url = _start_fake_pod(mt_state)
+        try:
+            mt_client = MeasurementPodClient(MeasurementPodConfig(
+                base_url=mt_url,
+                bearer_token="scoped-orrery-token",
+                raw_evidence_token="scoped-raw-evidence-token",
+                resource_map={
+                    "a.example": ResourceMapping(tenant_id="tenant-a", resource_id="site:shared.example"),
+                    "b.example": ResourceMapping(tenant_id="tenant-b", resource_id="site:shared.example"),
+                },
+                tenant_id="tenant-a",
+                allow_loopback_http=True,
+            ))
+            matrix = mt_client.read_collector_matrix({"a.example", "b.example"})
+            by_domain = {row["domain"]: row for row in matrix["sites"]}
+            self.assertIsNone(by_domain["a.example"]["gsc"])
+            self.assertIsNone(by_domain["a.example"]["bing"])
+            self.assertIsNotNone(by_domain["b.example"]["gsc"])
+            self.assertEqual(by_domain["b.example"]["gsc"]["credentialRef"], "gsc:tenant-b-only")
+            self.assertIsNone(by_domain["b.example"]["bing"])
+        finally:
+            mt_server.shutdown()
+            mt_server.server_close()
 
 
 if __name__ == "__main__":

@@ -42,6 +42,119 @@ DEFAULT_PAGE_LIMIT = 500
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SHA256_PREFIX_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _OPAQUE_EVIDENCE_RE = re.compile(r"^evidence:ev_([0-9a-f]{64})$")
+_COLLECTOR_VALID_CONNECTORS = frozenset({"gsc", "bing_webmaster"})
+_COLLECTOR_VALID_FRESHNESS_STATES = frozenset({
+    "fresh",
+    "stale",
+    "failing",
+    "blocked",
+    "never_collected",
+    "disabled",
+})
+_COLLECTOR_ERROR_CLASS_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_COLLECTOR_STRING_FIELDS = (
+    "scheduleId",
+    "sourceResourceId",
+    "credentialRef",
+    "cursorDate",
+    "pendingWindowDate",
+    "lastStatus",
+    "requestsUsedDate",
+    "latestEligibleDate",
+)
+_COLLECTOR_BOOL_FIELDS = (
+    "zeroSpendConfirmed",
+    "enabled",
+    "credentialConfigured",
+    "credentialScopeAuthorized",
+)
+_COLLECTOR_INT_FIELDS = (
+    "cadenceSec",
+    "expectedLagSec",
+    "dailyRequestBudget",
+    "maxRowsPerWindow",
+    "nextRunAt",
+    "lastAttemptAt",
+    "lastSuccessAt",
+    "consecutiveFailures",
+    "maxRetries",
+    "cooldownUntil",
+    "requestsUsedToday",
+    "ageSec",
+    "backlogDays",
+)
+
+
+def _sanitize_collector_item(
+    item: Any,
+    *,
+    expected_tenant_id: str,
+    expected_resource_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Strictly project typed, scalar-only collector status fields; fail closed on missing/mismatched identity or nested values."""
+    if not isinstance(item, dict):
+        return None
+    raw_tid = item.get("tenantId")
+    raw_rid = item.get("resourceId")
+    raw_conn = item.get("connector")
+    if not isinstance(raw_tid, str) or not isinstance(raw_rid, str) or not isinstance(raw_conn, str):
+        return None
+    if not raw_tid or raw_tid != expected_tenant_id or raw_tid != raw_tid.strip():
+        return None
+    if not raw_rid or raw_rid != raw_rid.strip():
+        return None
+    if expected_resource_id is not None and raw_rid != expected_resource_id:
+        return None
+    if raw_conn not in _COLLECTOR_VALID_CONNECTORS:
+        return None
+
+    out: dict[str, Any] = {
+        "tenantId": raw_tid,
+        "resourceId": raw_rid,
+        "connector": raw_conn,
+    }
+    for key in _COLLECTOR_STRING_FIELDS:
+        if key not in item or item[key] is None:
+            continue
+        val = item[key]
+        if not isinstance(val, str):
+            return None
+        trimmed = val.strip()
+        if trimmed:
+            out[key] = trimmed
+    for key in _COLLECTOR_BOOL_FIELDS:
+        if key not in item or item[key] is None:
+            continue
+        val = item[key]
+        if not isinstance(val, bool):
+            return None
+        out[key] = val
+    for key in _COLLECTOR_INT_FIELDS:
+        if key not in item or item[key] is None:
+            continue
+        val = item[key]
+        if not isinstance(val, int) or isinstance(val, bool):
+            return None
+        out[key] = val
+
+    if "lastErrorClass" in item and item["lastErrorClass"] is not None:
+        raw_err_cls = item["lastErrorClass"]
+        if not isinstance(raw_err_cls, str):
+            return None
+        err_cls = raw_err_cls.strip()
+        if err_cls and _COLLECTOR_ERROR_CLASS_RE.fullmatch(err_cls):
+            out["lastErrorClass"] = err_cls
+
+    raw_state = item.get("freshnessState")
+    if raw_state is not None:
+        if not isinstance(raw_state, str) or raw_state.strip() not in _COLLECTOR_VALID_FRESHNESS_STATES:
+            return None
+        out["freshnessState"] = raw_state.strip()
+    else:
+        out["freshnessState"] = "never_collected"
+
+    # Intentionally omit raw lastErrorMessage and any non-allowlisted / nested fields
+    return out
 
 
 class MeasurementUnavailableError(RuntimeError):
@@ -1702,3 +1815,163 @@ class MeasurementPodClient:
         )
         all_domains = (set(declared_domains) | set(self.config.resource_map.keys()) | domains_to_query)
         return all_rows, coverage_by_domain, all_domains
+
+    def query_collector_status(
+        self,
+        tenant_id: str,
+        resource_id: str | None = None,
+        *,
+        _verify: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Query read-only scheduled collector freshness/status from measurement-pod (zero secrets)."""
+        if _verify:
+            self.verify_version()
+        expected_tid = tenant_id.strip()
+        expected_rid = resource_id.strip() if resource_id else None
+        query: dict[str, Any] = {"tenantId": expected_tid}
+        if expected_rid:
+            query["resourceId"] = expected_rid
+        status, body = self._request_json("GET", "/api/measurement/collectors/status", query=query)
+        if status != 200 or not isinstance(body, dict) or not isinstance(body.get("items"), list):
+            raise MeasurementUnavailableError(f"Collector status query failed (HTTP {status})")
+        items: list[dict[str, Any]] = []
+        for raw in body["items"]:
+            clean = _sanitize_collector_item(
+                raw,
+                expected_tenant_id=expected_tid,
+                expected_resource_id=expected_rid,
+            )
+            if clean is not None:
+                items.append(clean)
+        return items
+
+    def read_collector_matrix(self, declared_domains: set[str]) -> dict[str, Any]:
+        """Build a read-only Site x Account Profile x Connector matrix from measurement-pod."""
+        self.verify_version()
+        reverse_map = self.config.reverse_lookup_map()
+        by_domain_connector: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for tid in self.config.all_tenants():
+            tenant_mappings = [(dom, m) for dom, m in self.config.resource_map.items() if m.tenant_id == tid]
+            try:
+                items = self.query_collector_status(tid, _verify=False)
+            except MeasurementPodAuthError as wildcard_err:
+                items = []
+                any_authorized = False
+                last_err: MeasurementPodAuthError = wildcard_err
+                for _dom, m in tenant_mappings:
+                    try:
+                        scoped_items = self.query_collector_status(tid, m.resource_id, _verify=False)
+                        items.extend(scoped_items)
+                        any_authorized = True
+                    except MeasurementPodAuthError as exc:
+                        last_err = exc
+                if not any_authorized:
+                    raise last_err
+
+            for item in items:
+                item_tid = item.get("tenantId")
+                rid = item.get("resourceId")
+                connector = item.get("connector")
+                if item_tid != tid or not isinstance(rid, str):
+                    continue
+                dom = reverse_map.get((tid, rid))
+                if dom is not None and connector in _COLLECTOR_VALID_CONNECTORS:
+                    by_domain_connector[(dom, connector)] = item
+
+        all_domains = sorted(set(declared_domains) | set(self.config.resource_map.keys()))
+        sites: list[dict[str, Any]] = []
+        account_agg: dict[tuple[str, str], dict[str, Any]] = {}
+        state_counts = {
+            "fresh": 0,
+            "stale": 0,
+            "failing": 0,
+            "blocked": 0,
+            "never_collected": 0,
+            "disabled": 0,
+        }
+        gsc_schedules = 0
+        bing_schedules = 0
+        unscheduled_sites = 0
+
+        for dom in all_domains:
+            mapping = self.config.resource_map.get(dom)
+            gsc_item = by_domain_connector.get((dom, "gsc"))
+            bing_item = by_domain_connector.get((dom, "bing_webmaster"))
+            if gsc_item is None and bing_item is None:
+                unscheduled_sites += 1
+            if gsc_item is not None:
+                gsc_schedules += 1
+            if bing_item is not None:
+                bing_schedules += 1
+
+            for item in (gsc_item, bing_item):
+                if item is None:
+                    continue
+                fstate = str(item.get("freshnessState") or "never_collected")
+                if fstate in state_counts:
+                    state_counts[fstate] += 1
+                ref = str(item.get("credentialRef") or "")
+                conn = str(item.get("connector") or "")
+                akey = (ref, conn)
+                acct = account_agg.setdefault(
+                    akey,
+                    {
+                        "credential_ref": ref,
+                        "connector": conn,
+                        "sites_count": 0,
+                        "fresh_count": 0,
+                        "stale_count": 0,
+                        "failing_count": 0,
+                        "blocked_count": 0,
+                        "configured": True,
+                        "authorized": True,
+                        "domains": [],
+                    },
+                )
+                acct["sites_count"] += 1
+                acct["domains"].append(dom)
+                if fstate == "fresh":
+                    acct["fresh_count"] += 1
+                elif fstate == "stale":
+                    acct["stale_count"] += 1
+                elif fstate == "failing":
+                    acct["failing_count"] += 1
+                elif fstate == "blocked":
+                    acct["blocked_count"] += 1
+                if not bool(item.get("credentialConfigured", False)):
+                    acct["configured"] = False
+                if not bool(item.get("credentialScopeAuthorized", False)):
+                    acct["authorized"] = False
+
+            sites.append(
+                {
+                    "domain": dom,
+                    "resource_id": mapping.resource_id if mapping is not None else None,
+                    "tenant_id": mapping.tenant_id if mapping is not None else None,
+                    "gsc": gsc_item,
+                    "bing": bing_item,
+                }
+            )
+
+        accounts = sorted(account_agg.values(), key=lambda a: (a["credential_ref"], a["connector"]))
+        return {
+            "authority": "pod",
+            "available": True,
+            "api_version": self.api_version,
+            "sites": sites,
+            "accounts": accounts,
+            "summary": {
+                "total_sites": len(sites),
+                "total_schedules": gsc_schedules + bing_schedules,
+                "gsc_schedules": gsc_schedules,
+                "bing_schedules": bing_schedules,
+                "fresh": state_counts["fresh"],
+                "stale": state_counts["stale"],
+                "failing": state_counts["failing"],
+                "blocked": state_counts["blocked"],
+                "never_collected": state_counts["never_collected"],
+                "disabled": state_counts["disabled"],
+                "unscheduled_sites": unscheduled_sites,
+            },
+        }

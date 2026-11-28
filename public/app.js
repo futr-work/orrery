@@ -568,6 +568,91 @@ function renderWeeklySearch(week) {
     ])]));
 }
 
+let collectorMatrixData = null;
+function formatCollectorCell(item) {
+  if (!item || typeof item !== "object") {
+    return el("td", {}, [el("span", {class: "collector-badge", "data-state": "unscheduled", text: "unscheduled"})]);
+  }
+  const state = typeof item.freshnessState === "string" && item.freshnessState ? item.freshnessState : "never_collected";
+  const quota = (typeof item.requestsUsedToday === "number" ? item.requestsUsedToday : 0) + "/" + (typeof item.dailyRequestBudget === "number" ? item.dailyRequestBudget : "?");
+  const backlog = typeof item.backlogDays === "number" ? item.backlogDays + "d backlog" : "";
+  const detailParts = ["quota " + quota];
+  if (backlog) detailParts.push(backlog);
+  if (typeof item.cursorDate === "string" && item.cursorDate) detailParts.push("cursor " + item.cursorDate);
+  if (typeof item.lastErrorClass === "string" && item.lastErrorClass) detailParts.push(item.lastErrorClass);
+  return el("td", {}, [
+    el("strong", {text: typeof item.credentialRef === "string" && item.credentialRef ? item.credentialRef : "—"}),
+    el("small", {text: typeof item.sourceResourceId === "string" ? item.sourceResourceId : ""}),
+    el("span", {class: "collector-badge", "data-state": state, text: state.replace(/_/g, " ")}),
+    el("small", {text: detailParts.join(" · ")}),
+  ]);
+}
+
+function renderCollectorMatrix() {
+  const content = document.querySelector("#measurement-collectors-content");
+  if (!content) return;
+  if (!collectorMatrixData) {
+    content.textContent = "Collector status unavailable.";
+    return;
+  }
+  if (!collectorMatrixData.available) {
+    content.textContent = collectorMatrixData.reason || "Scheduled collectors are not active.";
+    return;
+  }
+  const selectedDomain = document.querySelector("#measurement-domain")?.value || "";
+  const sites = (collectorMatrixData.sites || []).filter(item => !selectedDomain || item.domain === selectedDomain);
+  const accounts = collectorMatrixData.accounts || [];
+  const summary = collectorMatrixData.summary || {};
+
+  const nodes = [];
+  const summaryLine =
+    (summary.total_schedules || 0) + " schedules across " + (summary.total_sites || 0) + " properties" +
+    " · fresh " + (summary.fresh || 0) +
+    " · stale " + (summary.stale || 0) +
+    " · failing " + (summary.failing || 0) +
+    " · blocked " + (summary.blocked || 0) +
+    " · unscheduled sites " + (summary.unscheduled_sites || 0);
+  nodes.push(el("p", {class: "help-text", text: summaryLine}));
+
+  if (accounts.length) {
+    const chips = el("div", {class: "collector-accounts"});
+    for (const acct of accounts) {
+      const chipState = acct.blocked_count > 0 || !acct.configured || !acct.authorized
+        ? "blocked"
+        : acct.failing_count > 0
+          ? "failing"
+          : acct.stale_count > 0
+            ? "stale"
+            : acct.fresh_count > 0
+              ? "fresh"
+              : "never_collected";
+      chips.append(el("span", {
+        class: "collector-badge",
+        "data-state": chipState,
+        text: acct.credential_ref + " (" + acct.sites_count + (acct.sites_count === 1 ? " site)" : " sites)"),
+      }));
+    }
+    nodes.push(chips);
+  }
+
+  const body = el("tbody");
+  for (const row of sites) {
+    body.append(el("tr", {}, [
+      el("th", {scope: "row"}, [
+        el("strong", {text: row.domain}),
+        el("small", {text: row.resource_id || "unmapped"}),
+      ]),
+      formatCollectorCell(row.gsc),
+      formatCollectorCell(row.bing),
+    ]));
+  }
+  const columns = ["Property", "Google Search Console", "Bing Webmaster"];
+  nodes.push(el("div", {class: "measurement-scroll"}, [el("table", {"aria-label": "Scheduled collector account matrix"}, [
+    el("thead", {}, [el("tr", {}, columns.map(text => el("th", {scope: "col", text})))]), body,
+  ])]));
+  content.replaceChildren(...nodes);
+}
+
 let measurementProperties = [];
 function renderMeasurementReport() {
   const results = document.querySelector("#measurement-results");
@@ -576,6 +661,7 @@ function renderMeasurementReport() {
   const properties = measurementProperties.filter(item => !domain || item.domain === domain);
   results.replaceChildren(...properties.map(property => measurementSection(property, filter)));
   if (!properties.length) results.textContent = "No portfolio properties recorded.";
+  renderCollectorMatrix();
 }
 
 let measurementRequest = 0;
@@ -586,8 +672,14 @@ async function loadMeasurements() {
   refresh.disabled = true;
   results.setAttribute("aria-busy", "true");
   try {
-    const report = await api("/api/measurement");
+    const [reportRes, collectorsRes] = await Promise.allSettled([
+      api("/api/measurement"),
+      api("/api/measurement/collectors"),
+    ]);
     if (request !== measurementRequest) return;
+    collectorMatrixData = collectorsRes.status === "fulfilled" ? collectorsRes.value : null;
+    if (reportRes.status !== "fulfilled") throw reportRes.reason;
+    const report = reportRes.value;
     renderWeeklySearch(report.weekly_search);
     measurementProperties = report.properties;
     const selector = document.querySelector("#measurement-domain");
@@ -598,6 +690,7 @@ async function loadMeasurements() {
     renderMeasurementReport();
   } catch (error) {
     if (request !== measurementRequest) return;
+    renderCollectorMatrix();
     document.querySelector("#measurement-weekly-content").textContent = "Weekly measurements unavailable.";
     results.textContent = "Could not load portfolio measurements. " + error.message;
   } finally {
