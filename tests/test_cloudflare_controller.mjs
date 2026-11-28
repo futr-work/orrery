@@ -161,6 +161,10 @@ test('forwards configured measurement-pod cutover and freeze environment variabl
   f.env.ORRERY_MEASUREMENT_POD_MAX_BYTES = '2097152';
   f.env.ORRERY_MEASUREMENT_POD_BATCH_SIZE = '125';
   f.env.ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP = '1';
+  f.env.ORRERY_ACCOUNTS_POD_URL = 'https://accounts-pod.example';
+  f.env.ORRERY_ACCOUNTS_POD_TOKEN = 'scoped-accounts-token';
+  f.env.ORRERY_ACCOUNTS_TENANT_ID = 'orrery';
+  f.env.ORRERY_ACCOUNTS_ALLOW_LOOPBACK = '1';
   assert.equal((await f.controller.fetch(new Request(`${origin}/api/projects`))).status, 200);
   const startEnv = f.events.find(([name]) => name === 'start')[1].env;
   assert.deepEqual(startEnv, {
@@ -178,6 +182,10 @@ test('forwards configured measurement-pod cutover and freeze environment variabl
     ORRERY_MEASUREMENT_POD_MAX_BYTES: '2097152',
     ORRERY_MEASUREMENT_POD_BATCH_SIZE: '125',
     ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP: '1',
+    ORRERY_ACCOUNTS_POD_URL: 'https://accounts-pod.example',
+    ORRERY_ACCOUNTS_POD_TOKEN: 'scoped-accounts-token',
+    ORRERY_ACCOUNTS_TENANT_ID: 'orrery',
+    ORRERY_ACCOUNTS_ALLOW_LOOPBACK: '1',
   });
 });
 

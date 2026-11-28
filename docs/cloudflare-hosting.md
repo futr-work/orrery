@@ -62,6 +62,13 @@ and must be reconnected after a cold start. Website scanning and deterministic
 recommendations require no model key. A model key being absent does not turn a
 saved crawl into live answer-engine evidence.
 
+To enable the hosted read-only **Accounts & vault control plane** integration
+with `accounts-pod`, configure `ORRERY_ACCOUNTS_POD_URL` (HTTPS),
+`ORRERY_ACCOUNTS_POD_TOKEN` (scoped read-only Worker secret, never exposed to
+browsers), and optional `ORRERY_ACCOUNTS_TENANT_ID` (defaults to `orrery`) on
+the Worker; `cloudflare/controller.mjs` forwards only these allowlisted keys
+into the container environment.
+
 Hosted posting workers must explicitly pass `--allow-hosted` to
 `scripts/orrery_worker.py` and receive `ORRERY_ACCESS_CLIENT_ID` and
 `ORRERY_ACCESS_CLIENT_SECRET` through their secret manager. The client restricts

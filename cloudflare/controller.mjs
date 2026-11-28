@@ -317,6 +317,10 @@ export class OrreryController {
           'ORRERY_MEASUREMENT_POD_MAX_BYTES',
           'ORRERY_MEASUREMENT_POD_BATCH_SIZE',
           'ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP',
+          'ORRERY_ACCOUNTS_POD_URL',
+          'ORRERY_ACCOUNTS_POD_TOKEN',
+          'ORRERY_ACCOUNTS_TENANT_ID',
+          'ORRERY_ACCOUNTS_ALLOW_LOOPBACK',
         ]) {
           const value = this.env[key];
           if (typeof value === 'string' && value.length > 0) {

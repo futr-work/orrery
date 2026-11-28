@@ -569,9 +569,22 @@ function renderWeeklySearch(week) {
 }
 
 let collectorMatrixData = null;
-function formatCollectorCell(item) {
+let accountsPlaneData = null;
+function formatCollectorCell(item, ownership) {
+  const canonical = ownership && typeof ownership === "object" ? ownership.canonical : null;
+  const hasOverlap = Boolean(ownership && ownership.has_overlap);
   if (!item || typeof item !== "object") {
-    return el("td", {}, [el("span", {class: "collector-badge", "data-state": "unscheduled", text: "unscheduled"})]);
+    const kids = [el("span", {class: "collector-badge", "data-state": "unscheduled", text: "unscheduled"})];
+    if (canonical && typeof canonical.account_label === "string") {
+      kids.push(el("small", {text: canonical.account_label}));
+    }
+    if (canonical && typeof canonical.vault_backend_id === "string") {
+      kids.push(el("small", {text: "vault: " + canonical.vault_backend_id}));
+    }
+    if (hasOverlap) {
+      kids.push(el("span", {class: "collector-badge", "data-state": "stale", text: "overlap (" + ownership.count + " accts)"}));
+    }
+    return el("td", {}, kids);
   }
   const state = typeof item.freshnessState === "string" && item.freshnessState ? item.freshnessState : "never_collected";
   const quota = (typeof item.requestsUsedToday === "number" ? item.requestsUsedToday : 0) + "/" + (typeof item.dailyRequestBudget === "number" ? item.dailyRequestBudget : "?");
@@ -580,12 +593,72 @@ function formatCollectorCell(item) {
   if (backlog) detailParts.push(backlog);
   if (typeof item.cursorDate === "string" && item.cursorDate) detailParts.push("cursor " + item.cursorDate);
   if (typeof item.lastErrorClass === "string" && item.lastErrorClass) detailParts.push(item.lastErrorClass);
-  return el("td", {}, [
+  const children = [
     el("strong", {text: typeof item.credentialRef === "string" && item.credentialRef ? item.credentialRef : "—"}),
     el("small", {text: typeof item.sourceResourceId === "string" ? item.sourceResourceId : ""}),
     el("span", {class: "collector-badge", "data-state": state, text: state.replace(/_/g, " ")}),
     el("small", {text: detailParts.join(" · ")}),
-  ]);
+  ];
+  if (canonical && (typeof canonical.owner_email === "string" || typeof canonical.vault_backend_id === "string")) {
+    const metaParts = [];
+    if (typeof canonical.owner_email === "string" && canonical.owner_email) metaParts.push(canonical.owner_email);
+    if (typeof canonical.vault_backend_id === "string" && canonical.vault_backend_id) metaParts.push("vault:" + canonical.vault_backend_id);
+    if (metaParts.length) children.push(el("small", {text: metaParts.join(" · ")}));
+  }
+  if (hasOverlap) {
+    children.push(el("span", {class: "collector-badge", "data-state": "stale", text: "overlap (" + ownership.count + " accts)"}));
+  }
+  return el("td", {}, children);
+}
+
+function renderAccountsPlane() {
+  const section = document.querySelector("#measurement-accounts-plane");
+  const content = document.querySelector("#measurement-accounts-plane-content");
+  if (!section || !content) return;
+  if (!accountsPlaneData || !accountsPlaneData.available) {
+    section.hidden = true;
+    content.replaceChildren();
+    return;
+  }
+  section.hidden = false;
+  const summary = accountsPlaneData.summary || {};
+  const vaults = accountsPlaneData.vault_backends || [];
+  const overlaps = accountsPlaneData.overlaps || [];
+  const nodes = [];
+  nodes.push(el("p", {
+    class: "help-text",
+    text: (summary.total_assets || 0) + " assets · " + (summary.total_accounts || 0) + " accounts · " +
+      (summary.active_vault_backends || 0) + "/" + (summary.vault_backends_count || 0) + " active vaults · " +
+      (summary.overlap_count || 0) + " overlaps · " + (summary.gap_count || 0) + " gaps",
+  }));
+  if (vaults.length) {
+    const chips = el("div", {class: "collector-accounts"});
+    for (const vb of vaults) {
+      const chipState = vb.status === "active" ? "fresh" : vb.status === "degraded" ? "stale" : "disabled";
+      chips.append(el("span", {
+        class: "collector-badge",
+        "data-state": chipState,
+        text: (vb.label || vb.backend_id || "vault") + " (" + (vb.driver || "unknown") + " · " + (vb.status || "disabled") + ")",
+      }));
+    }
+    nodes.push(chips);
+  }
+  if (overlaps.length) {
+    const ovBody = el("tbody");
+    for (const ov of overlaps) {
+      ovBody.append(el("tr", {}, [
+        el("th", {scope: "row", text: ov.asset_id || ""}),
+        el("td", {text: ov.provider || ""}),
+        el("td", {text: ov.canonical_account_id || "none"}),
+        el("td", {text: (ov.accounts || []).join(", ")}),
+      ]));
+    }
+    nodes.push(el("div", {class: "measurement-scroll"}, [el("table", {"aria-label": "Account ownership overlaps"}, [
+      el("thead", {}, [el("tr", {}, ["Asset", "Provider", "Canonical owner", "All accounts"].map(text => el("th", {scope: "col", text})))]),
+      ovBody,
+    ])]));
+  }
+  content.replaceChildren(...nodes);
 }
 
 function renderCollectorMatrix() {
@@ -637,13 +710,14 @@ function renderCollectorMatrix() {
 
   const body = el("tbody");
   for (const row of sites) {
+    const owned = row.accounts_ownership && typeof row.accounts_ownership === "object" ? row.accounts_ownership : null;
     body.append(el("tr", {}, [
       el("th", {scope: "row"}, [
         el("strong", {text: row.domain}),
         el("small", {text: row.resource_id || "unmapped"}),
       ]),
-      formatCollectorCell(row.gsc),
-      formatCollectorCell(row.bing),
+      formatCollectorCell(row.gsc, owned ? owned.gsc : null),
+      formatCollectorCell(row.bing, owned ? owned.bing : null),
     ]));
   }
   const columns = ["Property", "Google Search Console", "Bing Webmaster"];
@@ -662,6 +736,7 @@ function renderMeasurementReport() {
   results.replaceChildren(...properties.map(property => measurementSection(property, filter)));
   if (!properties.length) results.textContent = "No portfolio properties recorded.";
   renderCollectorMatrix();
+  renderAccountsPlane();
 }
 
 let measurementRequest = 0;
@@ -672,12 +747,14 @@ async function loadMeasurements() {
   refresh.disabled = true;
   results.setAttribute("aria-busy", "true");
   try {
-    const [reportRes, collectorsRes] = await Promise.allSettled([
+    const [reportRes, collectorsRes, accountsRes] = await Promise.allSettled([
       api("/api/measurement"),
       api("/api/measurement/collectors"),
+      api("/api/accounts/matrix"),
     ]);
     if (request !== measurementRequest) return;
     collectorMatrixData = collectorsRes.status === "fulfilled" ? collectorsRes.value : null;
+    accountsPlaneData = accountsRes.status === "fulfilled" ? accountsRes.value : null;
     if (reportRes.status !== "fulfilled") throw reportRes.reason;
     const report = reportRes.value;
     renderWeeklySearch(report.weekly_search);
@@ -691,6 +768,7 @@ async function loadMeasurements() {
   } catch (error) {
     if (request !== measurementRequest) return;
     renderCollectorMatrix();
+    renderAccountsPlane();
     document.querySelector("#measurement-weekly-content").textContent = "Weekly measurements unavailable.";
     results.textContent = "Could not load portfolio measurements. " + error.message;
   } finally {
