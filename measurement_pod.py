@@ -42,49 +42,120 @@ DEFAULT_PAGE_LIMIT = 500
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SHA256_PREFIX_RE = re.compile(r"^sha256:([0-9a-f]{64})$")
 _OPAQUE_EVIDENCE_RE = re.compile(r"^evidence:ev_([0-9a-f]{64})$")
-_COLLECTOR_STATUS_ALLOWED_FIELDS = frozenset({
+_COLLECTOR_VALID_CONNECTORS = frozenset({"gsc", "bing_webmaster"})
+_COLLECTOR_VALID_FRESHNESS_STATES = frozenset({
+    "fresh",
+    "stale",
+    "failing",
+    "blocked",
+    "never_collected",
+    "disabled",
+})
+_COLLECTOR_ERROR_CLASS_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_COLLECTOR_STRING_FIELDS = (
     "scheduleId",
-    "tenantId",
-    "resourceId",
-    "connector",
     "sourceResourceId",
     "credentialRef",
+    "cursorDate",
+    "pendingWindowDate",
+    "lastStatus",
+    "requestsUsedDate",
+    "latestEligibleDate",
+)
+_COLLECTOR_BOOL_FIELDS = (
+    "zeroSpendConfirmed",
+    "enabled",
+    "credentialConfigured",
+    "credentialScopeAuthorized",
+)
+_COLLECTOR_INT_FIELDS = (
     "cadenceSec",
     "expectedLagSec",
     "dailyRequestBudget",
     "maxRowsPerWindow",
-    "zeroSpendConfirmed",
-    "enabled",
-    "cursorDate",
-    "pendingWindowDate",
     "nextRunAt",
     "lastAttemptAt",
     "lastSuccessAt",
     "consecutiveFailures",
     "maxRetries",
     "cooldownUntil",
-    "lastStatus",
-    "lastErrorClass",
-    "lastErrorMessage",
-    "requestsUsedDate",
     "requestsUsedToday",
-    "credentialConfigured",
-    "credentialScopeAuthorized",
-    "freshnessState",
     "ageSec",
-    "latestEligibleDate",
     "backlogDays",
-})
+)
 
 
-def _sanitize_collector_item(item: Any) -> dict[str, Any] | None:
+def _sanitize_collector_item(
+    item: Any,
+    *,
+    expected_tenant_id: str,
+    expected_resource_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Strictly project typed, scalar-only collector status fields; fail closed on missing/mismatched identity or nested values."""
     if not isinstance(item, dict):
         return None
-    rid = str(item.get("resourceId") or "").strip()
-    connector = str(item.get("connector") or "").strip()
-    if not rid or connector not in {"gsc", "bing_webmaster"}:
+    raw_tid = item.get("tenantId")
+    raw_rid = item.get("resourceId")
+    raw_conn = item.get("connector")
+    if not isinstance(raw_tid, str) or not isinstance(raw_rid, str) or not isinstance(raw_conn, str):
         return None
-    return {k: v for k, v in item.items() if k in _COLLECTOR_STATUS_ALLOWED_FIELDS}
+    tid = raw_tid.strip()
+    rid = raw_rid.strip()
+    connector = raw_conn.strip()
+    if not tid or tid != expected_tenant_id:
+        return None
+    if not rid or (expected_resource_id is not None and rid != expected_resource_id):
+        return None
+    if connector not in _COLLECTOR_VALID_CONNECTORS:
+        return None
+
+    out: dict[str, Any] = {
+        "tenantId": tid,
+        "resourceId": rid,
+        "connector": connector,
+    }
+    for key in _COLLECTOR_STRING_FIELDS:
+        if key not in item or item[key] is None:
+            continue
+        val = item[key]
+        if not isinstance(val, str):
+            return None
+        trimmed = val.strip()
+        if trimmed:
+            out[key] = trimmed
+    for key in _COLLECTOR_BOOL_FIELDS:
+        if key not in item or item[key] is None:
+            continue
+        val = item[key]
+        if not isinstance(val, bool):
+            return None
+        out[key] = val
+    for key in _COLLECTOR_INT_FIELDS:
+        if key not in item or item[key] is None:
+            continue
+        val = item[key]
+        if not isinstance(val, int) or isinstance(val, bool):
+            return None
+        out[key] = val
+
+    if "lastErrorClass" in item and item["lastErrorClass"] is not None:
+        raw_err_cls = item["lastErrorClass"]
+        if not isinstance(raw_err_cls, str):
+            return None
+        err_cls = raw_err_cls.strip()
+        if err_cls and _COLLECTOR_ERROR_CLASS_RE.fullmatch(err_cls):
+            out["lastErrorClass"] = err_cls
+
+    raw_state = item.get("freshnessState")
+    if raw_state is not None:
+        if not isinstance(raw_state, str) or raw_state.strip() not in _COLLECTOR_VALID_FRESHNESS_STATES:
+            return None
+        out["freshnessState"] = raw_state.strip()
+    else:
+        out["freshnessState"] = "never_collected"
+
+    # Intentionally omit raw lastErrorMessage and any non-allowlisted / nested fields
+    return out
 
 
 class MeasurementUnavailableError(RuntimeError):
@@ -1756,15 +1827,21 @@ class MeasurementPodClient:
         """Query read-only scheduled collector freshness/status from measurement-pod (zero secrets)."""
         if _verify:
             self.verify_version()
-        query: dict[str, Any] = {"tenantId": tenant_id.strip()}
-        if resource_id:
-            query["resourceId"] = resource_id.strip()
+        expected_tid = tenant_id.strip()
+        expected_rid = resource_id.strip() if resource_id else None
+        query: dict[str, Any] = {"tenantId": expected_tid}
+        if expected_rid:
+            query["resourceId"] = expected_rid
         status, body = self._request_json("GET", "/api/measurement/collectors/status", query=query)
         if status != 200 or not isinstance(body, dict) or not isinstance(body.get("items"), list):
             raise MeasurementUnavailableError(f"Collector status query failed (HTTP {status})")
         items: list[dict[str, Any]] = []
         for raw in body["items"]:
-            clean = _sanitize_collector_item(raw)
+            clean = _sanitize_collector_item(
+                raw,
+                expected_tenant_id=expected_tid,
+                expected_resource_id=expected_rid,
+            )
             if clean is not None:
                 items.append(clean)
         return items
@@ -1785,7 +1862,8 @@ class MeasurementPodClient:
                 last_err: MeasurementPodAuthError = wildcard_err
                 for _dom, m in tenant_mappings:
                     try:
-                        items.extend(self.query_collector_status(tid, m.resource_id, _verify=False))
+                        scoped_items = self.query_collector_status(tid, m.resource_id, _verify=False)
+                        items.extend(scoped_items)
                         any_authorized = True
                     except MeasurementPodAuthError as exc:
                         last_err = exc
@@ -1793,13 +1871,13 @@ class MeasurementPodClient:
                     raise last_err
 
             for item in items:
-                item_tid = str(item.get("tenantId") or "").strip()
-                if item_tid and item_tid != tid:
+                item_tid = item.get("tenantId")
+                rid = item.get("resourceId")
+                connector = item.get("connector")
+                if item_tid != tid or not isinstance(rid, str):
                     continue
-                rid = str(item.get("resourceId") or "")
                 dom = reverse_map.get((tid, rid))
-                connector = str(item.get("connector") or "")
-                if dom is not None and connector in {"gsc", "bing_webmaster"}:
+                if dom is not None and connector in _COLLECTOR_VALID_CONNECTORS:
                     by_domain_connector[(dom, connector)] = item
 
         all_domains = sorted(set(declared_domains) | set(self.config.resource_map.keys()))

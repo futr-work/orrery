@@ -570,19 +570,19 @@ function renderWeeklySearch(week) {
 
 let collectorMatrixData = null;
 function formatCollectorCell(item) {
-  if (!item) {
+  if (!item || typeof item !== "object") {
     return el("td", {}, [el("span", {class: "collector-badge", "data-state": "unscheduled", text: "unscheduled"})]);
   }
-  const state = item.freshnessState || "never_collected";
-  const quota = (item.requestsUsedToday ?? 0) + "/" + (item.dailyRequestBudget ?? "?");
-  const backlog = item.backlogDays != null ? item.backlogDays + "d backlog" : "";
+  const state = typeof item.freshnessState === "string" && item.freshnessState ? item.freshnessState : "never_collected";
+  const quota = (typeof item.requestsUsedToday === "number" ? item.requestsUsedToday : 0) + "/" + (typeof item.dailyRequestBudget === "number" ? item.dailyRequestBudget : "?");
+  const backlog = typeof item.backlogDays === "number" ? item.backlogDays + "d backlog" : "";
   const detailParts = ["quota " + quota];
   if (backlog) detailParts.push(backlog);
-  if (item.cursorDate) detailParts.push("cursor " + item.cursorDate);
-  if (item.lastErrorClass) detailParts.push(item.lastErrorClass);
+  if (typeof item.cursorDate === "string" && item.cursorDate) detailParts.push("cursor " + item.cursorDate);
+  if (typeof item.lastErrorClass === "string" && item.lastErrorClass) detailParts.push(item.lastErrorClass);
   return el("td", {}, [
-    el("strong", {text: item.credentialRef || "—"}),
-    el("small", {text: item.sourceResourceId || ""}),
+    el("strong", {text: typeof item.credentialRef === "string" && item.credentialRef ? item.credentialRef : "—"}),
+    el("small", {text: typeof item.sourceResourceId === "string" ? item.sourceResourceId : ""}),
     el("span", {class: "collector-badge", "data-state": state, text: state.replace(/_/g, " ")}),
     el("small", {text: detailParts.join(" · ")}),
   ]);
