@@ -594,6 +594,41 @@ class MeasurementService:
             tenants=self.pod_client.config.all_tenants() if self.pod_client is not None else None,
         )
 
+    def collector_matrix(self):
+        with closing(self.store._connect()) as conn:
+            domains = PRIORITY_DOMAINS.union(row[0].lower() for row in conn.execute(
+                "SELECT DISTINCT domain FROM projects WHERE domain <> ''")
+                if not row[0].lower().endswith(".example"))
+            membership = {row["domain"]: dict(row) for row in conn.execute("SELECT * FROM measurement_portfolio")}
+            domains.update(membership)
+        if self.authority == "pod":
+            return self.pod_client.read_collector_matrix(domains)
+        sorted_domains = sorted(domains)
+        return {
+            "authority": self.authority,
+            "available": False,
+            "reason": "Scheduled GSC & Bing collectors require measurement-pod authority.",
+            "api_version": None,
+            "sites": [
+                {"domain": d, "resource_id": None, "tenant_id": None, "gsc": None, "bing": None}
+                for d in sorted_domains
+            ],
+            "accounts": [],
+            "summary": {
+                "total_sites": len(sorted_domains),
+                "total_schedules": 0,
+                "gsc_schedules": 0,
+                "bing_schedules": 0,
+                "fresh": 0,
+                "stale": 0,
+                "failing": 0,
+                "blocked": 0,
+                "never_collected": 0,
+                "disabled": 0,
+                "unscheduled_sites": len(sorted_domains),
+            },
+        }
+
 
 def build_overview_from_rows(
     rows,
