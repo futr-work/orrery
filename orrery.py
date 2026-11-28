@@ -29,7 +29,13 @@ from nvidia import NVIDIA_MODEL_NAME, NvidiaChatProvider
 from swarm import MissionRunner, iso_now, new_id
 from sitescan import SiteScanner, compare_scans, normalize_scan_url, normalize_scan_limits
 from growth import GrowthService
-from measurement import MeasurementPodAuthError, MeasurementService, MeasurementUnavailableError
+from measurement import (
+    AccountsPodAuthError,
+    AccountsPodUnavailableError,
+    MeasurementPodAuthError,
+    MeasurementService,
+    MeasurementUnavailableError,
+)
 from discovery import DiscoveryService
 from worker_integration import WorkerIntegrationService
 
@@ -999,9 +1005,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json_error(400, str(exc), extra_headers=self._dirty_headers(exc))
         except KeyError as exc:
             self.json_error(404, str(exc).strip("'") or "not found")
-        except MeasurementPodAuthError as exc:
+        except (MeasurementPodAuthError, AccountsPodAuthError) as exc:
             self.json_response({"error": str(exc), "status": "forbidden"}, 403, extra_headers=self._dirty_headers(exc))
-        except MeasurementUnavailableError as exc:
+        except (MeasurementUnavailableError, AccountsPodUnavailableError) as exc:
             self.json_response({"error": str(exc), "status": "unavailable"}, 503, extra_headers=self._dirty_headers(exc))
         except (TimeoutError, socket.timeout):
             self.json_error(408, "request timed out")
@@ -1075,6 +1081,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/measurement/collectors":
             self.json_response(self.server.measurement.collector_matrix())
             return
+        if path == "/api/accounts/matrix":
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+            raw_kind = (qs.get("asset_kind") or [None])[0]
+            if raw_kind is not None:
+                raw_kind = raw_kind.strip().lower()
+                if raw_kind not in {"site", "domain", "repo", "worker", "database", "server", "project"}:
+                    self.json_error(400, "invalid asset_kind filter")
+                    return
+            self.json_response(self.server.measurement.accounts_matrix(asset_kind=raw_kind))
+            return
         if path == "/api/measurement":
             self.json_response(self.server.measurement.overview())
             return
@@ -1115,6 +1131,7 @@ class Handler(BaseHTTPRequestHandler):
                         "measurement_authority": self.server.measurement.authority,
                         "measurement_api_version": self.server.measurement.status_summary()["api_version"],
                         "measurement_writes_frozen": self.server.measurement.freeze_writes,
+                        "accounts_pod_configured": self.server.measurement.accounts_client is not None,
                     },
                 }
             )

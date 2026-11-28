@@ -16,6 +16,13 @@ from measurement_pod import (
     PINNED_MEASUREMENT_API_VERSION,
     evidence_id_for_ref,
 )
+from accounts_pod import (
+    AccountsPodAuthError,
+    AccountsPodClient,
+    AccountsPodConfig,
+    AccountsPodError,
+    AccountsPodUnavailableError,
+)
 
 METRIC_UNITS = {
     "gsc_clicks": "count", "gsc_impressions": "count", "gsc_ctr": "fraction",
@@ -116,7 +123,7 @@ def _previous(latest, observations):
 
 
 class MeasurementService:
-    def __init__(self, store, *, authority="local", pod_client=None, freeze_writes=False):
+    def __init__(self, store, *, authority="local", pod_client=None, accounts_client=None, freeze_writes=False):
         if authority not in ("local", "pod"):
             raise ValueError("authority must be 'local' or 'pod'")
         if authority == "pod" and pod_client is None:
@@ -124,6 +131,7 @@ class MeasurementService:
         self.store = store
         self.authority = authority
         self.pod_client = pod_client
+        self.accounts_client = accounts_client
         self.freeze_writes = bool(freeze_writes)
         self.max_db_bytes = None
         self._write_lock = threading.RLock()
@@ -166,12 +174,46 @@ class MeasurementService:
         source = os.environ if env is None else env
         authority = source.get("ORRERY_MEASUREMENT_AUTHORITY", "local").strip().lower() or "local"
         freeze = source.get("ORRERY_MEASUREMENT_FREEZE_WRITES", "").strip().lower() in {"1", "true", "yes"}
+        accounts_cfg = AccountsPodConfig.from_env(source)
+        accounts_client = AccountsPodClient(accounts_cfg) if accounts_cfg is not None else None
         if authority == "local":
-            return cls(store, authority="local", freeze_writes=freeze)
+            return cls(store, authority="local", accounts_client=accounts_client, freeze_writes=freeze)
         if authority == "pod":
             config = MeasurementPodConfig.from_env(source)
-            return cls(store, authority="pod", pod_client=MeasurementPodClient(config), freeze_writes=freeze)
+            return cls(
+                store,
+                authority="pod",
+                pod_client=MeasurementPodClient(config),
+                accounts_client=accounts_client,
+                freeze_writes=freeze,
+            )
         raise ValueError(f"Unsupported ORRERY_MEASUREMENT_AUTHORITY: {authority!r}")
+
+    def accounts_matrix(self, *, asset_kind=None):
+        if self.accounts_client is None:
+            return {
+                "authority": "unconfigured",
+                "available": False,
+                "reason": "Accounts Pod is not configured (set ORRERY_ACCOUNTS_POD_URL and ORRERY_ACCOUNTS_POD_TOKEN).",
+                "tenant_id": None,
+                "vault_backends": [],
+                "accounts": [],
+                "assets": [],
+                "sites_by_domain": {},
+                "overlaps": [],
+                "gaps": [],
+                "summary": {
+                    "total_assets": 0,
+                    "total_accounts": 0,
+                    "total_bindings": 0,
+                    "vault_backends_count": 0,
+                    "active_vault_backends": 0,
+                    "overlap_count": 0,
+                    "gap_count": 0,
+                    "unbound_assets": 0,
+                },
+            }
+        return self.accounts_client.read_matrix(asset_kind=asset_kind)
 
     def status_summary(self):
         return {
@@ -602,32 +644,62 @@ class MeasurementService:
             membership = {row["domain"]: dict(row) for row in conn.execute("SELECT * FROM measurement_portfolio")}
             domains.update(membership)
         if self.authority == "pod":
-            return self.pod_client.read_collector_matrix(domains)
-        sorted_domains = sorted(domains)
-        return {
-            "authority": self.authority,
-            "available": False,
-            "reason": "Scheduled GSC & Bing collectors require measurement-pod authority.",
-            "api_version": None,
-            "sites": [
-                {"domain": d, "resource_id": None, "tenant_id": None, "gsc": None, "bing": None}
-                for d in sorted_domains
-            ],
-            "accounts": [],
-            "summary": {
-                "total_sites": len(sorted_domains),
-                "total_schedules": 0,
-                "gsc_schedules": 0,
-                "bing_schedules": 0,
-                "fresh": 0,
-                "stale": 0,
-                "failing": 0,
-                "blocked": 0,
-                "never_collected": 0,
-                "disabled": 0,
-                "unscheduled_sites": len(sorted_domains),
-            },
-        }
+            result = self.pod_client.read_collector_matrix(domains)
+        else:
+            sorted_domains = sorted(domains)
+            result = {
+                "authority": self.authority,
+                "available": False,
+                "reason": "Scheduled GSC & Bing collectors require measurement-pod authority.",
+                "api_version": None,
+                "sites": [
+                    {"domain": d, "resource_id": None, "tenant_id": None, "gsc": None, "bing": None}
+                    for d in sorted_domains
+                ],
+                "accounts": [],
+                "summary": {
+                    "total_sites": len(sorted_domains),
+                    "total_schedules": 0,
+                    "gsc_schedules": 0,
+                    "bing_schedules": 0,
+                    "fresh": 0,
+                    "stale": 0,
+                    "failing": 0,
+                    "blocked": 0,
+                    "never_collected": 0,
+                    "disabled": 0,
+                    "unscheduled_sites": len(sorted_domains),
+                },
+            }
+
+        if self.accounts_client is not None:
+            try:
+                acc = self.accounts_client.read_matrix(asset_kind="site")
+                sites_by_domain = acc.get("sites_by_domain") or {}
+                for row in result.get("sites") or []:
+                    dom = (row.get("domain") or "").lower()
+                    owned = sites_by_domain.get(dom)
+                    if owned is not None:
+                        provs = owned.get("providers") or {}
+                        row["accounts_ownership"] = {
+                            "asset_id": owned.get("asset_id"),
+                            "brand_group": owned.get("brand_group"),
+                            "gsc": provs.get("gsc"),
+                            "bing": provs.get("bing_webmaster"),
+                            "cloudflare": provs.get("cloudflare"),
+                            "missing_providers": owned.get("missing_providers") or [],
+                        }
+                result["accounts_pod"] = {
+                    "available": True,
+                    "tenant_id": acc.get("tenant_id"),
+                    "vault_backends": acc.get("vault_backends") or [],
+                    "overlaps": acc.get("overlaps") or [],
+                    "summary": acc.get("summary") or {},
+                }
+            except AccountsPodError:
+                result["accounts_pod"] = {"available": False, "status": "unavailable"}
+
+        return result
 
 
 def build_overview_from_rows(
