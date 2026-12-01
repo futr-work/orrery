@@ -153,7 +153,7 @@ CUSTOM_TARGETS: dict[str, list[tuple[str, str]]] = {
     "rxrev.com": [
         ("https://rxrev.com/", "RxRev medical practice revenue cycle denial management aging AR"),
         ("https://rxrev.com/services/", "medical billing denial management credentialing services for practices"),
-        ("https://rxrev.com/resources/2027-medicare-plan-switch-guide/", "2027 Medicare plan switch guide for medical practices"),
+        ("https://rxrev.com/resources/denial-queue-playbook/", "medical billing denial queue playbook reduce claim denials"),
     ],
     "brazenkitchen.com": [
         ("https://brazenkitchen.com/vitamix-6300-review-is-the-vitamix-6300-good-youll-see/", "Vitamix 6300 review specs pros cons"),
