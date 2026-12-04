@@ -565,6 +565,35 @@ def fetch_public_page(url: str, timeout_seconds: float = 6.0, max_redirects: int
     }
 
 
+class _DeadlineResponseSocket:
+    """Provide HTTPResponse's buffered file with a deadline on every underlying read."""
+
+    def __init__(self, sock, remaining):
+        self.sock = sock
+        self.remaining = remaining
+
+    def makefile(self, mode):
+        return io.BufferedReader(_DeadlineReader(self.sock, mode, self.remaining))
+
+
+class _DeadlineReader(io.RawIOBase):
+    def __init__(self, sock, mode, remaining):
+        self.sock = sock
+        self.stream = sock.makefile(mode, buffering=0)
+        self.remaining = remaining
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(self.remaining())
+        return self.stream.readinto(buffer)
+
+    def close(self):
+        self.stream.close()
+        super().close()
+
+
 def pinned_http_request(destination: dict[str, Any], headers: dict[str, str], timeout_seconds: float, max_bytes: int = MAX_SOURCE_BYTES) -> dict[str, Any]:
     # All addresses have already passed the same public-destination check.
     # Try at most four sockets. Only a TCP connect failure permits another try.
@@ -598,13 +627,15 @@ def pinned_http_request(destination: dict[str, Any], headers: dict[str, str], ti
         # The established socket carries HTTP only after TLS verification above.
         conn = http.client.HTTPConnection(destination["hostname"], destination["port"])
         conn.sock = sock
+        conn.response_class = lambda s, **kw: http.client.HTTPResponse(_DeadlineResponseSocket(s, remaining), **kw)
         try:
             conn.request("GET", destination["path"], headers=headers)
             sock.settimeout(remaining())
-            response = conn.getresponse()
-            body = response.read(max_bytes + 1)
-            header_map = {key.lower(): value for key, value in response.getheaders()}
-            return {"status": response.status, "headers": header_map, "body": body}
+            with conn.getresponse() as response:
+                body = response.read(max_bytes + 1)
+                remaining()
+                header_map = {key.lower(): value for key, value in response.getheaders()}
+                return {"status": response.status, "headers": header_map, "body": body}
         finally:
             conn.close()
     finally:

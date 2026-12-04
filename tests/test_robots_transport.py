@@ -1,3 +1,4 @@
+import io
 import json
 import socket
 import ssl
@@ -25,7 +26,7 @@ class RobotsTransportTests(unittest.TestCase):
             patch("http.client.HTTPConnection") as connection,
         ):
             context.return_value.wrap_socket.return_value = tls
-            response = connection.return_value.getresponse.return_value
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
             response.status = 200
             response.read.return_value = b"User-agent: *"
             response.getheaders.return_value = [("Content-Type", "text/plain")]
@@ -50,6 +51,32 @@ class RobotsTransportTests(unittest.TestCase):
                 providers.fetch_public_document(self.url, timeout_seconds=6)
             self.assertEqual(providers.public_fetch_error_code(caught.exception), "timeout")
             connect.assert_called_once()
+
+    def test_progress_cannot_extend_header_or_body_deadline(self):
+        headers = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n"
+        for phase in ("headers", "body"):
+            with self.subTest(phase=phase):
+                now = [0.0]
+                class SlowResponse(io.BytesIO):
+                    def readinto(self, buf):
+                        if phase == "headers" or self.tell() >= len(headers):
+                            now[0] += 0.4
+                            return super().readinto(memoryview(buf)[:1])
+                        return super().readinto(memoryview(buf)[:len(headers)])
+
+                sock = MagicMock()
+                sock.makefile.return_value = SlowResponse(headers + b"12345678")
+                with (
+                    patch("socket.getaddrinfo", return_value=self.answer()),
+                    patch("time.monotonic", side_effect=lambda: now[0]),
+                    patch("socket.create_connection", return_value=sock) as connect,
+                ):
+                    with self.assertRaises(ValueError) as caught:
+                        providers.fetch_public_document("http://example.com/robots.txt", timeout_seconds=1)
+                self.assertEqual(providers.public_fetch_error_code(caught.exception), "timeout")
+                self.assertLess(now[0], 1.5)
+                connect.assert_called_once()
+                self.assertTrue(sock.makefile.return_value.closed)
 
     def test_mixed_resolution_rejected_before_connect(self):
         with (
