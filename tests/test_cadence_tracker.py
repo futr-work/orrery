@@ -95,3 +95,45 @@ class CadenceTrackerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GscSegmentTests(unittest.TestCase):
+    def test_backflowfittings_directory_segment_is_configured(self):
+        self.assertIn(("Texas tester directory", "/testers/"), cadence_tracker.GSC_PATH_SEGMENTS["backflowfittings.com"])
+        self.assertIn("backflowfittings.com", cadence_tracker.PORTFOLIO_ACCOUNT_MAP)
+
+    def test_segment_summary_counts_only_matching_paths(self):
+        rows = [
+            {"keys": ["https://backflowfittings.com/testers/texas/houston/"], "clicks": 3, "impressions": 40, "position": 8.2},
+            {"keys": ["https://backflowfittings.com/testers/texas/company/acme/"], "clicks": 0, "impressions": 5, "position": 31},
+            {"keys": ["https://backflowfittings.com/guides/thread-identification-basics/"], "clicks": 7, "impressions": 90, "position": 4},
+        ]
+        seg = cadence_tracker.summarize_gsc_segments(rows, [("dir", "/testers/")])["dir"]
+        self.assertEqual(seg, {"found_pages": 2, "top10_pages": 1, "top20_pages": 1, "clicks": 3, "impressions": 45})
+
+    def test_scorecard_lists_tracked_sections(self):
+        curr = {"segments": {"Texas tester directory": {"found_pages": 12, "top10_pages": 2, "clicks": 4, "impressions": 300}}}
+        prev = {"segments": {"Texas tester directory": {"found_pages": 3, "top10_pages": 0, "clicks": 1, "impressions": 50}}}
+        segs = cadence_tracker.build_segment_payload([("Texas tester directory", "/testers/")], curr, prev)
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cadence.sqlite"
+            conn = cadence_tracker.connect(db_path)
+            cadence_tracker.record_snapshot(
+                conn, "backflowfittings.com", "gsc-weekly",
+                {"sitemap_urls": 701, "gsc_found_pages": 20, "gsc_prev_found_pages": 10, "gsc_clicks_7d": 9,
+                 "gsc_prev_clicks_7d": 5, "gsc_window_start": "2026-12-08", "gsc_window_end": "2026-12-14",
+                 "gsc_segments": segs},
+            )
+            conn.close()
+            report = cadence_tracker.format_weekly_scorecard(cadence_tracker.load_latest_gsc_rows(db_path))
+        self.assertIn("Tracked sections:", report)
+        self.assertIn("| backflowfittings.com/testers/ (Texas tester directory) | 3 -> 12 | 2 | 300 (prev 50) | 4 (prev 1) |", report)
+
+    def test_scorecard_without_segments_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cadence.sqlite"
+            conn = cadence_tracker.connect(db_path)
+            cadence_tracker.record_snapshot(conn, "birthverse.com", "gsc-weekly", {"gsc_found_pages": 1})
+            conn.close()
+            report = cadence_tracker.format_weekly_scorecard(cadence_tracker.load_latest_gsc_rows(db_path))
+        self.assertNotIn("Tracked sections:", report)

@@ -48,6 +48,13 @@ KNOWN_GSC_ACCOUNTS: dict[str, str] = {
     "mediwells": "huw@mediwells.com",
 }
 
+# Path segments tracked separately inside a domain's weekly GSC numbers, e.g. a
+# directory test living under one folder. Computed from the same page-level rows.
+GSC_PATH_SEGMENTS: dict[str, list[tuple[str, str]]] = {
+    "backflowfittings.com": [("Texas tester directory", "/testers/")],
+}
+
+
 # Canonical active portfolio map: domain -> {cf_account, gsc_account, chrome_slot}
 # Covers all 52 active/live sites across Walter CF, Netlify/External, and Huw CF.
 # Excludes cold-email redirect aliases and lost/dropped domains.
@@ -417,7 +424,35 @@ def list_gsc_properties(access_token: str) -> dict[str, str]:
     return deduplicate_gsc_properties(entries)
 
 
-def query_gsc_window(access_token: str, site_url: str, start_date: str, end_date: str) -> dict[str, int]:
+def summarize_gsc_rows(rows: list[dict[str, Any]]) -> dict[str, int]:
+    return {
+        "found_pages": len(rows),
+        "top10_pages": sum(1 for r in rows if float(r.get("position", 999)) <= 10.0),
+        "top20_pages": sum(1 for r in rows if float(r.get("position", 999)) <= 20.0),
+        "clicks": int(sum(r.get("clicks", 0) for r in rows)),
+        "impressions": int(sum(r.get("impressions", 0) for r in rows)),
+    }
+
+
+def gsc_row_path(row: dict[str, Any]) -> str:
+    keys = row.get("keys") or [""]
+    return urllib.parse.urlparse(str(keys[0])).path or "/"
+
+
+def summarize_gsc_segments(rows: list[dict[str, Any]], segments: list[tuple[str, str]]) -> dict[str, dict[str, int]]:
+    return {
+        name: summarize_gsc_rows([r for r in rows if gsc_row_path(r).startswith(prefix)])
+        for name, prefix in segments
+    }
+
+
+def query_gsc_window(
+    access_token: str,
+    site_url: str,
+    start_date: str,
+    end_date: str,
+    segments: list[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
     enc_url = urllib.parse.quote(site_url, safe="")
     req = urllib.request.Request(
         f"https://www.googleapis.com/webmasters/v3/sites/{enc_url}/searchAnalytics/query",
@@ -436,13 +471,10 @@ def query_gsc_window(access_token: str, site_url: str, start_date: str, end_date
     )
     with urllib.request.urlopen(req, timeout=25) as resp:
         rows = json.loads(resp.read().decode()).get("rows", [])
-    return {
-        "found_pages": len(rows),
-        "top10_pages": sum(1 for r in rows if float(r.get("position", 999)) <= 10.0),
-        "top20_pages": sum(1 for r in rows if float(r.get("position", 999)) <= 20.0),
-        "clicks": int(sum(r.get("clicks", 0) for r in rows)),
-        "impressions": int(sum(r.get("impressions", 0) for r in rows)),
-    }
+    summary: dict[str, Any] = summarize_gsc_rows(rows)
+    if segments:
+        summary["segments"] = summarize_gsc_segments(rows, segments)
+    return summary
 
 
 def compute_gsc_windows(today: date | None = None) -> tuple[tuple[str, str], tuple[str, str]]:
@@ -689,6 +721,29 @@ def merge_gsc_sources(
     return merged
 
 
+def build_segment_payload(
+    segments: list[tuple[str, str]], curr: dict[str, Any], prev: dict[str, Any]
+) -> list[dict[str, Any]]:
+    out = []
+    for name, prefix in segments:
+        c = (curr.get("segments") or {}).get(name, {})
+        p = (prev.get("segments") or {}).get(name, {})
+        out.append(
+            {
+                "name": name,
+                "path_prefix": prefix,
+                "found_pages": c.get("found_pages", 0),
+                "prev_found_pages": p.get("found_pages", 0),
+                "top10_pages": c.get("top10_pages", 0),
+                "clicks_7d": c.get("clicks", 0),
+                "prev_clicks_7d": p.get("clicks", 0),
+                "impressions_7d": c.get("impressions", 0),
+                "prev_impressions_7d": p.get("impressions", 0),
+            }
+        )
+    return out
+
+
 def sync_gsc_portfolio(
     db_path: Path = DEFAULT_DB,
     sa_path: Path | None = None,
@@ -715,8 +770,9 @@ def sync_gsc_portfolio(
 
     for domain, (site_url, tok, source_label) in sorted(merged.items()):
         try:
-            curr = query_gsc_window(tok, site_url, curr_start, curr_end)
-            prev = query_gsc_window(tok, site_url, prev_start, prev_end)
+            segments = GSC_PATH_SEGMENTS.get(domain)
+            curr = query_gsc_window(tok, site_url, curr_start, curr_end, segments)
+            prev = query_gsc_window(tok, site_url, prev_start, prev_end, segments)
             sitemap_urls = count_sitemap_urls(domain)
             payload = {
                 "domain": domain,
@@ -735,6 +791,8 @@ def sync_gsc_portfolio(
                 "gsc_window_start": curr_start,
                 "gsc_window_end": curr_end,
             }
+            if segments:
+                payload["gsc_segments"] = build_segment_payload(segments, curr, prev)
             snap_id = record_snapshot(conn, domain, label, payload)
             synced.append({"snapshot_id": snap_id, **payload})
         except Exception as exc:
@@ -822,6 +880,30 @@ def format_weekly_scorecard(rows: list[dict[str, Any]], total_portfolio: int = l
             f"Portfolio GSC API coverage: {len(rows)}/{total_portfolio} active sites connected.",
         ]
     )
+    segment_lines = []
+    for r in rows:
+        try:
+            segs = json.loads(r.get("payload_json") or "{}").get("gsc_segments") or []
+        except (TypeError, ValueError):
+            segs = []
+        for seg in segs:
+            segment_lines.append(
+                f"| {r['domain']}{seg['path_prefix']} ({seg['name']}) | "
+                f"{seg['prev_found_pages']} -> {seg['found_pages']} | {seg['top10_pages']} | "
+                f"{seg['impressions_7d']} (prev {seg['prev_impressions_7d']}) | "
+                f"{seg['clicks_7d']} (prev {seg['prev_clicks_7d']}) |"
+            )
+    if segment_lines:
+        lines.extend(
+            [
+                "",
+                "Tracked sections:",
+                "",
+                "| Section | Found in Google (last week -> now) | In top 10 | Impressions (7 days) | Google visits (7 days) |",
+                "|---|---|---:|---:|---:|",
+                *segment_lines,
+            ]
+        )
     return "\n".join(lines)
 
 
