@@ -1404,8 +1404,12 @@ class Handler(BaseHTTPRequestHandler):
             pages = scan_result.get("pages", [])
             findings = scan_result.get("findings", [])
             schema_types = sorted(list(set(st for p in pages for st in p.get("schema_types", []))))
+            robots = next((r for r in scan_result.get("resources", []) if r.get("type") == "robots"), {})
             self.json_response({
                 "url": raw_url,
+                "stopping_reason": scan_result.get("stopping_reason"),
+                "robots_status": robots.get("status"),
+                "robots_error_code": robots.get("error_code"),
                 "status": scan_result.get("status", "completed"),
                 "pages_crawled": len(pages),
                 "pages": pages,
@@ -1415,7 +1419,7 @@ class Handler(BaseHTTPRequestHandler):
                     "total_findings": len(findings),
                     "schema_types_found": schema_types,
                     "has_schema": len(schema_types) > 0,
-                    "has_robots_txt": any(r.get("type") == "robots" and r.get("status") == "available" for r in scan_result.get("resources", [])),
+                    "has_robots_txt": robots.get("status") == "available",
                 }
             })
             return

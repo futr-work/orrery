@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Any, Callable
 
-from providers import fetch_public_document, normalize_space, strip_html
+from providers import fetch_public_document, normalize_space, public_fetch_error_code, strip_html
 
 
 SAMPLE_DEFAULT_MAX_PAGES = 10
@@ -89,6 +89,7 @@ class RobotsRules:
     sitemaps: list[str]
     status: str
     warning: str | None = None
+    error_code: str | None = None
 
 
 @dataclass
@@ -1087,6 +1088,8 @@ class SiteScanner:
         try:
             robots = self.fetch_robots(start_url, admit_request, remaining_timeout())
             resources.append({"type": "robots", "url": robots_url_for(start_url), "status": robots.status})
+            if robots.error_code:
+                resources[-1]["error_code"] = robots.error_code
             if robots.warning:
                 warnings.append(robots.warning)
             publish(force=True)
@@ -1297,8 +1300,9 @@ class SiteScanner:
             document = self.fetch_document(robots_url, timeout_seconds=timeout_seconds, max_redirects=2, on_request=on_request, max_bytes=ROBOTS_FETCH_MAX_BYTES)
         except ScanStopped:
             raise
-        except Exception:
-            return RobotsRules(False, [], [], [], "unavailable", "Robots fetch failed; scan stopped incomplete.")
+        except Exception as exc:
+            code = public_fetch_error_code(exc)
+            return RobotsRules(False, [], [], [], "unavailable", f"Robots fetch failed ({code}); scan stopped incomplete.", code)
         status_code = int(document.get("status_code") or 0)
         if status_code == 404:
             return RobotsRules(True, [], [], [], "missing")

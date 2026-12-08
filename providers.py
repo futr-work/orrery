@@ -406,6 +406,26 @@ def source_record_from_corpus(
     }
 
 
+class NonPublicAddressError(ValueError):
+    pass
+
+
+def public_fetch_error_code(exc: Exception) -> str:
+    cause = exc.__cause__ or exc
+    for exception_type, code in (
+        (socket.gaierror, "dns_error"),
+        (NonPublicAddressError, "address_policy"),
+        (ssl.SSLCertVerificationError, "tls_certificate"),
+        (ssl.SSLError, "tls_error"),
+        (TimeoutError, "timeout"),
+        (OSError, "connection_error"),
+        (http.client.HTTPException, "http_protocol"),
+    ):
+        if isinstance(cause, exception_type):
+            return code
+    return "fetch_error"
+
+
 def resolve_public_host(hostname: str) -> list[ipaddress._BaseAddress]:
     try:
         infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
@@ -423,7 +443,7 @@ def resolve_public_host(hostname: str) -> list[ipaddress._BaseAddress]:
             or ip.is_reserved
             or ip.is_unspecified
         ):
-            raise ValueError("destination resolves to a private or reserved address")
+            raise NonPublicAddressError("destination resolves to a private or reserved address")
         addresses.append(ip)
     return addresses
 
@@ -447,7 +467,7 @@ def validate_public_destination(url: str) -> dict[str, Any]:
         "scheme": parsed.scheme,
         "hostname": parsed.hostname,
         "host_header": parsed.netloc,
-        "ip": str(addresses[0]),
+        "ips": tuple(dict.fromkeys(str(ip) for ip in addresses)),
         "port": port,
         "path": urllib.parse.urlunparse(("", "", parsed.path or "/", parsed.params, parsed.query, "")),
     }
@@ -545,32 +565,81 @@ def fetch_public_page(url: str, timeout_seconds: float = 6.0, max_redirects: int
     }
 
 
+class _DeadlineResponseSocket:
+    """Provide HTTPResponse's buffered file with a deadline on every underlying read."""
+
+    def __init__(self, sock, remaining):
+        self.sock = sock
+        self.remaining = remaining
+
+    def makefile(self, mode):
+        return io.BufferedReader(_DeadlineReader(self.sock, mode, self.remaining))
+
+
+class _DeadlineReader(io.RawIOBase):
+    def __init__(self, sock, mode, remaining):
+        self.sock = sock
+        self.stream = sock.makefile(mode, buffering=0)
+        self.remaining = remaining
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(self.remaining())
+        return self.stream.readinto(buffer)
+
+    def close(self):
+        self.stream.close()
+        super().close()
+
+
 def pinned_http_request(destination: dict[str, Any], headers: dict[str, str], timeout_seconds: float, max_bytes: int = MAX_SOURCE_BYTES) -> dict[str, Any]:
-    if destination["scheme"] == "https":
-        sock = socket.create_connection((destination["ip"], destination["port"]), timeout=timeout_seconds)
+    # All addresses have already passed the same public-destination check.
+    # Try at most four sockets. Only a TCP connect failure permits another try.
+    ips = destination["ips"][:4]
+    deadline = time.monotonic() + timeout_seconds
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("public fetch deadline exceeded")
+        return left
+
+    for index, ip in enumerate(ips):
         try:
-            context = ssl.create_default_context()
-            tls_sock = context.wrap_socket(sock, server_hostname=destination["hostname"])
-            conn = http.client.HTTPSConnection(destination["hostname"], destination["port"], timeout=timeout_seconds)
-            conn.sock = tls_sock
-            conn.request("GET", destination["path"], headers=headers)
-            response = conn.getresponse()
-            body = response.read(max_bytes + 1)
-            header_map = {key.lower(): value for key, value in response.getheaders()}
-            conn.close()
-            return {"status": response.status, "headers": header_map, "body": body}
-        except Exception:
-            sock.close()
-            raise
-    conn = http.client.HTTPConnection(destination["ip"], destination["port"], timeout=timeout_seconds)
+            sock = socket.create_connection(
+                (ip, destination["port"]), timeout=remaining() / (len(ips) - index)
+            )
+            break
+        except OSError:
+            if index == len(ips) - 1:
+                raise
+    else:
+        raise OSError("no validated public address")
+
     try:
-        conn.request("GET", destination["path"], headers=headers)
-        response = conn.getresponse()
-        body = response.read(max_bytes + 1)
-        header_map = {key.lower(): value for key, value in response.getheaders()}
-        return {"status": response.status, "headers": header_map, "body": body}
+        sock.settimeout(remaining())
+        if destination["scheme"] == "https":
+            context = ssl.create_default_context()
+            sock = context.wrap_socket(sock, server_hostname=destination["hostname"])
+        sock.settimeout(remaining())
+        # The established socket carries HTTP only after TLS verification above.
+        conn = http.client.HTTPConnection(destination["hostname"], destination["port"])
+        conn.sock = sock
+        conn.response_class = lambda s, **kw: http.client.HTTPResponse(_DeadlineResponseSocket(s, remaining), **kw)
+        try:
+            conn.request("GET", destination["path"], headers=headers)
+            sock.settimeout(remaining())
+            with conn.getresponse() as response:
+                body = response.read(max_bytes + 1)
+                remaining()
+                header_map = {key.lower(): value for key, value in response.getheaders()}
+                return {"status": response.status, "headers": header_map, "body": body}
+        finally:
+            conn.close()
     finally:
-        conn.close()
+        sock.close()
 
 
 class OpenAIResponsesProvider:
