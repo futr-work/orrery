@@ -5,9 +5,9 @@
   const view = byId("view");
   const filters = byId("filters");
   const demo = globalThis.demoOpportunities;
-  const names = {landing:"Landing", product:"Product", add:"Added to cart", cart:"Cart",
+  const stageLabels = {landing:"Landing", product:"Product", add:"Added to cart", cart:"Cart",
     checkout:"Checkout", payment:"Payment", purchase:"Purchase"};
-  let source, baseline, analysis, ranked, page = 0, timer;
+  let source, baseline, analysis, ranked, page, timer;
   let market = "", device = "", brand = "", watch = null;
   const decisions = new Map();
   const shortlist = new Set();
@@ -55,8 +55,8 @@
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href),1000);
   }
-  function go(index, ids=null) {
-    page = index;
+  function go(destination, ids=null) {
+    page = destination;
     watch = ids;
     render();
     byId("title").focus();
@@ -64,21 +64,26 @@
   function funnel() {
     const {eligible,funnel:f,friction} = analysis;
     const affected = new Set(friction.flatMap(item => item.sessionIds));
-    const sheet = panel(summary(stat("Eligible sessions",eligible.length),stat("Purchases",f.purchase),
-      stat("Landing to purchase",pct(f.purchase,f.landing))), el("h2","Ordered sessions"));
+    const stages = source.stages ?? Object.keys(f);
+    const first = stages[0], last = stages.at(-1);
+    const labelFor = key => Object.hasOwn(stageLabels,key) ? stageLabels[key] :
+      key.replace(/[-_]+/g," ").replace(/^./,letter=>letter.toUpperCase());
+    const sheet = panel(summary(stat("Eligible sessions",eligible.length),stat(labelFor(last),f[last]),
+      stat(labelFor(first)+" → "+labelFor(last),pct(f[last],f[first]))), el("h2","Ordered sessions"));
     let previous = null;
-    for (const [key,label] of Object.entries(names)) {
+    for (const key of stages) {
+      const label = labelFor(key);
       const meter = el("meter");
-      meter.max = f.landing || 1;
+      meter.max = f[first] || 1;
       meter.value = f[key];
       meter.setAttribute("aria-label",label + " sessions");
       const lost = previous === null ? "Starting point" : previous ? pct(previous-f[key],previous)+" lost" : "—";
       sheet.append(styled("div","stage",el("b",label),meter,el("span",f[key]),el("small",lost)));
       previous = f[key];
     }
-    sheet.append(note("Each step requires the preceding steps in order. Loss is relative to the previous step. Purchases count sessions, not orders."),
-      row(action("Review friction in "+affected.size+" sessions",()=>go(2),true),
-          action("Browse sessions",()=>go(1))));
+    sheet.append(note("Each step requires the preceding steps in order. Loss is relative to the previous step. Each session counts once per stage."),
+      row(action("Review friction in "+affected.size+" sessions",()=>go("friction"),true),
+          action("Browse sessions",()=>go("sessions"))));
     view.append(sheet);
   }
 
@@ -131,7 +136,7 @@
     holder.id = "player";
     view.append(holder);
     const subset = watch ? analysis.eligible.filter(s=>watch.includes(s.id)) : analysis.eligible;
-    if (watch) view.append(row(el("b",subset.length+" affected sessions"),action("Show all sessions",()=>go(1))));
+    if (watch) view.append(row(el("b",subset.length+" affected sessions"),action("Show all sessions",()=>go("sessions"))));
     view.append(panel(paginate(subset,["Session","Start (UTC)","Market","Device","Events","Timeline"],s=>
       [s.id,new Date(s.startedAt).toISOString().slice(0,19).replace("T"," "),s.market,s.device,
        s.events.length,action("View timeline",()=>player(s))])));
@@ -143,8 +148,8 @@
       note("Repeated clicks, clicks without a response and quick returns are leads for investigation. One session can show multiple signals."),
       paginate(groups,["Signal","Page","Element","Events","Sessions"],group =>
         [group.kind,group.page || "—",group.element || "—",group.count,
-         action("View "+group.sessionIds.length,()=>go(1,group.sessionIds))])),
-      row(action("Review suggestions",()=>go(3),true)));
+         action("View "+group.sessionIds.length,()=>go("sessions",group.sessionIds))])),
+      row(action("Review suggestions",()=>go("suggestions"),true)));
   }
 
   function suggestions() {
@@ -204,16 +209,35 @@
 
   function render() {
     clearInterval(timer);
-    tabs.forEach((tab,index)=>tab.setAttribute("aria-current",index===page?"page":"false"));
-    byId("title").textContent = tabs[page].textContent;
+    for (const tab of tabs) {
+      const active = tab.dataset.view === page;
+      tab.setAttribute("aria-current", active ? "page" : "false");
+      if (active) {
+        byId("title").textContent = tab.textContent;
+        document.title = tab.textContent + " · Orrery";
+        if (tab.parentElement.scrollWidth > tab.parentElement.clientWidth) {
+          tab.parentElement.scrollLeft = tab.offsetLeft - 8;
+        }
+      }
+    }
     filters.replaceChildren();
     view.replaceChildren();
-    if (page===4) return assortment();
+    if (page === "assortment") return assortment();
+    if (page === "search") return SearchOpportunities.render(view,source);
+    if (["overview","keywords","competitors","gaps","backlinks"].includes(page)) {
+      if (!source.keywords?.length && !(page==="backlinks" && source.backlinks?.length)) return view.append(panel("Import a keyword dataset to explore search visibility, competitors and content gaps."));
+      filters.append(action("Export SEO evidence",()=>download("orrery-seo",{
+        schema:"orrery.seo.v1",site:source.site,demo:source===demo,scope:"All imported SEO observations",
+        through:source.searchConsole?.through??null,report:Explorer.analyze(source),
+        search:source.searchConsole ? SearchOpportunities.analyze(source) : null
+      })));
+      return Explorer.render(view,source,page);
+    }
     filter("markets",baseline.eligible.map(s=>s.market),market,value=>market=value);
     filter("devices",baseline.eligible.map(s=>s.device),device,value=>device=value);
     analysis = market || device ? Journey.analyze(baseline.eligible.filter(s=>
-      (!market || market===s.market) && (!device || device===s.device))) : baseline;
-    if (analysis.eligible.length) [funnel,sessions,friction,suggestions][page]();
+      (!market || market===s.market) && (!device || device===s.device)),source.stages) : baseline;
+    if (analysis.eligible.length) ({funnel,sessions,friction,suggestions})[page]();
     else view.append(panel("No eligible sessions. Clear filters or import complete, consented visits."));
     view.append(note(analysis.eligible.length+" sessions in this selection · "+baseline.excluded+
       " excluded across the dataset for consent, completeness, duplicate IDs or invalid events."));
@@ -221,10 +245,13 @@
 
   function load(data) {
     if (typeof data?.site!=="string" || !data.site.trim() ||
-        ![data.sessions,data.products,data.searchConsole,data.niches].some(Array.isArray)) {
+        ![data.sessions,data.products,data.keywords,data.backlinks,data.searchConsole?.pages].some(Array.isArray)) {
       throw new TypeError("Include a site and at least one data array.");
     }
-    const valid = Journey.analyze(data.sessions ?? []);
+    if (data.keywords !== undefined && !Array.isArray(data.keywords)) throw new TypeError("Expected a keywords array.");
+    if (data.keywords !== undefined || data.backlinks !== undefined) Explorer.analyze(data);
+    if (data.searchConsole) SearchOpportunities.analyze(data);
+    const valid = Journey.analyze(data.sessions ?? [],data.stages);
     const models = Assortment.rank(data.products ?? [],data.markets);
     baseline = valid;
     ranked = models;
@@ -238,11 +265,14 @@
     byId("mode").classList.toggle("demo",data===demo);
     byId("reset").hidden = data===demo;
     byId("site").textContent = data.site;
-    page = !baseline.eligible.length && ranked.length ? 4 : 0;
+    document.querySelector('[data-view="assortment"]').hidden = !data.products?.length;
+    page = data.keywords?.length ? "overview" : data.searchConsole?.pages?.length ? "search" :
+      data.backlinks?.length ? "backlinks" : data.sessions?.length ? "funnel" : data.products?.length ? "assortment" :
+      data.searchConsole ? "search" : data.sessions ? "funnel" : "overview";
     render();
   }
 
-  tabs.forEach((tab,index)=>tab.onclick=()=>go(index));
+  tabs.forEach(tab=>tab.onclick=()=>go(tab.dataset.view));
   byId("sample").onclick = ()=>download("orrery-sample",demo);
   byId("reset").onclick = ()=>load(demo);
   byId("import").onclick = ()=>byId("file").click();

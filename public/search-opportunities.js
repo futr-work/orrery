@@ -165,7 +165,7 @@
     function edit(page, button) {
       const draft = state.drafts.get(page.id) ?? {
         title: page.query ? page.query + " | " + page.domain : page.title,
-        description: page.description, followUp: shift(new Date().toISOString().slice(0,10),28),
+        description: page.description, targetKeyword:page.query, followUp: shift(new Date().toISOString().slice(0,10),28),
         approved: false
       };
       state.drafts.set(page.id,draft);
@@ -173,7 +173,7 @@
         note("Current title · " + (page.title || "Unknown")),
         note("Current description · " + (page.description || "Unknown")),
         note("Query · " + (page.query || "Unavailable") + ". Verify wording against the page before approval."));
-      for (const [field,label] of [["title","Proposed title"],["description","Proposed description"],["followUp","Follow-up date"]]) {
+      for (const [field,label] of [["title","Proposed title"],["description","Proposed description"],["targetKeyword","Target keyword for Futr.Work"],["followUp","Follow-up date"]]) {
         const input = el(field === "description" ? "textarea" : "input","");
         if (field === "followUp") input.type = "date";
         input.value = draft[field];
@@ -194,13 +194,24 @@
         edit(page,button);
       }));
       if (draft.approved) buttons.append(action("Export brief",() => {
-        const payload = {page, proposal: draft, from, through, ctrCurve, site: data.site,
+        const payload = {schema:"orrery.metadata.v1", demo:data===globalThis.demoOpportunities, page, proposal: draft, from, through, ctrCurve, site: data.site,
           measurement: "Compare clicks, CTR and position across equivalent 28-day windows after release."};
         const link = el("a","");
         link.href = URL.createObjectURL(new Blob([JSON.stringify(payload,null,2)],{type:"application/json"}));
         link.download = "search-change.json";
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href),1000);
+      }));
+      if (draft.approved && draft.targetKeyword.trim()) buttons.append(action("Download Futr.Work request",()=>{
+        const request = {name:"optimize_metadata",arguments:{
+          title:draft.title, description:draft.description, targetKeyword:draft.targetKeyword.trim(),
+          url:"https://"+page.id
+        }};
+        const link = el("a","");
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(request,null,2)],{type:"application/json"}));
+        link.download = (data===globalThis.demoOpportunities?"demo-":"")+"futr-metadata.json";
+        link.click();
+        setTimeout(()=>URL.revokeObjectURL(link.href),1000);
       }));
       buttons.append(action("Close",() => form.remove()));
       form.append(buttons,message);

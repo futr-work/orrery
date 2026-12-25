@@ -8,6 +8,8 @@
   <link rel="stylesheet" href="/opportunities.css">
   <script defer src="/journey.js"></script>
   <script defer src="/assortment.js"></script>
+  <script defer src="/explorer.js"></script>
+  <script defer src="/search-opportunities.js"></script>
   <script defer src="/opportunities-demo.js"></script>
   <script defer src="/review.js"></script>
   <script defer src="/opportunities.js"></script>
@@ -23,11 +25,17 @@
     </div>
   </header>
   <nav class="workspace-nav" aria-label="Opportunities">
-    <button aria-current="page">Funnel</button>
-    <button>Sessions</button>
-    <button>Friction</button>
-    <button>Suggestions</button>
-    <button>Assortment</button>
+    <button data-view="overview" aria-current="page">Site explorer</button>
+    <button data-view="keywords">Keywords</button>
+    <button data-view="competitors">Competitors</button>
+    <button data-view="gaps">Content gaps</button>
+    <button data-view="backlinks">Backlinks</button>
+    <button data-view="search">Search Console</button>
+    <button data-view="funnel">Funnel</button>
+    <button data-view="sessions">Sessions</button>
+    <button data-view="friction">Friction</button>
+    <button data-view="suggestions">Suggestions</button>
+    <button data-view="assortment" hidden>Assortment</button>
   </nav>
   <main class="workspace-main">
     <p id="error" role="alert"></p>
@@ -36,7 +44,7 @@
       <button id="reset" class="button button-secondary" hidden>Use demo</button>
     </div>
     <div class="row heading">
-      <h1 id="title" tabindex="-1">Funnel</h1>
+      <h1 id="title" tabindex="-1">Site explorer</h1>
       <div id="filters" class="row"></div>
     </div>
     <section id="view" aria-labelledby="title"></section>
