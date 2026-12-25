@@ -1,4 +1,13 @@
 const files = new Map([
+  ['/opportunities.html', ['opportunities.html', 'text/html; charset=utf-8']],
+  ['/opportunities.css', ['opportunities.css', 'text/css; charset=utf-8']],
+  ['/opportunities.js', ['opportunities.js', 'text/javascript; charset=utf-8']],
+  ['/opportunities-demo.js', ['opportunities-demo.js', 'text/javascript; charset=utf-8']],
+  ['/assortment.js', ['assortment.js', 'text/javascript; charset=utf-8']],
+  ['/journey.js', ['journey.js', 'text/javascript; charset=utf-8']],
+  ['/review.js', ['review.js', 'text/javascript; charset=utf-8']],
+  ['/explorer.js', ['explorer.js', 'text/javascript; charset=utf-8']],
+  ['/search-opportunities.js', ['search-opportunities.js', 'text/javascript; charset=utf-8']],
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],

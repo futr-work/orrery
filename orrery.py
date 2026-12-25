@@ -51,7 +51,12 @@ ACTIVE_STATUSES = {"queued", "running"}
 def ui_version() -> str:
     public = Path(__file__).resolve().parent / "public"
     digest = hashlib.sha256()
-    for name in ("index.html", "app.js", "style.css", "growth.js"):
+    for name in (
+        'index.html', 'app.js', 'style.css', 'growth.js',
+        'opportunities.html', 'opportunities.css', 'opportunities.js', 'opportunities-demo.js',
+        'assortment.js', 'journey.js', 'review.js', 'explorer.js',
+        'search-opportunities.js',
+    ):
         target = public / name
         if target.exists():
             digest.update(target.read_bytes())

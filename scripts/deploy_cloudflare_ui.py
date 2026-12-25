@@ -24,7 +24,12 @@ def main():
     config = json.loads((root / 'cloudflare/wrangler.jsonc').read_text())
     original_containers = config.pop('containers')
     assert original_containers and all(item['class_name'] == 'OrreryContainer' for item in original_containers)
-    public_files = ['index.html', 'app.js', 'style.css', 'growth.js']
+    public_files = [
+        'index.html', 'app.js', 'style.css', 'growth.js',
+        'opportunities.html', 'opportunities.css', 'opportunities.js', 'opportunities-demo.js',
+        'assortment.js', 'journey.js', 'review.js', 'explorer.js',
+        'search-opportunities.js',
+    ]
     bodies = {name: (root / 'public' / name).read_bytes() for name in public_files}
     assert all(0 < len(body) <= 2 * 1024 * 1024 for body in bodies.values())
     digest = hashlib.sha256()

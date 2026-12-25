@@ -58,7 +58,12 @@ class UIDeploymentTests(unittest.TestCase):
         self.assertEqual(config['r2_buckets'], original['r2_buckets'])
         self.assertEqual(config['vars']['ACCESS_AUD'], original['vars']['ACCESS_AUD'])
         self.assertEqual(config['vars']['STATE_REQUIRED'], 'true')
-        self.assertEqual(len(uploads), 4)
+        self.assertEqual({key.split("/")[-1] for key, _ in uploads}, {
+            'index.html', 'app.js', 'style.css', 'growth.js',
+            'opportunities.html', 'opportunities.css', 'opportunities.js', 'opportunities-demo.js',
+            'assortment.js', 'journey.js', 'review.js', 'explorer.js',
+            'search-opportunities.js',
+        })
         for key, body in uploads:
             self.assertTrue(key.startswith('orrery-state/ui/' + original['vars']['UI_VERSION'] + '/'))
             self.assertEqual(body, (ROOT / 'public' / key.split('/')[-1]).read_bytes())
