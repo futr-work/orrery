@@ -4,7 +4,7 @@ require("../public/journey.js");
 require("../public/opportunities-demo.js");
 require("../public/review.js");
 
-const analysis = Journey.analyze(demoOpportunities.sessions);
+const analysis = Journey.analyze(demoOpportunities.sessions, demoOpportunities.stages);
 global.document = {createElement: () => ({setAttribute(){}})};
 const root = {replaceChildren(button, output){this.button=button; this.output=output;}};
 
@@ -29,7 +29,7 @@ test("review uses aggregate counts and closes the on-device session", async () =
   renderReview(root, analysis);
   await root.button.onclick();
   assert.equal(closed, true);
-  assert.match(sent, /"purchase":9/);
+  assert.match(sent, /"lead":9/);
   assert.doesNotMatch(sent, /delivery-options|visit-|startedAt|gallery-next|Northwind/);
   assert.match(root.output.textContent, /AI hypothesis/);
 });
