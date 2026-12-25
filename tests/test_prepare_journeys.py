@@ -61,3 +61,23 @@ class JourneyImportTests(unittest.TestCase):
             prepare([])
         with self.assertRaises(ValueError):
             prepare({"sessions": []}, "https://example.org/?token=private")
+
+    def test_custom_funnel_keeps_explicit_stage_keys_and_ignores_unregistered_events(self):
+        stages = ["landing", "view_item", "cta", "lead"]
+        row = visit(posthog=[
+            {"event": "landing", "timestamp": START},
+            {"event": "View Item", "timestamp": START + 1},
+            {"event": "private", "timestamp": START + 2},
+            {"event": "lead", "timestamp": START + 4},
+        ], rrweb=[{"type": 5, "timestamp": START + 3, "data": {"tag": "cta", "payload": {"element": "private"}}}])
+        output = prepare({"sessions": [row], "stages": stages})
+        self.assertEqual(output["stages"], stages)
+        self.assertEqual([e["type"] for e in output["sessions"][0]["events"]], stages)
+        self.assertNotIn("private", json.dumps(output))
+
+    def test_rejects_unsafe_or_reserved_custom_stages(self):
+        for stages in (None, [], "xx", ["one"], ["a", "a"], [f"k{i}" for i in range(13)],
+                       *[["landing", key] for key in ("click", "end", "back", "change", "page", "__proto__",
+                                                     "prototype", "constructor", "a"*41, "a\n", "a/b", 1, {})]):
+            with self.subTest(stages=stages), self.assertRaises(ValueError):
+                prepare({"sessions": [], "stages": stages})

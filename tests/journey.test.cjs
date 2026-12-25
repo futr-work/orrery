@@ -69,3 +69,28 @@ test("U-turns need a recent page entry, and repeated back events do not double c
   assert.equal(data.friction[0].kind, "u-turn");
   assert.equal(data.friction[0].count, 1);
 });
+
+test("lead funnels require ordered custom stages and use the specified completion guardrail", () => {
+  const keys = ["landing", "content", "cta", "lead"];
+  const a = session("one", keys.map((type, t) => event(type, t)));
+  const b = session("two", [
+    event("landing", 0), event("click", 100), event("content", 300),
+    event("lead", 2500), event("click", 3000), event("end", 5500),
+  ]);
+  const result = analyze([a, b], keys);
+  assert.deepEqual(result.funnel, {landing: 2, content: 2, cta: 1, lead: 1});
+  assert.equal(result.friction[0].count, 1);
+  assert.match(result.suggestions[0].measure, /lead/);
+  assert.doesNotMatch(result.suggestions[0].measure, /purchase/);
+  assert.equal(analyze([a]).eligible.length, 0);
+});
+
+test("stage validation rejects unsafe, ambiguous and oversized definitions even without data", () => {
+  for (const stages of [null, "text", [], ["one"], ["a", "a"], new Array(2),
+    Array.from({length: 13}, (_, i) => "stage" + i),
+    ...["constructor", "prototype", "__proto__", "toString", "click", "page", "change", "end",
+      "back", 0, {}, "a/b", "a\n", "a".repeat(41)].map(key => ["landing", key])]) {
+    assert.throws(() => analyze([], stages), TypeError);
+  }
+  assert.deepEqual(analyze([], ["ad-1", "free_trial"]).funnel, {"ad-1": 0, free_trial: 0});
+});

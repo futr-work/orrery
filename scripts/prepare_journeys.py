@@ -10,7 +10,10 @@ The input is {"sessions": [{"consent": true, "complete": true,
 Each row must already represent one distinct, fully observed, consented visit.
 Use posthog and/or rrweb arrays, or a single mixed events array. Supply each
 interaction once. Timestamps are timezone-aware ISO strings or epoch milliseconds.
-Use explicit landing, view_item, add_to_cart, view_cart, begin_checkout,
+For a custom funnel, add "stages": ["landing", "content", "cta", "lead"] at
+the top level. Use 2–12 distinct keys matching [a-z][a-z0-9_-]{0,39}, excluding
+reserved keys below. Explicit stages override aliases. Without stages use
+landing, view_item, add_to_cart, view_cart, begin_checkout,
 add_payment_info and purchase events. A generic $pageview means page, not landing.
 Only rrweb mouse-interaction clicks and custom events (type 5 with data.tag
 matching one of the named events) are read. Custom data.payload or PostHog
@@ -26,6 +29,8 @@ import re
 import sys
 
 
+RESERVED = {"click", "change", "back", "page", "end", "prototype", "constructor", "hasownproperty",
+            "isprototypeof", "propertyisenumerable", "tolocalestring", "tostring", "valueof"}
 ALIASES = {
     "landing_page": "landing", "view_item": "product", "product_viewed": "product",
     "add_to_cart": "add", "product_added": "add", "view_cart": "cart", "cart_viewed": "cart",
@@ -50,7 +55,7 @@ def millis(value):
     raise ValueError("Expected timezone-aware timestamp")
 
 
-def semantic(row):
+def semantic(row, stages):
     if not isinstance(row, dict):
         raise ValueError("Expected event object")
     if "event" in row:
@@ -67,13 +72,13 @@ def semantic(row):
     if not isinstance(name, str):
         return None
     key = name.lower().replace(" ", "_")
-    kind = ALIASES.get(key, key)
-    if kind in EVENTS:
+    kind = key if key in stages else ALIASES.get(key, key)
+    if kind in EVENTS or kind in stages:
         return kind, attrs if isinstance(attrs, dict) else {}, None
     return None
 
 
-def journey(row, number):
+def journey(row, number, stages):
     start = millis(row["startedAt"])
     started = datetime.fromtimestamp(start / 1000, timezone.utc).isoformat()
     if "events" in row and ("posthog" in row or "rrweb" in row):
@@ -84,7 +89,7 @@ def journey(row, number):
         if not isinstance(stream, list):
             raise ValueError("Expected array")
         for item in stream:
-            mapped = semantic(item)
+            mapped = semantic(item, stages)
             if mapped:
                 records.append((millis(item["timestamp"]) - start, *mapped))
     if not records:
@@ -99,7 +104,7 @@ def journey(row, number):
             page = kind
         elif kind == "page":
             page = "unknown"
-        if attrs.get("page") in PAGES:
+        if attrs.get("page") in PAGES or attrs.get("page") in stages:
             page = attrs["page"]
         event = {"type": kind, "t": t, "page": page}
         if attrs.get("element") in ELEMENTS:
@@ -119,11 +124,18 @@ def prepare(source, site="Local import"):
     if not re.fullmatch(r"[A-Za-z0-9 .-]{1,100}", site):
         raise ValueError("Expected a public site label")
     result = {"site": site, "sessions": [], "products": [], "markets": {}}
+    stages = source.get("stages", [])
+    if "stages" in source:
+        if (not isinstance(stages, list) or not 2 <= len(stages) <= 12 or
+                any(not isinstance(key, str) or not re.fullmatch("[a-z][a-z0-9_-]{0,39}", key)
+                    or key in RESERVED for key in stages) or len(set(stages)) != len(stages)):
+            raise ValueError("Choose 2–12 unique, non-reserved lowercase stage keys")
+        result["stages"] = stages
     for row in source["sessions"]:
         if not isinstance(row, dict) or row.get("consent") is not True or row.get("complete") is not True:
             continue
         try:
-            visit = journey(row, len(result["sessions"]) + 1)
+            visit = journey(row, len(result["sessions"]) + 1, stages)
         except (ValueError, KeyError, TypeError, OverflowError, OSError):
             continue
         if visit:
