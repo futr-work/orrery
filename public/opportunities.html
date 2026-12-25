@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Opportunities · Orrery</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/opportunities.css">
+  <script defer src="/journey.js"></script>
+  <script defer src="/assortment.js"></script>
+  <script defer src="/opportunities-demo.js"></script>
+  <script defer src="/review.js"></script>
+  <script defer src="/opportunities.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#title">Skip to analysis</a>
+  <header class="topbar">
+    <a class="topbar-brand" href="/" aria-label="Back to Orrery"><span class="brand-mark">O</span> Orrery</a>
+    <div class="row">
+      <button id="sample" class="button button-secondary">Sample JSON</button>
+      <button id="import" class="button button-primary">Import JSON</button>
+      <input id="file" type="file" accept=".json,application/json" hidden>
+    </div>
+  </header>
+  <nav class="workspace-nav" aria-label="Opportunities">
+    <button aria-current="page">Funnel</button>
+    <button>Sessions</button>
+    <button>Friction</button>
+    <button>Suggestions</button>
+    <button>Assortment</button>
+  </nav>
+  <main class="workspace-main">
+    <p id="error" role="alert"></p>
+    <div class="row">
+      <span id="mode"></span><strong id="site"></strong>
+      <button id="reset" class="button button-secondary" hidden>Use demo</button>
+    </div>
+    <div class="row heading">
+      <h1 id="title" tabindex="-1">Funnel</h1>
+      <div id="filters" class="row"></div>
+    </div>
+    <section id="view" aria-labelledby="title"></section>
+    <footer>Use sanitized events from consenting visitors only. Imports, decisions and shortlists stay in this tab until reload or replacement. Export work before leaving.</footer>
+  </main>
+</body>
+</html>

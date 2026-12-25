@@ -1,0 +1,56 @@
+.topbar-brand { font-size: 18px; font-weight: 700; color: var(--text); text-decoration: none }
+.row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px }
+.row > * { min-width: 0; max-width: 100% }
+.heading { justify-content: space-between; margin: 14px 0 20px }
+.heading select { width: auto; max-width: min(220px,100%) }
+h1, h2, p { margin: 0 }
+h1 { font-size: 26px; letter-spacing: -.025em }
+h2 { font-size: 18px; line-height: 1.3 }
+main { overflow-wrap: anywhere; font-variant-numeric: tabular-nums }
+#view, .sheet { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) }
+.sheet { background: white; padding: 22px; border: 1px solid var(--border); border-radius: 12px }
+#mode, .decision { padding: 4px 10px; border-radius: 20px; font-size: 12px; font-weight: 700; color: var(--primary-deep); background: var(--selection) }
+#mode.demo { color: var(--warning); background: var(--warning-bg) }
+#error:not(:empty) { color: var(--danger); margin-bottom: 12px }
+footer, .note, small { color: var(--secondary); font-size: 13px }
+footer { margin-top: 20px }
+.summary { display: grid; gap: 14px; grid-template-columns: repeat(3, minmax(0,1fr)); padding-bottom: 18px; border-bottom: 1px solid var(--border) }
+.summary strong { font-size: 25px; display: block }
+.stage { display: grid; grid-template-columns: 130px 1fr 64px 140px; align-items: center; gap: 12px }
+.stage span, .stage small { text-align: right }
+.stage meter { width: 100%; height: 26px; border: 0; background: var(--selection); border-radius: 4px }
+.stage meter::-webkit-meter-bar { border: 0; background: var(--selection); border-radius: 4px; height: 14px }
+.stage meter::-webkit-meter-optimum-value { background: var(--primary); border-radius: 4px }
+.stage meter::-moz-meter-bar { background: var(--primary) }
+.scroll { overflow: auto }
+table { width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; white-space: nowrap }
+th { background: var(--surface-soft); color: var(--secondary) }
+th, td { border-bottom: 1px solid var(--border); padding: 9px 10px; text-align: left }
+td.wrap { min-width: 180px; white-space: normal; max-width: 380px }
+details { padding: 6px 0 }
+summary { color: var(--primary-deep); font-weight: 600; cursor: pointer }
+details p { padding-top: 8px }
+.button { min-height: 36px; padding: 8px 12px; font-size: 13px }
+#timeline { max-height: 260px; overflow: auto; padding: 0; margin: 0; list-style: none }
+#timeline li { padding: 8px; border-radius: 6px }
+#timeline [aria-current] { background: var(--selection); color: var(--primary-deep); font-weight: 600 }
+#ai-review:empty { display: none }
+@media (max-width: 980px) {
+  .workspace-nav { overflow-x: auto }
+  .workspace-nav button { min-width: max-content }
+}
+@media (max-width: 680px) {
+  .sheet { padding: 14px; gap: 12px }
+  .summary strong { font-size: 20px }
+  .summary { gap: 8px }
+  .stage { grid-template-columns: 1fr 60px 105px; gap: 5px }
+  .stage meter { grid-row: 2; grid-column: 1 / -1; height: 16px }
+  .stage small { font-size: 12px }
+  body .topbar { flex-wrap: wrap; gap: 8px }
+  .topbar .button { padding: 8px }
+  .topbar-brand { gap: 6px; font-size: 16px }
+  .brand-mark { height: 28px; width: 28px }
+}
+td:has(details) { min-width: 180px; white-space: normal; max-width: 380px }
+#ai-review button { background: var(--primary); color: white; border: 0; border-radius: 8px; padding: 8px 12px; cursor: pointer }
+#ai-review p { color: var(--secondary); margin-top: 8px; white-space: pre-wrap }
