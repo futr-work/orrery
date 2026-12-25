@@ -5,6 +5,7 @@
     const events = [];
     const depth = [7, 5, 4, 3, 2, 2, 2, 1, 5, 4, 2, 1][i % 12];
     for (const [index, type] of steps.slice(0, depth).entries()) {
+      if (["guide","form"].includes(type)) events.push({type:"page",page:type,t:index*8000});
       events.push({type, t: index * 8000, page: type});
     }
     const page = events.at(-1).page;

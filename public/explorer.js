@@ -33,7 +33,7 @@
       const leader = peers.filter(([,p])=>p>0).sort((a,b)=>a[1]-b[1])[0];
       return {query:k.query,market:k.market??"All",device:k.device??"All",path:k.path,
         position:k.position,previous:k.previous,volume:k.volume,clicks:k.clicks,impressions:k.impressions,
-        delta,leader,gap:!!leader && top(leader[1]) && !top(k.position)};
+        delta,leader,competitors:Object.fromEntries(peers),gap:!!leader && top(leader[1]) && !top(k.position)};
     });
     const links = backlinks.map(link=>{
       if (!validName(link?.from) || !validName(link.to) || !["new","active","lost"].includes(link.status) ||
