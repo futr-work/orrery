@@ -1078,6 +1078,17 @@ class Handler(BaseHTTPRequestHandler):
             filename = digest + ("." + suffix if suffix in {"zip", "json"} else ".bin")
             self.download_bytes(body, "application/octet-stream", filename)
             return
+        if path == "/api/measurement/search":
+            self.json_response(self.server.measurement.search_summary())
+            return
+        if path == "/api/measurement/search/site":
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+            domain = (qs.get("domain") or [""])[0].strip().lower()
+            if not re.fullmatch(r"[a-z0-9.-]{1,253}", domain):
+                self.json_error(400, "domain is required")
+                return
+            self.json_response(self.server.measurement.search_site(domain, (qs.get("end") or [None])[0]))
+            return
         if path == "/api/measurement/collectors":
             self.json_response(self.server.measurement.collector_matrix())
             return

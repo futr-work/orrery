@@ -2,6 +2,12 @@
 
 Open **Portfolio metrics** in Orrery. The weekly table aligns complete Monday–Sunday periods from Search Console. Each property’s scope and method appear beside its result. Use the detail filters to inspect a page, a search query, or a buyer question. Expand history to see the denominator and open the source receipt. The latest available week can lag the calendar. A missing date prevents that week from being scored.
 
+## Google search performance
+
+**Google search performance** compares the latest 28 collected days with the 28 before them for every property. It reads the shared Measurement Pod's scheduled Search Console data and needs a pod version with `/api/measurement/search/*`. Site totals are Search Console's own. An earlier figure appears only when every day in both periods was collected.
+
+**Pages** and **Searches** rank one property's rows by estimated missed clicks. They cover identified searches only, because Search Console withholds rare ones. The estimate uses an illustrative click rate by position (`EXPECTED_CTR_CURVE`), not a rate measured for these sites. A property must be in the resource map to appear with figures; collected properties that are not are listed above the table.
+
 ## Record search and answer observations
 
 Upload the original Search Console Performance ZIP in Portfolio metrics. Select the exact property used for the export, including the URL prefix or domain-property scope. The daily property chart supplies clicks, impressions, CTR and impression-weighted position. Pages and Queries are separate export-period slices. Their rows can have different denominators from the property chart.
