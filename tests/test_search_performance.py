@@ -141,7 +141,8 @@ class SearchPerformanceTests(unittest.TestCase):
     def test_older_panels_leave_collector_rows_to_the_search_summary(self):
         coverage = [
             {"resourceId": self.rid["a.example"], "source": "gsc_api"},
-            {"resourceId": self.rid["a.example"], "source": "orrery_gsc"},
+            {"resourceId": self.rid["a.example"], "source": "orrery_gsc", "windowStart": "2026-11-02", "windowEnd": "2026-11-08"},
+            {"resourceId": self.rid["a.example"], "source": "orrery_gsc", "windowStart": "2026-09-30", "windowEnd": "2026-10-14"},
             {"resourceId": self.rid["b.example"], "source": "gsc_api"},
             {"resourceId": self.rid["b.example"], "source": "bing_webmaster"},
         ]
@@ -152,6 +153,9 @@ class SearchPerformanceTests(unittest.TestCase):
             _, _, domains = self.client.read_observations(set())
         self.assertEqual({call.args[0] for call in series.call_args_list}, {"a.example"})
         self.assertEqual({call.kwargs["definition_version"] for call in series.call_args_list}, {ORRERY_DEFINITION_VERSION})
+        windows = {call.args[1]: (call.kwargs["window_start"], call.kwargs["window_end"]) for call in series.call_args_list}
+        self.assertEqual(windows["gsc_clicks"], ("2026-09-30", "2026-11-08"))
+        self.assertEqual(windows["aeo_mention"], (None, None))
         self.assertEqual(domains, {"a.example", "b.example"})
 
 
