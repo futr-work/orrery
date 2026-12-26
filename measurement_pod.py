@@ -1701,6 +1701,8 @@ class MeasurementPodClient:
         metric_id: str,
         *,
         definition_version: str | None = None,
+        window_start: str | None = None,
+        window_end: str | None = None,
         _verify: bool = True,
     ) -> dict[str, Any]:
         if _verify:
@@ -1720,6 +1722,8 @@ class MeasurementPodClient:
                     "resourceId": mapping.resource_id,
                     "metricId": metric_id,
                     "definitionVersion": definition_version,
+                    "windowStart": window_start,
+                    "windowEnd": window_end,
                     "limit": DEFAULT_PAGE_LIMIT,
                     "offset": offset,
                 },
@@ -1870,7 +1874,16 @@ class MeasurementPodClient:
             if cov_list and all(c.get("source") in COLLECTOR_SOURCES for c in cov_list):
                 continue
             for metric_id, definition in sorted(ORRERY_METRIC_DEFINITIONS.items()):
-                res = self.query_series(domain, metric_id, definition_version=definition["version"], _verify=False)
+                # Coverage gives the exact dates of each import, so the pod need not scan newer collector rows.
+                own = [c for c in cov_list if c.get("source") == infer_source_name(metric_id) and c.get("windowStart") and c.get("windowEnd")]
+                res = self.query_series(
+                    domain,
+                    metric_id,
+                    definition_version=definition["version"],
+                    window_start=min((str(c["windowStart"]) for c in own), default=None),
+                    window_end=max((str(c["windowEnd"]) for c in own), default=None),
+                    _verify=False,
+                )
                 for pt in res["points"]:
                     all_rows.append(
                         observation_to_receipt_row(
