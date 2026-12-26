@@ -727,6 +727,125 @@ function renderCollectorMatrix() {
   content.replaceChildren(...nodes);
 }
 
+let searchSummaryData = null;
+let searchSummaryError = "";
+let searchSiteRequest = 0;
+const searchFormats = {
+  clicks: value => value.toLocaleString("en-US"),
+  impressions: value => value.toLocaleString("en-US"),
+  ctr: value => (value * 100).toFixed(1) + "%",
+  position: value => value.toFixed(1),
+};
+
+function searchCell(row, metric) {
+  const value = row.current?.[metric];
+  if (value === null || value === undefined) return el("td", {text: "—"});
+  const previous = row.previous?.[metric];
+  return el("td", {}, [
+    el("span", {text: searchFormats[metric](value)}),
+    previous === null || previous === undefined ? null : el("small", {text: "was " + searchFormats[metric](previous)}),
+  ]);
+}
+
+function searchTable(label, columns, rows) {
+  return el("div", {class: "measurement-scroll"}, [el("table", {"aria-label": label}, [
+    el("thead", {}, [el("tr", {}, columns.map(text => el("th", {scope: "col", text})))]), el("tbody", {}, rows),
+  ])]);
+}
+
+function searchTrend(daily) {
+  const NS = "http://www.w3.org/2000/svg";
+  const peak = Math.max(1, ...daily.map(day => day.clicks));
+  const svg = document.createElementNS(NS, "svg");
+  const first = daily[0], last = daily[daily.length - 1];
+  for (const [key, value] of Object.entries({
+    class: "measurement-trend", viewBox: "0 0 100 40", preserveAspectRatio: "none", role: "img",
+    "aria-label": "Clicks per day from " + first.clicks + " on " + first.date + " to " + last.clicks + " on " + last.date + ", highest " + peak,
+  })) svg.setAttribute(key, value);
+  const line = document.createElementNS(NS, "polyline");
+  // Days are placed by date, so an uncollected day leaves a wider step instead of a false zero.
+  const start = Date.parse(first.date), span = Math.max(1, Date.parse(last.date) - start);
+  for (const [key, value] of Object.entries({
+    points: daily.map(day => ((Date.parse(day.date) - start) / span * 100).toFixed(2) + "," + (39 - day.clicks / peak * 38).toFixed(2)).join(" "),
+    fill: "none", stroke: "currentColor", "stroke-width": "2", "vector-effect": "non-scaling-stroke",
+  })) line.setAttribute(key, value);
+  svg.append(line);
+  return svg;
+}
+
+function renderSearchSummary() {
+  const content = document.querySelector("#measurement-search-content");
+  if (!content) return;
+  if (!searchSummaryData) {
+    content.textContent = "Search performance unavailable." + (searchSummaryError ? " " + searchSummaryError : "");
+    return;
+  }
+  const {available, reason, period, sites = [], unmapped = []} = searchSummaryData;
+  if (!available || !period) {
+    content.textContent = reason || "No Search Console days have been collected yet.";
+    return;
+  }
+  const selected = document.querySelector("#measurement-domain")?.value || "";
+  const measured = sites.filter(site => site.current);
+  const clicks = measured.reduce((sum, site) => sum + site.current.clicks, 0);
+  const notes = [
+    period.start + " to " + period.end + ", compared with " + period.previous_start + " to " + period.previous_end + ". " +
+      clicks.toLocaleString("en-US") + " clicks across " + measured.length + " of " + sites.length + " properties.",
+    "An earlier figure appears only when every day in both periods was collected.",
+  ];
+  if (unmapped.length) notes.push("Collected but not linked to Orrery (" + unmapped.length + "): " + unmapped.join(", ") + ".");
+  content.replaceChildren(
+    ...notes.map(text => el("p", {class: "help-text", text})),
+    searchTable("Google search performance by property", ["Property", "Details", "Clicks", "Times shown", "Click rate", "Average position"],
+      sites.filter(site => !selected || site.domain === selected).map(site => el("tr", {}, [
+        el("th", {scope: "row"}, [
+          el("strong", {text: site.domain}),
+          site.current && site.collected_days.current >= period.days ? null
+            : el("small", {text: site.current ? site.collected_days.current + " of " + period.days + " days collected" : site.mapped ? "Not collected" : "Not linked to the collector"}),
+        ]),
+        el("td", {}, [site.current ? el("button", {
+          type: "button", class: "button button-secondary", text: "Pages", "aria-label": "Show pages for " + site.domain,
+          onclick: () => loadSearchSite(site.domain, "page"),
+        }) : null]),
+        ...["clicks", "impressions", "ctr", "position"].map(metric => searchCell(site, metric)),
+      ]))),
+  );
+}
+
+async function loadSearchSite(domain, by) {
+  const target = document.querySelector("#measurement-search-site");
+  const request = ++searchSiteRequest;
+  target.textContent = "Loading " + domain + "…";
+  try {
+    const data = await api("/api/measurement/search/site?" + new URLSearchParams({domain, by}));
+    if (request !== searchSiteRequest) return;
+    if (!data.available) throw new Error(data.reason);
+    const pages = by === "page";
+    target.replaceChildren(
+      el("div", {class: "measurement-search-controls"}, [
+        el("h4", {text: domain}),
+        ...[["page", "Pages"], ["query", "Searches"]].map(([key, text]) => el("button", {
+          type: "button", class: "button button-secondary", text, "aria-pressed": String(key === by), onclick: () => loadSearchSite(domain, key),
+        })),
+      ]),
+      ...(data.daily.length > 1 ? [searchTrend(data.daily), el("p", {class: "help-text", text: "Clicks per day, " + data.daily[0].date + " to " + data.daily[data.daily.length - 1].date + "."})] : []),
+      el("p", {class: "help-text", text: "Google hides rare searches, so these rows can add up to less than the property total. Missed clicks is a rough estimate from a typical click rate at each position. Use it to choose what to review, not as a forecast."}),
+      data.rows.length ? searchTable((pages ? "Pages" : "Searches") + " for " + domain,
+        [pages ? "Page" : "Search", "Missed clicks (estimate)", "Clicks", "Times shown", "Click rate", "Average position"],
+        data.rows.map(row => el("tr", {}, [
+          el("th", {scope: "row", class: "measurement-label"}, [
+            pages && /^https?:\/\//.test(row.label) ? el("a", {href: row.label, target: "_blank", rel: "noopener noreferrer", text: row.label}) : el("span", {text: row.label}),
+            row.related ? el("small", {text: (pages ? "Top search: " : "Top page: ") + row.related}) : null,
+          ]),
+          el("td", {text: row.missed_clicks === null ? "—" : row.missed_clicks.toLocaleString("en-US")}),
+          ...["clicks", "impressions", "ctr", "position"].map(metric => searchCell(row, metric)),
+        ]))) : el("p", {text: "No identified searches in this period."}),
+    );
+  } catch (error) {
+    if (request === searchSiteRequest) target.textContent = "Could not load " + domain + ". " + error.message;
+  }
+}
+
 let measurementProperties = [];
 function renderMeasurementReport() {
   const results = document.querySelector("#measurement-results");
@@ -735,6 +854,7 @@ function renderMeasurementReport() {
   const properties = measurementProperties.filter(item => !domain || item.domain === domain);
   results.replaceChildren(...properties.map(property => measurementSection(property, filter)));
   if (!properties.length) results.textContent = "No portfolio properties recorded.";
+  renderSearchSummary();
   renderCollectorMatrix();
   renderAccountsPlane();
 }
@@ -747,14 +867,17 @@ async function loadMeasurements() {
   refresh.disabled = true;
   results.setAttribute("aria-busy", "true");
   try {
-    const [reportRes, collectorsRes, accountsRes] = await Promise.allSettled([
+    const [reportRes, collectorsRes, accountsRes, searchRes] = await Promise.allSettled([
       api("/api/measurement"),
       api("/api/measurement/collectors"),
       api("/api/accounts/matrix"),
+      api("/api/measurement/search"),
     ]);
     if (request !== measurementRequest) return;
     collectorMatrixData = collectorsRes.status === "fulfilled" ? collectorsRes.value : null;
     accountsPlaneData = accountsRes.status === "fulfilled" ? accountsRes.value : null;
+    searchSummaryData = searchRes.status === "fulfilled" ? searchRes.value : null;
+    searchSummaryError = searchRes.status === "fulfilled" ? "" : searchRes.reason.message;
     if (reportRes.status !== "fulfilled") throw reportRes.reason;
     const report = reportRes.value;
     renderWeeklySearch(report.weekly_search);
@@ -767,6 +890,7 @@ async function loadMeasurements() {
     renderMeasurementReport();
   } catch (error) {
     if (request !== measurementRequest) return;
+    renderSearchSummary();
     renderCollectorMatrix();
     renderAccountsPlane();
     document.querySelector("#measurement-weekly-content").textContent = "Weekly measurements unavailable.";

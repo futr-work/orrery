@@ -85,6 +85,56 @@ _COLLECTOR_INT_FIELDS = (
 )
 
 
+# Illustrative click rate by whole search position, for ranking pages to review. Not measured for these sites.
+EXPECTED_CTR_CURVE = (0.28, 0.16, 0.11, 0.08, 0.06, 0.045, 0.035, 0.028, 0.023, 0.02)
+
+
+def _search_totals(raw: Any) -> dict[str, Any] | None:
+    """Accept only finite, consistent totals. An absent or malformed value stays unknown, never zero."""
+    if not isinstance(raw, dict):
+        return None
+    clicks, impressions, position = raw.get("clicks"), raw.get("impressions"), raw.get("position")
+    for value in (clicks, impressions):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            return None
+    if not impressions:
+        position = None
+    elif isinstance(position, bool) or not isinstance(position, (int, float)) or not math.isfinite(position) or position < 0:
+        return None
+    return {
+        "clicks": int(clicks),
+        "impressions": int(impressions),
+        "ctr": clicks / impressions if impressions else None,
+        "position": position,
+    }
+
+
+def missed_clicks(totals: dict[str, Any]) -> int | None:
+    """Estimated clicks below the illustrative curve. None when the position is outside the curve."""
+    if totals["position"] is None:
+        return None
+    rank = int(totals["position"] + 0.5)
+    if not 1 <= rank <= len(EXPECTED_CTR_CURVE):
+        return None
+    return max(0, int(totals["impressions"] * EXPECTED_CTR_CURVE[rank - 1] + 0.5) - totals["clicks"])
+
+
+def _search_period(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    names = {"windowStart": "start", "windowEnd": "end", "previousStart": "previous_start", "previousEnd": "previous_end"}
+    if not isinstance(raw, dict) or not isinstance(raw.get("days"), int) or any(
+        not isinstance(raw.get(key), str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw[key]) for key in names
+    ):
+        raise MeasurementUnavailableError("Search summary returned an invalid period")
+    return {**{new: raw[old] for old, new in names.items()}, "days": raw["days"]}
+
+
+def _collected_days(raw: Any) -> dict[str, int]:
+    raw = raw if isinstance(raw, dict) else {}
+    return {key: raw[key] if type(raw.get(key)) is int and raw[key] >= 0 else 0 for key in ("current", "previous")}
+
+
 def _sanitize_collector_item(
     item: Any,
     *,
@@ -1975,3 +2025,90 @@ class MeasurementPodClient:
                 "unscheduled_sites": unscheduled_sites,
             },
         }
+
+    def _query_search(self, view: str, query: dict[str, Any]) -> dict[str, Any]:
+        status, body = self._request_json("GET", f"/api/measurement/search/{view}", query=query)
+        if status == 404:
+            raise MeasurementUnavailableError("This measurement pod version does not provide search summaries yet")
+        if status != 200 or not isinstance(body, dict) or body.get("tenantId") != query["tenantId"]:
+            raise MeasurementUnavailableError(f"Search {view} query failed (HTTP {status})")
+        return body
+
+    def read_search_summary(self, declared_domains: set[str]) -> dict[str, Any]:
+        """Search Console totals for every declared property, including those with nothing collected."""
+        self.verify_version()
+        reverse_map = self.config.reverse_lookup_map()
+        by_domain: dict[str, dict[str, Any]] = {}
+        unmapped: list[str] = []
+        period: dict[str, Any] | None = None
+        for tid in self.config.all_tenants():
+            # Later tenants reuse the first period so one table never mixes date ranges.
+            body = self._query_search("summary", {"tenantId": tid, "windowEnd": period["end"] if period else None})
+            period = period or _search_period(body.get("period"))
+            for raw in body.get("sites") or []:
+                rid = raw.get("resourceId") if isinstance(raw, dict) else None
+                if not isinstance(rid, str):
+                    continue
+                current = _search_totals(raw.get("current"))
+                domain = reverse_map.get((tid, rid))
+                if domain is None:
+                    if current is not None:
+                        unmapped.append(rid[:128])
+                    continue
+                by_domain[domain] = {
+                    "collected_days": _collected_days(raw.get("collectedDays")),
+                    "current": current,
+                    "previous": _search_totals(raw.get("previous")),
+                }
+        empty = {"collected_days": {"current": 0, "previous": 0}, "current": None, "previous": None}
+        sites = [
+            {"domain": domain, "mapped": domain in self.config.resource_map, **by_domain.get(domain, empty)}
+            for domain in sorted(set(declared_domains) | set(self.config.resource_map))
+        ]
+        sites.sort(key=lambda s: (-(s["current"]["clicks"] if s["current"] else -1), -(s["current"]["impressions"] if s["current"] else -1)))
+        return {"available": True, "period": period, "sites": sites, "unmapped": sorted(unmapped)}
+
+    def read_search_site(self, domain: str, by: str) -> dict[str, Any]:
+        """One property's daily trend and its pages or queries, ranked by estimated missed clicks."""
+        if by not in {"page", "query"}:
+            raise ValueError("by must be page or query")
+        self.verify_version()
+        mapping = self.config.resolve_resource(domain)
+        scope = {"tenantId": mapping.tenant_id, "resourceId": mapping.resource_id}
+        summary = self._query_search("summary", scope)
+        period = _search_period(summary.get("period"))
+        site = next(
+            (s for s in summary.get("sites") or [] if isinstance(s, dict) and s.get("resourceId") == mapping.resource_id), {}
+        )
+        result = {
+            "available": True,
+            "domain": domain,
+            "by": by,
+            "period": period,
+            "collected_days": _collected_days(site.get("collectedDays")),
+            "current": _search_totals(site.get("current")),
+            "previous": _search_totals(site.get("previous")),
+            "daily": [
+                {"date": d["date"], "clicks": d["clicks"], "impressions": d["impressions"]}
+                for d in site.get("daily") or []
+                if isinstance(d, dict) and isinstance(d.get("date"), str) and _search_totals({**d, "position": 0}) is not None
+            ],
+            "rows": [],
+        }
+        if period is None:
+            return result
+        body = self._query_search("breakdown", {**scope, "windowEnd": period["end"], "days": period["days"], "by": by, "limit": 200})
+        related = "topQuery" if by == "page" else "topPage"
+        for raw in body.get("rows") or []:
+            current = _search_totals(raw.get("current")) if isinstance(raw, dict) else None
+            if current is None or not isinstance(raw.get(by), str):
+                continue
+            result["rows"].append({
+                "label": raw[by][:2048],
+                "related": raw[related][:2048] if isinstance(raw.get(related), str) else None,
+                "current": current,
+                "previous": _search_totals(raw.get("previous")),
+                "missed_clicks": missed_clicks(current),
+            })
+        result["rows"].sort(key=lambda r: (-(r["missed_clicks"] if r["missed_clicks"] is not None else -1), -r["current"]["impressions"]))
+        return result

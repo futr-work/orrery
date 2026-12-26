@@ -636,13 +636,27 @@ class MeasurementService:
             tenants=self.pod_client.config.all_tenants() if self.pod_client is not None else None,
         )
 
-    def collector_matrix(self):
+    def _declared_domains(self):
         with closing(self.store._connect()) as conn:
             domains = PRIORITY_DOMAINS.union(row[0].lower() for row in conn.execute(
                 "SELECT DISTINCT domain FROM projects WHERE domain <> ''")
                 if not row[0].lower().endswith(".example"))
             membership = {row["domain"]: dict(row) for row in conn.execute("SELECT * FROM measurement_portfolio")}
             domains.update(membership)
+        return domains
+
+    def search_summary(self):
+        if self.authority != "pod":
+            return {"available": False, "reason": "Search performance needs the shared Measurement Pod.", "period": None, "sites": [], "unmapped": []}
+        return self.pod_client.read_search_summary(self._declared_domains())
+
+    def search_site(self, domain, by):
+        if self.authority != "pod":
+            return {"available": False, "reason": "Search performance needs the shared Measurement Pod."}
+        return self.pod_client.read_search_site(domain, by)
+
+    def collector_matrix(self):
+        domains = self._declared_domains()
         if self.authority == "pod":
             result = self.pod_client.read_collector_matrix(domains)
         else:
