@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from measurement_pod import MeasurementPodClient, MeasurementPodConfig, MeasurementUnavailableError, build_explicit_resource_map, missed_clicks
+from measurement_pod import ORRERY_DEFINITION_VERSION, MeasurementPodClient, MeasurementPodConfig, MeasurementUnavailableError, build_explicit_resource_map, missed_clicks
 
 PERIOD = {"windowStart": "2026-11-26", "windowEnd": "2026-12-23", "previousStart": "2026-10-29", "previousEnd": "2026-11-25", "days": 28}
 FULL = {"current": 28, "previous": 28}
@@ -137,6 +137,22 @@ class SearchPerformanceTests(unittest.TestCase):
             service = MeasurementService(MissionStore(Path(tmp)))
             self.assertFalse(service.search_summary()["available"])
             self.assertFalse(service.search_site("a.example")["available"])
+
+    def test_older_panels_leave_collector_rows_to_the_search_summary(self):
+        coverage = [
+            {"resourceId": self.rid["a.example"], "source": "gsc_api"},
+            {"resourceId": self.rid["a.example"], "source": "orrery_gsc"},
+            {"resourceId": self.rid["b.example"], "source": "gsc_api"},
+            {"resourceId": self.rid["b.example"], "source": "bing_webmaster"},
+        ]
+        empty = {"comparable": True, "incompatibilityReason": None, "points": []}
+        with patch.object(self.client, "query_coverage", return_value=coverage), \
+                patch.object(self.client, "query_events_resources", return_value=set(self.rid.values())), \
+                patch.object(self.client, "query_series", return_value=empty) as series:
+            _, _, domains = self.client.read_observations(set())
+        self.assertEqual({call.args[0] for call in series.call_args_list}, {"a.example"})
+        self.assertEqual({call.kwargs["definition_version"] for call in series.call_args_list}, {ORRERY_DEFINITION_VERSION})
+        self.assertEqual(domains, {"a.example", "b.example"})
 
 
 class SearchRouteTests(unittest.TestCase):

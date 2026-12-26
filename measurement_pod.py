@@ -87,6 +87,7 @@ _COLLECTOR_INT_FIELDS = (
 )
 
 
+COLLECTOR_SOURCES = frozenset({"gsc_api", "bing_webmaster"})
 SEARCH_SITE_KEEP_SECONDS = 30 * 60  # The collector adds data once a day.
 # Illustrative click rate by whole search position, for ranking pages to review. Not measured for these sites.
 EXPECTED_CTR_CURVE = (0.28, 0.16, 0.11, 0.08, 0.06, 0.045, 0.035, 0.028, 0.023, 0.02)
@@ -1864,8 +1865,12 @@ class MeasurementPodClient:
                 src = str(c.get("source") or "")
                 cov_by_window[(src, str(c.get("windowStart") or ""), str(c.get("windowEnd") or ""))] = c
 
-            for metric_id in sorted(ORRERY_METRIC_DEFINITIONS):
-                res = self.query_series(domain, metric_id, _verify=False)
+            # Scheduled collectors store a row per page and query each day under their own definitions. Those belong to
+            # the search summary; paging through them here never finishes for a large site and overloads the pod.
+            if cov_list and all(c.get("source") in COLLECTOR_SOURCES for c in cov_list):
+                continue
+            for metric_id, definition in sorted(ORRERY_METRIC_DEFINITIONS.items()):
+                res = self.query_series(domain, metric_id, definition_version=definition["version"], _verify=False)
                 for pt in res["points"]:
                     all_rows.append(
                         observation_to_receipt_row(
