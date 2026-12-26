@@ -97,6 +97,8 @@ def _search_totals(raw: Any) -> dict[str, Any] | None:
     for value in (clicks, impressions):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or not float(value).is_integer():
             return None
+    if clicks > impressions:
+        return None
     if not impressions:
         position = None
     elif isinstance(position, bool) or not isinstance(position, (int, float)) or not math.isfinite(position) or position < 0:
@@ -2088,6 +2090,8 @@ class MeasurementPodClient:
         scope = {"tenantId": mapping.tenant_id, "resourceId": mapping.resource_id}
         summary = self._query_search("summary", {**scope, "windowEnd": end})
         period = _search_period(summary.get("period"))
+        if end is not None and period is not None and period["end"] != end:
+            raise MeasurementUnavailableError("Search summary returned a different period")
         site = next(
             (s for s in summary.get("sites") or [] if isinstance(s, dict) and s.get("resourceId") == mapping.resource_id), {}
         )
@@ -2098,6 +2102,7 @@ class MeasurementPodClient:
             "period": period,
             **_search_property(site, period),
             "truncated_days": {"current": None, "previous": None},
+            "withheld_rows": None,
             "daily": [
                 {"date": d["date"], "clicks": d["clicks"], "impressions": d["impressions"]}
                 for d in site.get("daily") or []
@@ -2108,8 +2113,9 @@ class MeasurementPodClient:
         if period is None:
             return result
         body = self._query_search("breakdown", {**scope, "windowEnd": period["end"], "days": period["days"], "by": by, "limit": 200})
-        if _search_period(body.get("period")) != period:
-            raise MeasurementUnavailableError("Search breakdown returned a different period")
+        if body.get("resourceId") != mapping.resource_id or _search_period(body.get("period")) != period:
+            raise MeasurementUnavailableError("Search breakdown returned a different property or period")
+        result["withheld_rows"] = body.get("withheldRows") if type(body.get("withheldRows")) is int else None
         result["truncated_days"] = _day_counts(body.get("truncatedDays"))
         comparable = result["previous"] is not None and result["truncated_days"] == {"current": 0, "previous": 0}
         related = "topQuery" if by == "page" else "topPage"

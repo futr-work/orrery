@@ -836,9 +836,10 @@ async function loadSearchSite(domain, by) {
         })),
       ]),
       ...(data.daily.length > 1 ? [searchTrend(data.daily), el("p", {class: "help-text", text: "Clicks per day, " + data.daily[0].date + " to " + data.daily[data.daily.length - 1].date + "."})] : []),
-      el("p", {class: "help-text", text: "Google hides rare searches, so these rows can add up to less than the property total. Missed clicks is a rough estimate from a typical click rate at each position. Use it to choose what to review, not as a forecast."}),
+      el("p", {class: "help-text", text: "Google hides rare searches, so these rows can add up to less than the property total. The 200 most-shown rows are ranked. Missed clicks is a rough estimate from a typical click rate at each position. Use it to choose what to review, not as a forecast."}),
       data.truncated_days.current || data.truncated_days.previous
         ? el("p", {class: "help-text", text: "Some days had more rows than the collector keeps, so these rows are not compared with the earlier period."}) : null,
+      data.withheld_rows ? el("p", {class: "help-text", text: "Left out because of incomplete data: " + data.withheld_rows + "."}) : null,
       data.rows.length ? searchTable((pages ? "Pages" : "Searches") + " for " + domain,
         [pages ? "Page" : "Search", "Missed clicks (estimate)", "Clicks", "Times shown", "Click rate", "Average position"],
         data.rows.map(row => el("tr", {}, [
@@ -881,6 +882,7 @@ async function loadSearchSummary() {
     searchSummaryData = null;
     searchSummaryError = error.message;
   }
+  closeSearchSite(); // Details opened from the old table may cover other dates.
   renderSearchSummary();
 }
 

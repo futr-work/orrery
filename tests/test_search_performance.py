@@ -33,7 +33,7 @@ class SearchPerformanceTests(unittest.TestCase):
         return self.responses.get(view, (404, None))
 
     def summary(self, sites, period=PERIOD):
-        self.responses["summary"] = (200, {"tenantId": "orrery", "period": period, "sites": sites})
+        self.responses["summary"] = (200, {"tenantId": "orrery", "resourceId": self.rid["a.example"], "period": period, "sites": sites})
 
     def test_every_declared_property_is_listed_and_unknown_is_never_zero(self):
         self.summary([
@@ -50,7 +50,7 @@ class SearchPerformanceTests(unittest.TestCase):
         self.assertEqual(result["unmapped"], ["site:other.example"])
 
     def test_malformed_totals_stay_unknown_and_wrong_tenant_or_old_pod_is_unavailable(self):
-        for bad in (totals(-1, 5, 2), totals(True, 5, 2), totals(1, 5, None), totals(1, float("inf"), 2), totals(0.9, 5, 2), "x"):
+        for bad in (totals(-1, 5, 2), totals(True, 5, 2), totals(1, 5, None), totals(1, float("inf"), 2), totals(0.9, 5, 2), totals(3, 0, None), "x"):
             self.summary([{"resourceId": self.rid["a.example"], "collectedDays": FULL, "current": bad, "previous": None}])
             site = next(s for s in self.client.read_search_summary(set())["sites"] if s["domain"] == "a.example")
             self.assertIsNone(site["current"], bad)
@@ -65,7 +65,7 @@ class SearchPerformanceTests(unittest.TestCase):
         rid = self.rid["a.example"]
         self.summary([{"resourceId": rid, "collectedDays": FULL, "current": totals(10, 2000, 5), "previous": totals(9, 1000, 5),
                        "daily": [{"date": "2026-12-23", "clicks": 3, "impressions": 9}, {"date": "bad"}]}])
-        self.responses["breakdown"] = (200, {"tenantId": "orrery", "period": PERIOD, "truncatedDays": {"current": 0, "previous": 0}, "rows": [
+        self.responses["breakdown"] = (200, {"tenantId": "orrery", "resourceId": self.rid["a.example"], "period": PERIOD, "truncatedDays": {"current": 0, "previous": 0}, "rows": [
             {"query": "deep", "topPage": None, "current": totals(0, 900, 40), "previous": None},
             {"query": "small gap", "topPage": "https://a.example/s", "current": totals(5, 100, 3), "previous": None},
             {"query": "big gap", "topPage": "https://a.example/b", "current": totals(5, 1000, 3), "previous": totals(1, 10, 3)},
@@ -84,7 +84,7 @@ class SearchPerformanceTests(unittest.TestCase):
         rows = [{"page": "https://a.example/", "current": totals(5, 50, 3), "previous": totals(4, 40, 3)}]
         self.summary([site])
         self.assertIsNone(next(s for s in self.client.read_search_summary(set())["sites"] if s["domain"] == "a.example")["previous"])
-        body = {"tenantId": "orrery", "period": PERIOD, "truncatedDays": {"current": 0, "previous": 0}, "rows": rows}
+        body = {"tenantId": "orrery", "resourceId": self.rid["a.example"], "period": PERIOD, "truncatedDays": {"current": 0, "previous": 0}, "rows": rows}
         self.responses["breakdown"] = (200, body)
         self.assertIsNone(self.client.read_search_site("a.example", "page")["rows"][0]["previous"])
         self.summary([{**site, "collectedDays": FULL}])
@@ -94,10 +94,13 @@ class SearchPerformanceTests(unittest.TestCase):
 
     def test_details_use_the_displayed_period(self):
         self.summary([])
-        self.responses["breakdown"] = (200, {"tenantId": "orrery", "period": {**PERIOD, "windowEnd": "2026-12-24"}, "rows": []})
-        with self.assertRaisesRegex(MeasurementUnavailableError, "different period"):
+        self.responses["breakdown"] = (200, {"tenantId": "orrery", "resourceId": self.rid["a.example"], "period": {**PERIOD, "windowEnd": "2026-12-24"}, "rows": []})
+        with self.assertRaisesRegex(MeasurementUnavailableError, "different property or period"):
             self.client.read_search_site("a.example", "page", "2026-12-23")
         self.assertEqual(self.calls[0][1]["windowEnd"], "2026-12-23")
+        # Both replies agreeing on the wrong dates is still wrong.
+        with self.assertRaisesRegex(MeasurementUnavailableError, "different period"):
+            self.client.read_search_site("a.example", "page", "2026-12-22")
         with self.assertRaises(ValueError):
             self.client.read_search_site("a.example", "page", "yesterday")
 
