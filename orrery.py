@@ -1087,7 +1087,8 @@ class Handler(BaseHTTPRequestHandler):
             if not re.fullmatch(r"[a-z0-9.-]{1,253}", domain):
                 self.json_error(400, "domain is required")
                 return
-            self.json_response(self.server.measurement.search_site(domain, (qs.get("by") or ["page"])[0]))
+            self.json_response(self.server.measurement.search_site(
+                domain, (qs.get("by") or ["page"])[0], (qs.get("end") or [None])[0]))
             return
         if path == "/api/measurement/collectors":
             self.json_response(self.server.measurement.collector_matrix())

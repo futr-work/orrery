@@ -45,11 +45,12 @@ class SearchPerformanceTests(unittest.TestCase):
         self.assertEqual([s["domain"] for s in result["sites"]], ["b.example", "a.example", "new.example"])
         self.assertEqual(result["sites"][0]["current"]["ctr"], 0.05)
         self.assertIsNone(result["sites"][1]["current"])
+        self.assertEqual(result["sites"][2]["collected_days"], {"current": None, "previous": None})
         self.assertFalse(result["sites"][2]["mapped"])
         self.assertEqual(result["unmapped"], ["site:other.example"])
 
     def test_malformed_totals_stay_unknown_and_wrong_tenant_or_old_pod_is_unavailable(self):
-        for bad in (totals(-1, 5, 2), totals(True, 5, 2), totals(1, 5, None), totals(1, float("inf"), 2), "x"):
+        for bad in (totals(-1, 5, 2), totals(True, 5, 2), totals(1, 5, None), totals(1, float("inf"), 2), totals(0.9, 5, 2), "x"):
             self.summary([{"resourceId": self.rid["a.example"], "collectedDays": FULL, "current": bad, "previous": None}])
             site = next(s for s in self.client.read_search_summary(set())["sites"] if s["domain"] == "a.example")
             self.assertIsNone(site["current"], bad)
@@ -62,9 +63,9 @@ class SearchPerformanceTests(unittest.TestCase):
 
     def test_site_rows_are_ranked_by_missed_clicks_for_the_same_period(self):
         rid = self.rid["a.example"]
-        self.summary([{"resourceId": rid, "collectedDays": FULL, "current": totals(10, 2000, 5), "previous": None,
+        self.summary([{"resourceId": rid, "collectedDays": FULL, "current": totals(10, 2000, 5), "previous": totals(9, 1000, 5),
                        "daily": [{"date": "2026-12-23", "clicks": 3, "impressions": 9}, {"date": "bad"}]}])
-        self.responses["breakdown"] = (200, {"tenantId": "orrery", "rows": [
+        self.responses["breakdown"] = (200, {"tenantId": "orrery", "period": PERIOD, "truncatedDays": {"current": 0, "previous": 0}, "rows": [
             {"query": "deep", "topPage": None, "current": totals(0, 900, 40), "previous": None},
             {"query": "small gap", "topPage": "https://a.example/s", "current": totals(5, 100, 3), "previous": None},
             {"query": "big gap", "topPage": "https://a.example/b", "current": totals(5, 1000, 3), "previous": totals(1, 10, 3)},
@@ -73,8 +74,32 @@ class SearchPerformanceTests(unittest.TestCase):
         self.assertEqual([(r["label"], r["missed_clicks"]) for r in result["rows"]], [("big gap", 105), ("small gap", 6), ("deep", None)])
         self.assertEqual(result["rows"][0]["related"], "https://a.example/b")
         self.assertEqual(result["daily"], [{"date": "2026-12-23", "clicks": 3, "impressions": 9}])
+        self.assertEqual(result["rows"][0]["previous"]["clicks"], 1)
         view, query = self.calls[-1]
         self.assertEqual((view, query["windowEnd"], query["days"], query["by"]), ("breakdown", "2026-12-23", 28, "query"))
+
+    def test_comparisons_need_complete_periods_and_uncapped_rows(self):
+        rid = self.rid["a.example"]
+        site = {"resourceId": rid, "collectedDays": {"current": 28, "previous": 27}, "current": totals(9, 90, 5), "previous": totals(8, 80, 5)}
+        rows = [{"page": "https://a.example/", "current": totals(5, 50, 3), "previous": totals(4, 40, 3)}]
+        self.summary([site])
+        self.assertIsNone(next(s for s in self.client.read_search_summary(set())["sites"] if s["domain"] == "a.example")["previous"])
+        body = {"tenantId": "orrery", "period": PERIOD, "truncatedDays": {"current": 0, "previous": 0}, "rows": rows}
+        self.responses["breakdown"] = (200, body)
+        self.assertIsNone(self.client.read_search_site("a.example", "page")["rows"][0]["previous"])
+        self.summary([{**site, "collectedDays": FULL}])
+        self.assertEqual(self.client.read_search_site("a.example", "page")["rows"][0]["previous"]["clicks"], 4)
+        self.responses["breakdown"] = (200, {**body, "truncatedDays": {"current": 1, "previous": 0}})
+        self.assertIsNone(self.client.read_search_site("a.example", "page")["rows"][0]["previous"])
+
+    def test_details_use_the_displayed_period(self):
+        self.summary([])
+        self.responses["breakdown"] = (200, {"tenantId": "orrery", "period": {**PERIOD, "windowEnd": "2026-12-24"}, "rows": []})
+        with self.assertRaisesRegex(MeasurementUnavailableError, "different period"):
+            self.client.read_search_site("a.example", "page", "2026-12-23")
+        self.assertEqual(self.calls[0][1]["windowEnd"], "2026-12-23")
+        with self.assertRaises(ValueError):
+            self.client.read_search_site("a.example", "page", "yesterday")
 
     def test_nothing_collected_and_invalid_requests(self):
         self.summary([], period=None)
@@ -96,6 +121,33 @@ class SearchPerformanceTests(unittest.TestCase):
             service = MeasurementService(MissionStore(Path(tmp)))
             self.assertFalse(service.search_summary()["available"])
             self.assertFalse(service.search_site("a.example", "page")["available"])
+
+
+class SearchRouteTests(unittest.TestCase):
+    def test_pod_without_search_summaries_returns_unavailable(self):
+        from tests.test_measurement_pod import InProcessOrreryServer, _FakeMeasurementPodState, _start_fake_pod
+        with TemporaryDirectory() as tmp:
+            self.data_dir = Path(tmp)
+            pod, url = _start_fake_pod(_FakeMeasurementPodState())
+            self.addCleanup(pod.server_close)
+            self.addCleanup(pod.shutdown)
+            env = {
+                "ORRERY_MEASUREMENT_AUTHORITY": "pod", "ORRERY_MEASUREMENT_POD_URL": url,
+                "ORRERY_MEASUREMENT_POD_TOKEN": "scoped-orrery-token", "ORRERY_MEASUREMENT_ALLOW_LOOPBACK_HTTP": "1",
+                "ORRERY_MEASUREMENT_RESOURCE_MAP": '{"callfinix.com": {"tenantId": "orrery", "resourceId": "site:callfinix.com"}}',
+            }
+            with patch.dict("os.environ", env):
+                http = InProcessOrreryServer(self)
+                http.start()
+                try:
+                    for path in ("/api/measurement/search", "/api/measurement/search/site?domain=callfinix.com"):
+                        response = http.get(path)
+                        self.assertEqual(response.status, 503, response.body)
+                        self.assertIn(b"does not provide search summaries", response.body)
+                    self.assertEqual(http.get("/api/measurement/search/site?domain=/etc").status, 400)
+                finally:
+                    http.stop()
+                    http.cleanup()
 
 
 if __name__ == "__main__":

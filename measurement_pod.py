@@ -95,7 +95,7 @@ def _search_totals(raw: Any) -> dict[str, Any] | None:
         return None
     clicks, impressions, position = raw.get("clicks"), raw.get("impressions"), raw.get("position")
     for value in (clicks, impressions):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0 or not float(value).is_integer():
             return None
     if not impressions:
         position = None
@@ -130,9 +130,20 @@ def _search_period(raw: Any) -> dict[str, Any] | None:
     return {**{new: raw[old] for old, new in names.items()}, "days": raw["days"]}
 
 
-def _collected_days(raw: Any) -> dict[str, int]:
+def _day_counts(raw: Any) -> dict[str, int | None]:
     raw = raw if isinstance(raw, dict) else {}
-    return {key: raw[key] if type(raw.get(key)) is int and raw[key] >= 0 else 0 for key in ("current", "previous")}
+    return {key: raw[key] if type(raw.get(key)) is int and raw[key] >= 0 else None for key in ("current", "previous")}
+
+
+def _search_property(raw: dict[str, Any], period: dict[str, Any] | None) -> dict[str, Any]:
+    """The pod withholds incomplete comparisons; check its day counts here too before showing one."""
+    days = _day_counts(raw.get("collectedDays"))
+    complete = period is not None and days == {"current": period["days"], "previous": period["days"]}
+    return {
+        "collected_days": days,
+        "current": _search_totals(raw.get("current")),
+        "previous": _search_totals(raw.get("previous")) if complete else None,
+    }
 
 
 def _sanitize_collector_item(
@@ -2044,23 +2055,21 @@ class MeasurementPodClient:
         for tid in self.config.all_tenants():
             # Later tenants reuse the first period so one table never mixes date ranges.
             body = self._query_search("summary", {"tenantId": tid, "windowEnd": period["end"] if period else None})
-            period = period or _search_period(body.get("period"))
+            returned = _search_period(body.get("period"))
+            if period is not None and returned != period:
+                raise MeasurementUnavailableError("Search summaries returned different periods")
+            period = returned
             for raw in body.get("sites") or []:
                 rid = raw.get("resourceId") if isinstance(raw, dict) else None
                 if not isinstance(rid, str):
                     continue
-                current = _search_totals(raw.get("current"))
+                site = _search_property(raw, period)
                 domain = reverse_map.get((tid, rid))
-                if domain is None:
-                    if current is not None:
-                        unmapped.append(rid[:128])
-                    continue
-                by_domain[domain] = {
-                    "collected_days": _collected_days(raw.get("collectedDays")),
-                    "current": current,
-                    "previous": _search_totals(raw.get("previous")),
-                }
-        empty = {"collected_days": {"current": 0, "previous": 0}, "current": None, "previous": None}
+                if domain is not None:
+                    by_domain[domain] = site
+                elif site["current"] is not None:
+                    unmapped.append(rid[:128])
+        empty = {"collected_days": {"current": None, "previous": None}, "current": None, "previous": None}
         sites = [
             {"domain": domain, "mapped": domain in self.config.resource_map, **by_domain.get(domain, empty)}
             for domain in sorted(set(declared_domains) | set(self.config.resource_map))
@@ -2068,14 +2077,16 @@ class MeasurementPodClient:
         sites.sort(key=lambda s: (-(s["current"]["clicks"] if s["current"] else -1), -(s["current"]["impressions"] if s["current"] else -1)))
         return {"available": True, "period": period, "sites": sites, "unmapped": sorted(unmapped)}
 
-    def read_search_site(self, domain: str, by: str) -> dict[str, Any]:
+    def read_search_site(self, domain: str, by: str, end: str | None = None) -> dict[str, Any]:
         """One property's daily trend and its pages or queries, ranked by estimated missed clicks."""
         if by not in {"page", "query"}:
             raise ValueError("by must be page or query")
+        if end is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end):
+            raise ValueError("end must be a date")
         self.verify_version()
         mapping = self.config.resolve_resource(domain)
         scope = {"tenantId": mapping.tenant_id, "resourceId": mapping.resource_id}
-        summary = self._query_search("summary", scope)
+        summary = self._query_search("summary", {**scope, "windowEnd": end})
         period = _search_period(summary.get("period"))
         site = next(
             (s for s in summary.get("sites") or [] if isinstance(s, dict) and s.get("resourceId") == mapping.resource_id), {}
@@ -2085,9 +2096,8 @@ class MeasurementPodClient:
             "domain": domain,
             "by": by,
             "period": period,
-            "collected_days": _collected_days(site.get("collectedDays")),
-            "current": _search_totals(site.get("current")),
-            "previous": _search_totals(site.get("previous")),
+            **_search_property(site, period),
+            "truncated_days": {"current": None, "previous": None},
             "daily": [
                 {"date": d["date"], "clicks": d["clicks"], "impressions": d["impressions"]}
                 for d in site.get("daily") or []
@@ -2098,6 +2108,10 @@ class MeasurementPodClient:
         if period is None:
             return result
         body = self._query_search("breakdown", {**scope, "windowEnd": period["end"], "days": period["days"], "by": by, "limit": 200})
+        if _search_period(body.get("period")) != period:
+            raise MeasurementUnavailableError("Search breakdown returned a different period")
+        result["truncated_days"] = _day_counts(body.get("truncatedDays"))
+        comparable = result["previous"] is not None and result["truncated_days"] == {"current": 0, "previous": 0}
         related = "topQuery" if by == "page" else "topPage"
         for raw in body.get("rows") or []:
             current = _search_totals(raw.get("current")) if isinstance(raw, dict) else None
@@ -2107,7 +2121,7 @@ class MeasurementPodClient:
                 "label": raw[by][:2048],
                 "related": raw[related][:2048] if isinstance(raw.get(related), str) else None,
                 "current": current,
-                "previous": _search_totals(raw.get("previous")),
+                "previous": _search_totals(raw.get("previous")) if comparable else None,
                 "missed_clicks": missed_clicks(current),
             })
         result["rows"].sort(key=lambda r: (-(r["missed_clicks"] if r["missed_clicks"] is not None else -1), -r["current"]["impressions"]))
