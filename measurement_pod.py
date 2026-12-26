@@ -18,6 +18,8 @@ import os
 from pathlib import Path
 import re
 import socket
+import time
+import threading
 from typing import Any
 import urllib.error
 import urllib.parse
@@ -85,6 +87,7 @@ _COLLECTOR_INT_FIELDS = (
 )
 
 
+SEARCH_SITE_KEEP_SECONDS = 30 * 60  # The collector adds data once a day.
 # Illustrative click rate by whole search position, for ranking pages to review. Not measured for these sites.
 EXPECTED_CTR_CURVE = (0.28, 0.16, 0.11, 0.08, 0.06, 0.045, 0.035, 0.028, 0.023, 0.02)
 
@@ -912,6 +915,8 @@ class MeasurementPodClient:
     """Bounded, version-pinned, redirect-blocking, fail-closed HTTP client for Measurement Pod."""
 
     def __init__(self, config: MeasurementPodConfig) -> None:
+        self._search_lock = threading.Lock()
+        self._search_sites: dict[tuple[str, str | None], tuple[float, dict[str, Any]]] = {}
         self.config = config
         self._last_verified_version: str | None = None
         self._defined_tenants: set[str] = set()
@@ -2079,10 +2084,20 @@ class MeasurementPodClient:
         sites.sort(key=lambda s: (-(s["current"]["clicks"] if s["current"] else -1), -(s["current"]["impressions"] if s["current"] else -1)))
         return {"available": True, "period": period, "sites": sites, "unmapped": sorted(unmapped)}
 
-    def read_search_site(self, domain: str, by: str, end: str | None = None) -> dict[str, Any]:
-        """One property's daily trend and its pages or queries, ranked by estimated missed clicks."""
-        if by not in {"page", "query"}:
-            raise ValueError("by must be page or query")
+    def read_search_site(self, domain: str, end: str | None = None) -> dict[str, Any]:
+        """One property's daily trend, pages and queries. Kept briefly: a large property is a costly pod read."""
+        key = (domain, end)
+        with self._search_lock:  # Also makes simultaneous requests for one property share a single read.
+            kept = self._search_sites.get(key)
+            if kept is not None and time.monotonic() - kept[0] < SEARCH_SITE_KEEP_SECONDS:
+                return kept[1]
+            result = self._load_search_site(domain, end)
+            if len(self._search_sites) >= 100:
+                self._search_sites.clear()
+            self._search_sites[key] = (time.monotonic(), result)
+            return result
+
+    def _load_search_site(self, domain: str, end: str | None) -> dict[str, Any]:
         if end is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", end):
             raise ValueError("end must be a date")
         self.verify_version()
@@ -2098,37 +2113,40 @@ class MeasurementPodClient:
         result = {
             "available": True,
             "domain": domain,
-            "by": by,
             "period": period,
             **_search_property(site, period),
             "truncated_days": {"current": None, "previous": None},
-            "withheld_rows": None,
             "daily": [
                 {"date": d["date"], "clicks": d["clicks"], "impressions": d["impressions"]}
                 for d in site.get("daily") or []
                 if isinstance(d, dict) and isinstance(d.get("date"), str) and _search_totals({**d, "position": 0}) is not None
             ],
-            "rows": [],
+            "pages": {"withheld_rows": None, "rows": []},
+            "queries": {"withheld_rows": None, "rows": []},
         }
         if period is None:
             return result
-        body = self._query_search("breakdown", {**scope, "windowEnd": period["end"], "days": period["days"], "by": by, "limit": 200})
+        body = self._query_search("breakdown", {**scope, "windowEnd": period["end"], "days": period["days"], "limit": 200})
         if body.get("resourceId") != mapping.resource_id or _search_period(body.get("period")) != period:
             raise MeasurementUnavailableError("Search breakdown returned a different property or period")
-        result["withheld_rows"] = body.get("withheldRows") if type(body.get("withheldRows")) is int else None
         result["truncated_days"] = _day_counts(body.get("truncatedDays"))
         comparable = result["previous"] is not None and result["truncated_days"] == {"current": 0, "previous": 0}
-        related = "topQuery" if by == "page" else "topPage"
-        for raw in body.get("rows") or []:
-            current = _search_totals(raw.get("current")) if isinstance(raw, dict) else None
-            if current is None or not isinstance(raw.get(by), str):
-                continue
-            result["rows"].append({
-                "label": raw[by][:2048],
-                "related": raw[related][:2048] if isinstance(raw.get(related), str) else None,
-                "current": current,
-                "previous": _search_totals(raw.get("previous")) if comparable else None,
-                "missed_clicks": missed_clicks(current),
-            })
-        result["rows"].sort(key=lambda r: (-(r["missed_clicks"] if r["missed_clicks"] is not None else -1), -r["current"]["impressions"]))
+        for view, by, related in (("pages", "page", "topQuery"), ("queries", "query", "topPage")):
+            part = body.get(view)
+            if not isinstance(part, dict) or not isinstance(part.get("rows"), list):
+                raise MeasurementUnavailableError("Search breakdown returned an unexpected response")
+            rows = []
+            for raw in part["rows"]:
+                current = _search_totals(raw.get("current")) if isinstance(raw, dict) else None
+                if current is None or not isinstance(raw.get(by), str):
+                    continue
+                rows.append({
+                    "label": raw[by][:2048],
+                    "related": raw[related][:2048] if isinstance(raw.get(related), str) else None,
+                    "current": current,
+                    "previous": _search_totals(raw.get("previous")) if comparable else None,
+                    "missed_clicks": missed_clicks(current),
+                })
+            rows.sort(key=lambda r: (-(r["missed_clicks"] if r["missed_clicks"] is not None else -1), -r["current"]["impressions"]))
+            result[view] = {"withheld_rows": part["withheldRows"] if type(part.get("withheldRows")) is int else None, "rows": rows}
         return result

@@ -65,18 +65,19 @@ class SearchPerformanceTests(unittest.TestCase):
         rid = self.rid["a.example"]
         self.summary([{"resourceId": rid, "collectedDays": FULL, "current": totals(10, 2000, 5), "previous": totals(9, 1000, 5),
                        "daily": [{"date": "2026-12-23", "clicks": 3, "impressions": 9}, {"date": "bad"}]}])
-        self.responses["breakdown"] = (200, {"tenantId": "orrery", "resourceId": self.rid["a.example"], "period": PERIOD, "truncatedDays": {"current": 0, "previous": 0}, "rows": [
+        self.responses["breakdown"] = (200, {"tenantId": "orrery", "resourceId": self.rid["a.example"], "period": PERIOD, "truncatedDays": {"current": 0, "previous": 0}, "pages": {"withheldRows": 0, "rows": []}, "queries": {"withheldRows": 2, "rows": [
             {"query": "deep", "topPage": None, "current": totals(0, 900, 40), "previous": None},
             {"query": "small gap", "topPage": "https://a.example/s", "current": totals(5, 100, 3), "previous": None},
             {"query": "big gap", "topPage": "https://a.example/b", "current": totals(5, 1000, 3), "previous": totals(1, 10, 3)},
-        ]})
-        result = self.client.read_search_site("a.example", "query")
-        self.assertEqual([(r["label"], r["missed_clicks"]) for r in result["rows"]], [("big gap", 105), ("small gap", 6), ("deep", None)])
-        self.assertEqual(result["rows"][0]["related"], "https://a.example/b")
+        ]}})
+        result = self.client.read_search_site("a.example")
+        self.assertEqual([(r["label"], r["missed_clicks"]) for r in result["queries"]["rows"]], [("big gap", 105), ("small gap", 6), ("deep", None)])
+        self.assertEqual(result["queries"]["rows"][0]["related"], "https://a.example/b")
         self.assertEqual(result["daily"], [{"date": "2026-12-23", "clicks": 3, "impressions": 9}])
-        self.assertEqual(result["rows"][0]["previous"]["clicks"], 1)
+        self.assertEqual(result["queries"]["rows"][0]["previous"]["clicks"], 1)
+        self.assertEqual(result["queries"]["withheld_rows"], 2)
         view, query = self.calls[-1]
-        self.assertEqual((view, query["windowEnd"], query["days"], query["by"]), ("breakdown", "2026-12-23", 28, "query"))
+        self.assertEqual((view, query["windowEnd"], query["days"]), ("breakdown", "2026-12-23", 28))
 
     def test_comparisons_need_complete_periods_and_uncapped_rows(self):
         rid = self.rid["a.example"]
@@ -84,32 +85,44 @@ class SearchPerformanceTests(unittest.TestCase):
         rows = [{"page": "https://a.example/", "current": totals(5, 50, 3), "previous": totals(4, 40, 3)}]
         self.summary([site])
         self.assertIsNone(next(s for s in self.client.read_search_summary(set())["sites"] if s["domain"] == "a.example")["previous"])
-        body = {"tenantId": "orrery", "resourceId": self.rid["a.example"], "period": PERIOD, "truncatedDays": {"current": 0, "previous": 0}, "rows": rows}
+        body = {"tenantId": "orrery", "resourceId": self.rid["a.example"], "period": PERIOD, "truncatedDays": {"current": 0, "previous": 0}, "pages": {"rows": rows}, "queries": {"rows": []}}
         self.responses["breakdown"] = (200, body)
-        self.assertIsNone(self.client.read_search_site("a.example", "page")["rows"][0]["previous"])
+        self.assertIsNone(self.client.read_search_site("a.example")["pages"]["rows"][0]["previous"])
+        self.client._search_sites.clear()
         self.summary([{**site, "collectedDays": FULL}])
-        self.assertEqual(self.client.read_search_site("a.example", "page")["rows"][0]["previous"]["clicks"], 4)
+        self.assertEqual(self.client.read_search_site("a.example")["pages"]["rows"][0]["previous"]["clicks"], 4)
+        self.client._search_sites.clear()
         self.responses["breakdown"] = (200, {**body, "truncatedDays": {"current": 1, "previous": 0}})
-        self.assertIsNone(self.client.read_search_site("a.example", "page")["rows"][0]["previous"])
+        self.assertIsNone(self.client.read_search_site("a.example")["pages"]["rows"][0]["previous"])
 
     def test_details_use_the_displayed_period(self):
         self.summary([])
-        self.responses["breakdown"] = (200, {"tenantId": "orrery", "resourceId": self.rid["a.example"], "period": {**PERIOD, "windowEnd": "2026-12-24"}, "rows": []})
+        self.responses["breakdown"] = (200, {"tenantId": "orrery", "resourceId": self.rid["a.example"], "period": {**PERIOD, "windowEnd": "2026-12-24"}, "pages": {"rows": []}, "queries": {"rows": []}})
         with self.assertRaisesRegex(MeasurementUnavailableError, "different property or period"):
-            self.client.read_search_site("a.example", "page", "2026-12-23")
+            self.client.read_search_site("a.example", "2026-12-23")
         self.assertEqual(self.calls[0][1]["windowEnd"], "2026-12-23")
         # Both replies agreeing on the wrong dates is still wrong.
         with self.assertRaisesRegex(MeasurementUnavailableError, "different period"):
-            self.client.read_search_site("a.example", "page", "2026-12-22")
+            self.client.read_search_site("a.example", "2026-12-22")
         with self.assertRaises(ValueError):
-            self.client.read_search_site("a.example", "page", "yesterday")
+            self.client.read_search_site("a.example", "yesterday")
+
+    def test_a_costly_site_is_read_once_until_it_expires_and_failures_are_not_kept(self):
+        rid = self.rid["a.example"]
+        self.summary([{"resourceId": rid, "collectedDays": FULL, "current": totals(1, 9, 5), "previous": None}])
+        with self.assertRaises(MeasurementUnavailableError):
+            self.client.read_search_site("a.example", "2026-12-23")
+        self.responses["breakdown"] = (200, {"tenantId": "orrery", "resourceId": rid, "period": PERIOD, "pages": {"rows": []}, "queries": {"rows": []}})
+        self.calls.clear()
+        with patch("measurement_pod.time.monotonic", side_effect=[100, 200, 2001, 2002]):
+            for _ in range(3):
+                self.client.read_search_site("a.example", "2026-12-23")
+        self.assertEqual([view for view, _ in self.calls], ["summary", "breakdown"] * 2)
 
     def test_nothing_collected_and_invalid_requests(self):
         self.summary([], period=None)
-        self.assertEqual(self.client.read_search_site("a.example", "page")["rows"], [])
+        self.assertEqual(self.client.read_search_site("a.example")["pages"]["rows"], [])
         self.assertIsNone(self.client.read_search_summary(set())["period"])
-        with self.assertRaises(ValueError):
-            self.client.read_search_site("a.example", "country")
 
     def test_estimate_never_goes_negative_or_beyond_the_curve(self):
         self.assertEqual(missed_clicks({"clicks": 90, "impressions": 100, "position": 1.4}), 0)
@@ -123,7 +136,7 @@ class SearchPerformanceTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.dict("os.environ", {"ORRERY_MEASUREMENT_AUTHORITY": "local"}):
             service = MeasurementService(MissionStore(Path(tmp)))
             self.assertFalse(service.search_summary()["available"])
-            self.assertFalse(service.search_site("a.example", "page")["available"])
+            self.assertFalse(service.search_site("a.example")["available"])
 
 
 class SearchRouteTests(unittest.TestCase):

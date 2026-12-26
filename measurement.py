@@ -650,10 +650,10 @@ class MeasurementService:
             return {"available": False, "reason": "Search performance needs the shared Measurement Pod.", "period": None, "sites": [], "unmapped": []}
         return self.pod_client.read_search_summary(self._declared_domains())
 
-    def search_site(self, domain, by, end=None):
+    def search_site(self, domain, end=None):
         if self.authority != "pod":
             return {"available": False, "reason": "Search performance needs the shared Measurement Pod."}
-        return self.pod_client.read_search_site(domain, by, end)
+        return self.pod_client.read_search_site(domain, end)
 
     def collector_matrix(self):
         domains = self._declared_domains()

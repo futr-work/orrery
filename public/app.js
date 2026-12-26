@@ -812,45 +812,52 @@ function renderSearchSummary() {
         ]),
         el("td", {}, [site.current ? el("button", {
           type: "button", class: "button button-secondary", text: "Pages", "aria-label": "Show pages for " + site.domain,
-          onclick: () => loadSearchSite(site.domain, "page"),
+          onclick: () => loadSearchSite(site.domain),
         }) : null]),
         ...["clicks", "impressions", "ctr", "position"].map(metric => searchCell(site, metric)),
       ]))),
   );
 }
 
-async function loadSearchSite(domain, by) {
+function renderSearchSite(data, view) {
+  const target = document.querySelector("#measurement-search-site");
+  const pages = view === "pages";
+  const {rows, withheld_rows: withheld} = data[view];
+  const domain = data.domain;
+  target.replaceChildren(...[
+    el("div", {class: "measurement-search-controls"}, [
+      el("h4", {text: domain}),
+      ...[["pages", "Pages"], ["queries", "Searches"]].map(([key, text]) => el("button", {
+        type: "button", class: "button button-secondary", text, "aria-pressed": String(key === view), onclick: () => renderSearchSite(data, key),
+      })),
+    ]),
+    ...(data.daily.length > 1 ? [searchTrend(data.daily), el("p", {class: "help-text", text: "Clicks per day, " + data.daily[0].date + " to " + data.daily[data.daily.length - 1].date + "."})] : []),
+    el("p", {class: "help-text", text: "Google hides rare searches, so these rows can add up to less than the property total. The 200 most-shown rows are ranked. Missed clicks is a rough estimate from a typical click rate at each position. Use it to choose what to review, not as a forecast."}),
+    data.truncated_days.current || data.truncated_days.previous
+      ? el("p", {class: "help-text", text: "Some days had more rows than the collector keeps, so these rows are not compared with the earlier period."}) : null,
+    withheld ? el("p", {class: "help-text", text: "Left out because of incomplete data: " + withheld + "."}) : null,
+    rows.length ? searchTable((pages ? "Pages" : "Searches") + " for " + domain,
+      [pages ? "Page" : "Search", "Missed clicks (estimate)", "Clicks", "Times shown", "Click rate", "Average position"],
+      rows.map(row => el("tr", {}, [
+        el("th", {scope: "row", class: "measurement-label"}, [
+          pages && /^https?:\/\//.test(row.label) ? el("a", {href: row.label, target: "_blank", rel: "noopener noreferrer", text: row.label}) : el("span", {text: row.label}),
+          row.related ? el("small", {text: (pages ? "Top search: " : "Top page: ") + row.related}) : null,
+        ]),
+        el("td", {text: row.missed_clicks === null ? "—" : row.missed_clicks.toLocaleString("en-US")}),
+        ...["clicks", "impressions", "ctr", "position"].map(metric => searchCell(row, metric)),
+      ]))) : el("p", {text: "No identified searches in this period."}),
+  ].filter(Boolean));
+}
+
+async function loadSearchSite(domain) {
   const target = document.querySelector("#measurement-search-site");
   const request = ++searchSiteRequest;
   target.textContent = "Loading " + domain + "…";
   try {
-    const data = await api("/api/measurement/search/site?" + new URLSearchParams({domain, by, end: searchSummaryData.period.end}));
+    const data = await api("/api/measurement/search/site?" + new URLSearchParams({domain, end: searchSummaryData.period.end}));
     if (request !== searchSiteRequest) return;
     if (!data.available) throw new Error(data.reason);
-    const pages = by === "page";
-    target.replaceChildren(...[
-      el("div", {class: "measurement-search-controls"}, [
-        el("h4", {text: domain}),
-        ...[["page", "Pages"], ["query", "Searches"]].map(([key, text]) => el("button", {
-          type: "button", class: "button button-secondary", text, "aria-pressed": String(key === by), onclick: () => loadSearchSite(domain, key),
-        })),
-      ]),
-      ...(data.daily.length > 1 ? [searchTrend(data.daily), el("p", {class: "help-text", text: "Clicks per day, " + data.daily[0].date + " to " + data.daily[data.daily.length - 1].date + "."})] : []),
-      el("p", {class: "help-text", text: "Google hides rare searches, so these rows can add up to less than the property total. The 200 most-shown rows are ranked. Missed clicks is a rough estimate from a typical click rate at each position. Use it to choose what to review, not as a forecast."}),
-      data.truncated_days.current || data.truncated_days.previous
-        ? el("p", {class: "help-text", text: "Some days had more rows than the collector keeps, so these rows are not compared with the earlier period."}) : null,
-      data.withheld_rows ? el("p", {class: "help-text", text: "Left out because of incomplete data: " + data.withheld_rows + "."}) : null,
-      data.rows.length ? searchTable((pages ? "Pages" : "Searches") + " for " + domain,
-        [pages ? "Page" : "Search", "Missed clicks (estimate)", "Clicks", "Times shown", "Click rate", "Average position"],
-        data.rows.map(row => el("tr", {}, [
-          el("th", {scope: "row", class: "measurement-label"}, [
-            pages && /^https?:\/\//.test(row.label) ? el("a", {href: row.label, target: "_blank", rel: "noopener noreferrer", text: row.label}) : el("span", {text: row.label}),
-            row.related ? el("small", {text: (pages ? "Top search: " : "Top page: ") + row.related}) : null,
-          ]),
-          el("td", {text: row.missed_clicks === null ? "—" : row.missed_clicks.toLocaleString("en-US")}),
-          ...["clicks", "impressions", "ctr", "position"].map(metric => searchCell(row, metric)),
-        ]))) : el("p", {text: "No identified searches in this period."}),
-    ].filter(Boolean));
+    renderSearchSite(data, "pages");
   } catch (error) {
     if (request === searchSiteRequest) target.textContent = "Could not load " + domain + ". " + error.message;
   }
