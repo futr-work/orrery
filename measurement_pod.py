@@ -125,6 +125,134 @@ def missed_clicks(totals: dict[str, Any]) -> int | None:
     return max(0, int(totals["impressions"] * EXPECTED_CTR_CURVE[rank - 1] + 0.5) - totals["clicks"])
 
 
+_QUERY_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "in",
+    "is", "it", "of", "on", "or", "that", "the", "to", "what", "when", "where",
+    "which", "who", "why", "with", "your", "our", "vs", "versus",
+})
+
+
+def _meaningful_tokens(text: str) -> set[str]:
+    return {
+        tok for tok in re.findall(r"[a-z0-9]+", (text or "").lower())
+        if len(tok) > 2 and tok not in _QUERY_STOPWORDS
+    }
+
+
+def classify_striking_distance(query_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Partition GSC queries in positions 6-25 into expand_existing vs split_dedicated_page."""
+    expand_existing: list[dict[str, Any]] = []
+    split_dedicated_page: list[dict[str, Any]] = []
+    accidental_count = 0
+    for row in query_rows:
+        if not isinstance(row, dict):
+            continue
+        current = row.get("current") if isinstance(row.get("current"), dict) else None
+        if not current:
+            continue
+        impressions = current.get("impressions")
+        position = current.get("position")
+        if not isinstance(impressions, int) or impressions <= 0 or not isinstance(position, (int, float)):
+            continue
+        if not (6.0 <= float(position) <= 25.0):
+            continue
+        query_label = str(row.get("label") or "")
+        target_url = row.get("related") if isinstance(row.get("related"), str) else None
+        q_tokens = _meaningful_tokens(query_label)
+        url_path = urllib.parse.urlparse(target_url).path if target_url else ""
+        u_tokens = _meaningful_tokens(url_path)
+        accidental = bool(target_url and url_path.strip("/") and len(q_tokens) >= 2 and not (q_tokens & u_tokens))
+        if float(position) <= 13.0 and not accidental:
+            expand_existing.append({
+                "query": query_label,
+                "target_url": target_url,
+                "position": float(position),
+                "impressions": impressions,
+                "clicks": current.get("clicks", 0),
+                "missed_clicks": row.get("missed_clicks"),
+                "action": "expand_existing",
+                "reason": "Ranks in positions 6-13 with topic alignment; add 2-4 targeted factual sentences to the existing page.",
+            })
+        else:
+            if accidental:
+                accidental_count += 1
+                reason = "Ranks in positions 6-25 but query terms diverge from the ranking URL path (accidental ranking); split into a dedicated BOFU page and link from the existing page."
+            else:
+                reason = "Ranks in positions 14-25; create a dedicated BOFU page targeting this query and link to it from the existing ranking page."
+            split_dedicated_page.append({
+                "query": query_label,
+                "target_url": target_url,
+                "position": float(position),
+                "impressions": impressions,
+                "clicks": current.get("clicks", 0),
+                "missed_clicks": row.get("missed_clicks"),
+                "action": "split_dedicated_page",
+                "accidental_ranking": accidental,
+                "reason": reason,
+            })
+    key = lambda item: (-(item["missed_clicks"] if item["missed_clicks"] is not None else -1), -item["impressions"], item["query"])
+    expand_existing.sort(key=key)
+    split_dedicated_page.sort(key=key)
+    return {
+        "method": "gsc_positions_6_to_25_observational",
+        "expand_existing": expand_existing[:50],
+        "split_dedicated_page": split_dedicated_page[:50],
+        "counts": {
+            "expand_existing": len(expand_existing),
+            "split_dedicated_page": len(split_dedicated_page),
+            "accidental_rankings": accidental_count,
+        },
+    }
+
+
+def group_pages_by_hub(page_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Roll up GSC page metrics by first URL path segment (hub / content group)."""
+    buckets: dict[str, dict[str, Any]] = {}
+    for row in page_rows:
+        if not isinstance(row, dict):
+            continue
+        current = row.get("current") if isinstance(row.get("current"), dict) else None
+        url = str(row.get("label") or "")
+        if not current or not url:
+            continue
+        path = urllib.parse.urlparse(url).path.strip("/")
+        hub = "/" if not path else f"/{path.split('/', 1)[0].lower()}/"
+        bucket = buckets.setdefault(hub, {
+            "hub": hub,
+            "pages_count": 0,
+            "clicks": 0,
+            "impressions": 0,
+            "_pos_weighted": 0.0,
+            "missed_clicks": 0,
+            "_has_missed": False,
+        })
+        impressions = int(current.get("impressions") or 0)
+        clicks = int(current.get("clicks") or 0)
+        pos = float(current.get("position") or 0.0)
+        bucket["pages_count"] += 1
+        bucket["clicks"] += clicks
+        bucket["impressions"] += impressions
+        bucket["_pos_weighted"] += pos * impressions
+        mc = row.get("missed_clicks")
+        if isinstance(mc, int):
+            bucket["missed_clicks"] += mc
+            bucket["_has_missed"] = True
+    groups: list[dict[str, Any]] = []
+    for bucket in buckets.values():
+        impr = bucket["impressions"]
+        groups.append({
+            "hub": bucket["hub"],
+            "pages_count": bucket["pages_count"],
+            "clicks": bucket["clicks"],
+            "impressions": impr,
+            "ctr": round(bucket["clicks"] / impr, 4) if impr > 0 else None,
+            "position": round(bucket["_pos_weighted"] / impr, 2) if impr > 0 else None,
+            "missed_clicks": bucket["missed_clicks"] if bucket["_has_missed"] else None,
+        })
+    groups.sort(key=lambda g: (-(g["missed_clicks"] if g["missed_clicks"] is not None else -1), -g["impressions"], g["hub"]))
+    return groups
+
+
 def _search_period(raw: Any) -> dict[str, Any] | None:
     if raw is None:
         return None
@@ -2141,6 +2269,8 @@ class MeasurementPodClient:
             ],
             "pages": {"withheld_rows": None, "rows": []},
             "queries": {"withheld_rows": None, "rows": []},
+            "striking_distance": classify_striking_distance([]),
+            "hub_groups": [],
         }
         if period is None:
             return result
@@ -2167,4 +2297,6 @@ class MeasurementPodClient:
                 })
             rows.sort(key=lambda r: (-(r["missed_clicks"] if r["missed_clicks"] is not None else -1), -r["current"]["impressions"]))
             result[view] = {"withheld_rows": part["withheldRows"] if type(part.get("withheldRows")) is int else None, "rows": rows}
+        result["striking_distance"] = classify_striking_distance(result["queries"]["rows"])
+        result["hub_groups"] = group_pages_by_hub(result["pages"]["rows"])
         return result

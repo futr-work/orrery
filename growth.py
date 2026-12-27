@@ -392,9 +392,14 @@ class GrowthService:
         mode = _clean(payload.get("mode") or "manual", 20).lower()
         if mode not in {"manual", "nvidia"}:
             raise ValueError("mode must be manual or nvidia")
+        template = _clean(payload.get("template") or "standard", 32).lower()
+        if template not in {"standard", "bofu_landing"}:
+            raise ValueError("template must be standard or bofu_landing")
+        target_keyword = _clean(payload.get("target_keyword"), 160)
+        benefit = _clean(payload.get("benefit"), 120)
         now = _now()
         baseline_imports = [item for item in imports if item["id"] in opportunity.get("source_import_ids", [])]
-        cycle = {"id": _new_id("gcyc", project_id, opportunity["id"]), "project_id": project_id, "client_request_id": request_id, "status": "drafting", "created_at": now, "updated_at": now, "mode": mode, "target_url": opportunity["page_url"], "opportunity_id": opportunity["id"], "project_snapshot": project, "source_scan_id": opportunity.get("scan_id"), "source_import_ids": opportunity.get("source_import_ids", []), "frozen_baseline_imports": baseline_imports, "frozen_evidence": opportunity, "editorial_guidance": opportunity.get("editorial_guidance", []), "editorial_review": opportunity.get("editorial_review"), "timeline": self._timeline("started"), "history": [], "versions": [], "approvals": [], "publication": None, "evaluations": [], "evaluation": None, "budget": self._draft_budget(payload)}
+        cycle = {"id": _new_id("gcyc", project_id, opportunity["id"]), "project_id": project_id, "client_request_id": request_id, "status": "drafting", "created_at": now, "updated_at": now, "mode": mode, "template": template, "target_keyword": target_keyword or None, "benefit": benefit or None, "target_url": opportunity["page_url"], "opportunity_id": opportunity["id"], "project_snapshot": project, "source_scan_id": opportunity.get("scan_id"), "source_import_ids": opportunity.get("source_import_ids", []), "frozen_baseline_imports": baseline_imports, "frozen_evidence": opportunity, "editorial_guidance": opportunity.get("editorial_guidance", []), "editorial_review": opportunity.get("editorial_review"), "timeline": self._timeline("started"), "history": [], "versions": [], "approvals": [], "publication": None, "evaluations": [], "evaluation": None, "budget": self._draft_budget(payload)}
         self._journal(cycle, "created", {"mode": mode, "target_url": opportunity["page_url"]})
         existing = self._insert_cycle_placeholder(cycle)
         if existing:
@@ -534,6 +539,68 @@ class GrowthService:
             raise KeyError("growth cycle not found")
         cycle = _json_loads(row["data_json"], {})
         return {**cycle, "measurement_readiness": self._measurement_readiness(cycle, self._imports(project_id))}
+
+    def change_log(self, project_id: str) -> dict[str, Any]:
+        project = self.store.get_project(project_id)
+        cycles = self._cycles(project_id)
+        entries: list[dict[str, Any]] = []
+        for cycle in cycles:
+            pub = cycle.get("publication") if isinstance(cycle.get("publication"), dict) else None
+            ev = cycle.get("evaluation") if isinstance(cycle.get("evaluation"), dict) else None
+            versions = cycle.get("versions") or []
+            latest_ver = versions[-1] if versions else {}
+            delta = latest_ver.get("revision_delta") if isinstance(latest_ver.get("revision_delta"), dict) else {}
+            entries.append({
+                "cycle_id": cycle.get("id"),
+                "date": (pub or {}).get("published_at") or cycle.get("updated_at") or cycle.get("created_at"),
+                "target_url": cycle.get("target_url"),
+                "status": cycle.get("status"),
+                "template": cycle.get("template") or "standard",
+                "target_keyword": cycle.get("target_keyword"),
+                "reason": _clean((cycle.get("frozen_evidence") or {}).get("why") or "Revision cycle", 300),
+                "change_summary": _clean((pub or {}).get("note") or delta.get("summary") or f"Version {len(versions)} prepared ({cycle.get('mode', 'manual')})", 300),
+                "published_at": (pub or {}).get("published_at"),
+                "observational_outcome": {
+                    "status": "evaluated",
+                    "recommendation": ev.get("recommendation"),
+                    "reason": ev.get("reason"),
+                } if ev else {"status": "not_evaluated"},
+            })
+        entries.sort(key=lambda item: str(item.get("date") or ""), reverse=True)
+        return {
+            "project_id": project["id"],
+            "domain": project.get("domain"),
+            "entries": entries,
+            "count": len(entries),
+            "scope": "Dated revision log for human-reviewed cycles; observational metrics do not establish causation.",
+        }
+
+    def export_change_log_markdown(self, project_id: str) -> str:
+        log = self.change_log(project_id)
+        lines = [
+            f"# SEO Change Log — {log.get('domain') or log.get('project_id')}",
+            "",
+            f"_{log['scope']}_",
+            "",
+            "| Date | URL | Status | Template | Reason | Change | Outcome |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for entry in log["entries"]:
+            outcome = entry["observational_outcome"]
+            outcome_label = outcome.get("recommendation") or outcome.get("status")
+            row = [
+                str(entry.get("date") or "")[:10],
+                str(entry.get("target_url") or ""),
+                str(entry.get("status") or ""),
+                str(entry.get("template") or "standard"),
+                str(entry.get("reason") or "").replace("|", "/"),
+                str(entry.get("change_summary") or "").replace("|", "/"),
+                str(outcome_label or ""),
+            ]
+            lines.append("| " + " | ".join(row) + " |")
+        if not log["entries"]:
+            lines.append("| — | — | — | — | No revision cycles recorded yet | — | — |")
+        return "\n".join(lines) + "\n"
 
     def export_markdown(self, cycle: dict[str, Any]) -> str:
         version = (cycle.get("versions") or [{}])[-1]
@@ -942,7 +1009,42 @@ class GrowthService:
             "Keep existing CMS content that is not represented in the captured excerpts.",
             "Re-scan the page and compare raw title, canonical, H1, and captured excerpts after publication.",
         ]
-        if ev.get("action_type") == "metadata_review" or "canonical" in ev.get("why", "").lower() or "title" in ev.get("why", "").lower():
+        if cycle.get("template") == "bofu_landing":
+            kw = cycle.get("target_keyword") or original.get("h1") or title
+            brand = _clean((cycle.get("project_snapshot") or {}).get("brand") or (cycle.get("project_snapshot") or {}).get("name") or _domain((cycle.get("project_snapshot") or {}).get("domain", "")), 60)
+            benefit = cycle.get("benefit")
+            bofu_title = " | ".join(part for part in (kw.title(), benefit.title() if benefit else None, brand) if part)
+            cycle["_pending_revision_delta"] = {
+                "status": "unknown",
+                "summary": "BOFU landing-page packet supplies a structured template for human review; unique verified facts and reader-facing delta require human edits.",
+                "reader_facing": False,
+                "warnings": ["Optional ~400-500 word BOFU template; do not publish without unique verified product facts and YMYL/legal review where applicable."],
+            }
+            body = [
+                "BOFU Landing Page Revision Packet (Batch-of-5 Template)",
+                "",
+                "Scope: optional bottom-of-funnel landing-page skeleton; retain CMS original separately for rollback.",
+                "",
+                "1. Metadata & Above-the-Fold (Keyword Front-Loaded):",
+                f"- Proposed Title (Title Case, <=60 chars): {bofu_title}",
+                f"- Target URL: {cycle['target_url']}",
+                f"- Proposed H1 (Title Case): {kw.title()}",
+                "- Proposed Meta Description (Sentence case, 120-158 chars): [Write natural sentence starting with the target keyword and clear benefit.]",
+                "- First Image Alt Text: [Include target keyword naturally on a real product/service image.]",
+                "",
+                "2. Page Structure (~400-500 words, neutral tone, no superlatives):",
+                f"- Opening sentence (start with keyword): {kw} — [state clearly what the buyer gets and how it works, backed by verified facts].",
+                "- Primary CTA: [Large, clear conversion action]",
+                "- H2 Section 1 (Sentence case): [Core buyer decision criterion + real product proof/visual]",
+                "- H2 Section 2 (Sentence case): [Overlooked detail, pricing/eligibility transparency, or comparison table]",
+                "- Repeated CTA: [Same primary conversion action]",
+                "",
+                "3. Existing Captured Context:",
+                f"- Current Title: {original.get('title', 'unknown')}",
+                f"- Current H1: {original.get('h1', 'unknown')}",
+                f"- Current Lead Excerpt: {first_excerpt or 'No paragraph excerpt was captured.'}",
+            ]
+        elif ev.get("action_type") == "metadata_review" or "canonical" in ev.get("why", "").lower() or "title" in ev.get("why", "").lower():
             changed_fields = [
                 name for name, proposed, current in [
                     ("title", proposed_title, original.get("title")),

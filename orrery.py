@@ -1199,6 +1199,13 @@ class Handler(BaseHTTPRequestHandler):
         if match:
             self.json_response(self.server.growth.overview(match.group(1)))
             return
+        match = re.fullmatch(r"/api/projects/([^/]+)/growth/changelog", path)
+        if match:
+            if (query.get("format") or [""])[0].lower() == "markdown":
+                self.download_bytes(self.server.growth.export_change_log_markdown(match.group(1)).encode("utf-8"), "text/markdown; charset=utf-8", "orrery-change-log.md")
+            else:
+                self.json_response(self.server.growth.change_log(match.group(1)))
+            return
         match = re.fullmatch(r"/api/projects/([^/]+)/growth/cycles/([^/]+)(/export)?", path)
         if match:
             cycle = self.server.growth.get_cycle(match.group(1), match.group(2))
