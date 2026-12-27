@@ -234,7 +234,7 @@ def qualify_opportunity(payload: dict[str, Any], *, url_normalizer=None) -> dict
 def _stem_token(token: str) -> str:
     if len(token) > 4 and token.endswith("ies"):
         return token[:-3] + "y"
-    if len(token) > 4 and token.endswith(("ches", "shes", "xes", "zes", "ses")):
+    if len(token) > 4 and token.endswith(("ches", "shes", "xes")):
         return token[:-2]
     if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
         return token[:-1]
@@ -244,7 +244,7 @@ def _stem_token(token: str) -> str:
 def _tokenize_segment(segment: str) -> set[str]:
     tokens: set[str] = set()
     for part in re.findall(r"[a-z0-9]+", segment.lower()):
-        if len(part) < 2 or part.isdigit() or part in _STOPWORDS:
+        if not part or part in _STOPWORDS:
             continue
         tokens.add(_stem_token(part))
     return tokens
@@ -256,9 +256,13 @@ def _url_segments_and_tokens(url: str) -> tuple[str, list[str], set[str], set[st
     raw_segments = [seg for seg in path.split("/") if seg]
     clean_segments = []
     all_tokens: set[str] = set()
-    for seg in raw_segments:
+    last_idx = len(raw_segments) - 1
+    for idx, seg in enumerate(raw_segments):
         base = re.sub(r"\.(?:html?|php|aspx?|jsp)$", "", seg, flags=re.IGNORECASE).lower()
-        if not base or base.isdigit() or base in _STRUCTURAL_SEGMENTS:
+        if not base or base in _STRUCTURAL_SEGMENTS:
+            continue
+        # Drop intermediate numeric segments (e.g. /2026/04/slug), but preserve numeric leaf discriminators (e.g. ZIP /tx/78701)
+        if base.isdigit() and idx < last_idx:
             continue
         clean_segments.append(base)
         all_tokens |= _tokenize_segment(base)
@@ -269,7 +273,7 @@ def _url_segments_and_tokens(url: str) -> tuple[str, list[str], set[str], set[st
 def _text_tokens(text: str) -> set[str]:
     tokens: set[str] = set()
     for part in re.findall(r"[a-z0-9]+", (text or "").lower()):
-        if len(part) < 2 or part.isdigit() or part in _STOPWORDS:
+        if not part or part in _STOPWORDS:
             continue
         tokens.add(_stem_token(part))
     return tokens
@@ -305,6 +309,7 @@ def diff_competitor_sitemaps(
             "url": url,
             "path": path,
             "slug": "/".join(segs),
+            "parents": segs[:-1],
             "hub": segs[0] if len(segs) >= 2 else "root",
             "tokens": all_tokens,
             "leaf_tokens": leaf_tokens,
@@ -327,7 +332,8 @@ def diff_competitor_sitemaps(
             skipped_comp += 1
             continue
         slug = "/".join(segs)
-        hub = segs[0] if len(segs) >= 2 else (segs[0] if segs else "root")
+        parents = segs[:-1]
+        hub = segs[0] if len(segs) >= 2 else "root"
 
         best_score = 0.0
         best_own = None
@@ -337,6 +343,10 @@ def diff_competitor_sitemaps(
                 best_own = own["url"]
                 break
             score = _jaccard(leaf_tokens, own["leaf_tokens"])
+            # When non-structural parent segments differ (e.g. /locations/austin/plumbing vs /locations/dallas/plumbing
+            # or /integrations/callrail vs /alternatives/callrail), never mark as covered or partial overlap.
+            if parents and own["parents"] and parents != own["parents"]:
+                score = min(score, 0.45)
             if score > best_score:
                 best_score = score
                 best_own = own["url"]
@@ -478,7 +488,7 @@ def audit_cannibalization(pages: list[dict[str, Any]], *, url_normalizer=None) -
             stronger, weaker = _pick_primary(left, right)
             both_clicks_measured = stronger["clicks"] is not None and weaker["clicks"] is not None
 
-            if both_clicks_measured and stronger["clicks"] > 0 and weaker["clicks"] == 0:
+            if shared_queries and both_clicks_measured and stronger["clicks"] > 0 and weaker["clicks"] == 0:
                 recommended_action = "consolidate_301"
                 thin_note = " (weaker page is also thin)" if (weaker["word_count"] is not None and weaker["word_count"] < 300) else ""
                 action_note = f"Merge unique points into {stronger['url']} and 301-redirect {weaker['url']} after operator review{thin_note}."
@@ -487,7 +497,7 @@ def audit_cannibalization(pages: list[dict[str, Any]], *, url_normalizer=None) -
                 action_note = "Measure clicks/impressions in GSC for both URLs before consolidating or redirecting; review intent overlap manually."
             else:
                 recommended_action = "differentiate_intent"
-                action_note = "Both pages have measured clicks or equal zero-click status; sharpen title/H1/angle or consolidate manually."
+                action_note = "Both pages overlap in topic or both have measured clicks; sharpen title/H1/angle or confirm shared-query cannibalization manually."
 
             overlaps.append({
                 "urls": [left["url"], right["url"]],

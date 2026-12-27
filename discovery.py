@@ -586,9 +586,8 @@ class DiscoveryService:
                 now = _now()
                 if row:
                     existing = json.loads(row[0])
-                    if expected_version is not None:
-                        if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version != existing.get("version", 1):
-                            raise ValueError("Saved opportunity changed; reopen before continuing")
+                    if expected_version is None or isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version != existing.get("version", 1):
+                        raise ValueError("Opportunity already exists; supply matching expected_version to update")
                     item = {
                         "id": existing["id"],
                         "project_id": project_id,
@@ -599,6 +598,8 @@ class DiscoveryService:
                     }
                     conn.execute("UPDATE discovery_opportunities SET data_json=? WHERE project_id=? AND id=?", (json.dumps(item, allow_nan=False), project_id, existing["id"]))
                 else:
+                    if expected_version is not None:
+                        raise ValueError("Opportunity not found; cannot update a missing or deleted record")
                     if conn.execute("SELECT COUNT(*) FROM discovery_opportunities WHERE project_id=?", (project_id,)).fetchone()[0] >= MAX_OPPORTUNITIES:
                         raise ValueError("Project opportunity limit reached")
                     item = {"id": "opp_" + uuid.uuid4().hex[:16], "project_id": project_id, **qualified, "version": 1, "created_at": now, "updated_at": now}
@@ -609,14 +610,19 @@ class DiscoveryService:
                 conn.rollback()
                 raise
 
-    def delete_opportunity(self, project_id, opportunity_id):
+    def delete_opportunity(self, project_id, opportunity_id, expected_version=None):
         self.store.get_project(project_id)
         with self.store._lock, closing(self.store._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                cur = conn.execute("DELETE FROM discovery_opportunities WHERE project_id=? AND id=?", (project_id, opportunity_id))
-                if cur.rowcount == 0:
+                row = conn.execute("SELECT data_json FROM discovery_opportunities WHERE project_id=? AND id=?", (project_id, opportunity_id)).fetchone()
+                if not row:
                     raise KeyError("Discovery opportunity not found")
+                existing = json.loads(row[0])
+                if expected_version is not None:
+                    if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version != existing.get("version", 1):
+                        raise ValueError("Saved opportunity changed; reopen before deleting")
+                conn.execute("DELETE FROM discovery_opportunities WHERE project_id=? AND id=?", (project_id, opportunity_id))
                 conn.commit()
                 return {"deleted": True, "id": opportunity_id}
             except Exception:

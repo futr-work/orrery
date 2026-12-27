@@ -1350,7 +1350,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         match = re.fullmatch(r"/api/projects/([^/]+)/discovery/opportunities/([^/]+)/delete", path)
         if match:
-            self.json_response(self.server.discovery.delete_opportunity(match.group(1), match.group(2)))
+            expected_version = payload.get("expected_version") if isinstance(payload, dict) else None
+            self.json_response(self.server.discovery.delete_opportunity(match.group(1), match.group(2), expected_version=expected_version))
             return
         match = re.fullmatch(r"/api/projects/([^/]+)/workers/evidence-gaps", path)
         if match:

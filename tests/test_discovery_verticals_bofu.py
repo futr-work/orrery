@@ -265,14 +265,22 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             self.service.save_opportunity(self.pid, {"keyword": "telehealth glp-1 pricing", "expected_version": 1})
+        # Re-posting without expected_version must NOT silently overwrite existing fields
+        with self.assertRaises(ValueError):
+            self.service.save_opportunity(self.pid, {"keyword": "telehealth glp-1 pricing"})
 
         listed = self.service.list_opportunities(self.pid)
         self.assertEqual(len(listed["opportunities"]), 1)
         self.assertIn("Qualified BOFU opportunities", self.service.export_markdown(self.pid))
 
-        deleted = self.service.delete_opportunity(self.pid, first["id"])
+        with self.assertRaises(ValueError):
+            self.service.delete_opportunity(self.pid, first["id"], expected_version=1)
+        deleted = self.service.delete_opportunity(self.pid, first["id"], expected_version=2)
         self.assertTrue(deleted["deleted"])
         self.assertEqual(self.service.list_opportunities(self.pid)["opportunities"], [])
+        # Versioned update after delete must NOT resurrect the deleted row
+        with self.assertRaises(ValueError):
+            self.service.save_opportunity(self.pid, {"keyword": "telehealth glp-1 pricing", "expected_version": 2})
         with self.assertRaises(KeyError):
             self.service.delete_opportunity(self.pid, first["id"])
 
@@ -280,13 +288,24 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
         own = [
             "https://mediwells.com/services/telehealth-weight-loss",
             "https://mediwells.com/locations/emergency-plumber-austin",
-            "https://mediwells.com/alternatives/callrail",
+            "https://mediwells.com/locations/austin/plumbing",
+            "https://mediwells.com/integrations/callrail",
+            "https://mediwells.com/medicare-plan-g",
+            "https://mediwells.com/glp-1",
+            "https://mediwells.com/form-1099",
+            "https://mediwells.com/locations/tx/78701",
             "https://mediwells.com/risk-assessment-checklist",
         ]
         comp = [
             "https://competitor.example/services/telehealth-weight-loss",
             "https://competitor.example/locations/emergency-plumber-dallas",
+            "https://competitor.example/locations/dallas/plumbing",
+            "https://competitor.example/alternatives/callrail",
             "https://competitor.example/alternatives/hubspot",
+            "https://competitor.example/medicare-plan-n",
+            "https://competitor.example/glp-2",
+            "https://competitor.example/form-1040",
+            "https://competitor.example/locations/tx/75201",
             "https://competitor.example/uses/tirzepatide-online-prescription",
             "https://competitor.example/uses/semaglutide-online-prescription",
         ]
@@ -294,13 +313,19 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
         self.assertEqual(diff["covered_count"], 1)
         self.assertEqual(len(diff["covered"]), 1)
         self.assertEqual(diff["covered"][0]["url"], "https://competitor.example/services/telehealth-weight-loss")
-        # Both city sibling (dallas vs austin) and /alternatives/hubspot vs /alternatives/callrail MUST be gaps!
         gap_urls = {g["url"] for g in diff["gaps"]}
+        # Same leaf under different city parent, integrations vs alternatives, and numeric/single-char discriminators must NOT be covered
         self.assertIn("https://competitor.example/locations/emergency-plumber-dallas", gap_urls)
+        self.assertIn("https://competitor.example/locations/dallas/plumbing", gap_urls)
+        self.assertIn("https://competitor.example/alternatives/callrail", gap_urls)
         self.assertIn("https://competitor.example/alternatives/hubspot", gap_urls)
-        self.assertEqual(diff["gap_count"], 4)
-        self.assertEqual(diff["clusters"][0]["hub"], "uses")
-        self.assertEqual(diff["clusters"][0]["gap_count"], 2)
+        self.assertIn("https://competitor.example/locations/tx/75201", gap_urls)
+        covered_urls = {c["url"] for c in diff["covered"]}
+        self.assertNotIn("https://competitor.example/medicare-plan-n", covered_urls)
+        self.assertNotIn("https://competitor.example/glp-2", covered_urls)
+        self.assertNotIn("https://competitor.example/form-1040", covered_urls)
+        self.assertNotIn("https://competitor.example/locations/tx/75201", covered_urls)
+        self.assertTrue(any(c["hub"] == "uses" and c["gap_count"] == 2 for c in diff["clusters"]))
 
         with self.assertRaises(ValueError):
             self.service.sitemap_diff(self.pid, {"competitor_urls": comp})
@@ -391,6 +416,13 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
         r2 = audit_cannibalization([tie_b, tie_a])["overlaps"][0]
         self.assertEqual(r1["primary_candidate"], r2["primary_candidate"])
         self.assertEqual(r1["recommended_action"], "differentiate_intent")
+
+        # Topic-only overlap (no shared query) must NOT recommend consolidate_301 even with clicks vs 0 clicks
+        plan_g = {"url": "https://mediwells.com/medicare-plan-g", "title": "Medicare Plan G Coverage", "clicks": 50}
+        plan_n = {"url": "https://mediwells.com/medicare-plan-n", "title": "Medicare Plan N Coverage", "clicks": 0}
+        topic_only = audit_cannibalization([plan_g, plan_n])
+        if topic_only["overlaps"]:
+            self.assertNotEqual(topic_only["overlaps"][0]["recommended_action"], "consolidate_301")
 
         # Output cap on large shared-query clusters
         many = [{"url": f"https://mediwells.com/p-{i}", "queries": ["shared query"]} for i in range(25)]
