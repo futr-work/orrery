@@ -1106,9 +1106,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(self.server.measurement.overview())
             return
         if path == "/api/knowledge":
-            from knowledge import knowledge_summary, principles_for
+            from knowledge import knowledge_summary, playbook_principles, principles_for
 
-            self.json_response({**knowledge_summary(), "principles": principles_for()})
+            self.json_response({**knowledge_summary(), "principles": principles_for(), "playbooks": playbook_principles()})
             return
         if path == "/api/ui-version":
             self.json_response({"version": ui_version()})

@@ -390,6 +390,71 @@ def internal_link_actions(scan: dict[str, Any], pages: list[dict[str, Any]], bra
     return actions
 
 
+def deep_click_depth_actions(scan: dict[str, Any], pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    graph = scan.get("link_graph") or {}
+    if not graph.get("complete"):
+        return []
+    eligible = {str(page.get("url") or ""): page for page in pages if investigation_candidate_page(page) and not excluded_route(str(page.get("url") or ""))}
+    deep: list[tuple[int, str, dict[str, Any]]] = []
+    for entry in graph.get("pages") or []:
+        url = str(entry.get("url") or "")
+        depth = entry.get("click_depth")
+        if url in eligible and isinstance(depth, int) and depth > 3:
+            deep.append((depth, url, eligible[url]))
+    if not deep:
+        return []
+    deep.sort(key=lambda item: (-item[0], item[1]))
+    affected_urls = [url for _depth, url, _page in deep[:10]]
+    ev = [evidence(page, "click_depth", depth) for depth, _url, page in deep[:8]]
+    return [action_record(
+        stable_id("action", "click-depth-gt3", "|".join(affected_urls)),
+        "Bring deep landing pages within 2-3 clicks of the homepage",
+        f"{len(deep)} public page(s) sit more than 3 clicks from the homepage in this complete captured graph (deepest: {deep[0][0]} clicks).",
+        "Link important landing pages from a footer- or header-linked hub page (/uses/, /solutions/, /alternatives/, or /compare/) so they sit 2-3 clicks from the homepage.",
+        "Re-scan and confirm the target landing pages have click_depth <= 3 within the complete link graph.",
+        affected_urls,
+        ev,
+        kind="click_depth",
+        priority=2,
+        observation_status="supported_graph_observation",
+        suggested_guidance_ids=["TECH-04", "BOFU-04"],
+    )]
+
+
+def hub_architecture_actions(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    hub_prefixes = ("uses", "solutions", "alternatives", "compare")
+    by_hub: dict[str, list[dict[str, Any]]] = {prefix: [] for prefix in hub_prefixes}
+    captured_paths: set[str] = set()
+    for page in pages:
+        if not explicit_success_status(page):
+            continue
+        raw_path = url_path(str(page.get("url") or "")).strip("/").lower()
+        captured_paths.add(raw_path)
+        parts = [part for part in raw_path.split("/") if part]
+        if len(parts) >= 2 and parts[0] in by_hub:
+            by_hub[parts[0]].append(page)
+    actions: list[dict[str, Any]] = []
+    for prefix, children in by_hub.items():
+        if len(children) < 2 or prefix in captured_paths:
+            continue
+        affected_urls = [str(page.get("url") or "") for page in children[:10]]
+        ev = [evidence(page, "url", page.get("url")) for page in children[:6]]
+        actions.append(action_record(
+            stable_id("action", "missing-hub", prefix, "|".join(affected_urls)),
+            f"Create and link a /{prefix}/ hub page",
+            f"Found {len(children)} child page(s) under /{prefix}/ without a captured /{prefix}/ parent hub page.",
+            f"Publish a /{prefix}/ hub page listing each child page using its H1 as descriptive anchor text, and link /{prefix}/ from the site footer or navigation.",
+            f"Re-scan and confirm /{prefix}/ returns HTTP 200, links to its child pages, and is linked from the homepage or footer.",
+            affected_urls,
+            ev,
+            kind="hub_architecture",
+            priority=2,
+            observation_status="supported_route_observation",
+            suggested_guidance_ids=["TECH-04", "BOFU-04"],
+        ))
+    return actions
+
+
 def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, Any] | None = None) -> dict[str, Any]:
     from knowledge import MAX_PAGE_REVIEWS, knowledge_summary, page_review
 
@@ -435,6 +500,8 @@ def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, A
     actions.extend(missing_h1_actions(trusted_pages))
     actions.extend(content_gap_actions(trusted_pages))
     actions.extend(internal_link_actions(scan, trusted_pages, brand, domain))
+    actions.extend(deep_click_depth_actions(scan, trusted_pages))
+    actions.extend(hub_architecture_actions(trusted_pages))
     actions.extend(finding_actions(scan, trusted_pages))
     for item in native_review.get("findings") or []:
         extra = {key: value for key, value in item.items() if key not in {"id", "title", "reason", "proposed_action", "verification_plan", "affected_urls", "evidence"}}

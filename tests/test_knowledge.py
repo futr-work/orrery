@@ -98,6 +98,67 @@ class ReviewedKnowledgeTests(unittest.TestCase):
         report = recommendations.build_scan_recommendations({'id': 'incomplete', 'url': 'https://example.com/', 'pages': [page], 'link_graph': {'complete': False, 'orphan_candidates': {'status': 'unknown_due_to_incomplete_graph', 'urls': [page['url']]}}}, {'domain': 'example.com'})
         self.assertFalse(any(x.get('kind') == 'internal_link' for x in report['actions']))
 
+    def test_compact_keywords_bofu_playbook_loads_alongside_backlinko(self):
+        summary = knowledge.knowledge_summary()
+        self.assertEqual(summary['status'], 'active')
+        self.assertEqual(summary['reviewed_sources'], 21)
+        self.assertEqual(summary['playbook_principles'], 8)
+        bofu_cards = knowledge.principles_for('BOFU-01', 'BOFU-04', 'BOFU-05')
+        self.assertEqual([c['id'] for c in bofu_cards], ['BOFU-01', 'BOFU-04', 'BOFU-05'])
+        self.assertTrue(all(c['source_type'] == 'internal_playbook' for c in bofu_cards))
+        self.assertTrue(all(c['source_url'].startswith('internal://compact-keywords/') for c in bofu_cards))
+
+    def test_bofu_guidance_routes_for_hygiene_and_hub_actions(self):
+        hub_cards = knowledge.guidance_for_action({'kind': 'hub_architecture', 'title': 'Create /uses/ hub'})
+        self.assertIn('BOFU-04', [c['id'] for c in hub_cards])
+        noindex_cards = knowledge.guidance_for_action({'title': 'Utility or staging pages lack noindex', 'evidence': [{'field': 'meta_robots'}]})
+        self.assertIn('BOFU-05', [c['id'] for c in noindex_cards])
+        img_cards = knowledge.guidance_for_action({'title': 'First content image missing alt text', 'evidence': [{'field': 'first_image_missing_alt'}]})
+        self.assertIn('BOFU-06', [c['id'] for c in img_cards])
+
+    def test_sitescan_detects_placeholder_utility_noindex_and_first_image_alt(self):
+        page = captured(
+            '<main><h1>Patient Portal</h1><img src="/uploads/IMG_1234.png"><p>Lorem ipsum dolor sit amet.</p></main>',
+            'https://example.com/portal/intake/',
+        )
+        self.assertTrue(page['first_image_missing_alt'])
+        self.assertEqual(page['generic_image_filenames_count'], 1)
+        self.assertIn('lorem ipsum', page['placeholder_text_matches'])
+        findings = sitescan.build_findings([page], [])
+        titles = {f['title'] for f in findings}
+        self.assertIn('First content image missing alt text', titles)
+        self.assertIn('Placeholder text observed', titles)
+        self.assertIn('Utility or staging pages lack noindex', titles)
+
+        # Adding noindex clears the utility noindex finding
+        page_noindex = captured(
+            '<html><head><meta name="robots" content="noindex,nofollow"></head><body><main><h1>Portal</h1><p>Sign in here.</p></main></body></html>',
+            'https://example.com/portal/intake/',
+        )
+        noindex_titles = {f['title'] for f in sitescan.build_findings([page_noindex], [])}
+        self.assertNotIn('Utility or staging pages lack noindex', noindex_titles)
+
+    def test_deep_click_depth_and_missing_hub_actions(self):
+        p0 = captured('<main><h1>Home</h1><a href="/a/">A</a></main>', 'https://example.com/')
+        p1 = captured('<main><h1>A</h1><a href="/b/">B</a></main>', 'https://example.com/a/')
+        p2 = captured('<main><h1>B</h1><a href="/c/">C</a></main>', 'https://example.com/b/')
+        p3 = captured('<main><h1>C</h1><a href="/uses/med-spas/">Med spas</a><a href="/uses/clinics/">Clinics</a></main>', 'https://example.com/c/')
+        p4 = captured('<main><h1>Telehealth for Med Spas</h1><p>Purpose-built storefront and intake for med spas with clear workflows.</p></main>', 'https://example.com/uses/med-spas/')
+        p5 = captured('<main><h1>Telehealth for Clinics</h1><p>Purpose-built storefront and intake for clinics with clear workflows.</p></main>', 'https://example.com/uses/clinics/')
+        pages = [p0, p1, p2, p3, p4, p5]
+        graph = sitescan.build_link_graph(pages, p0['url'], {'complete': True}, set())
+        self.assertEqual(graph['stats']['deep_pages_gt3'], 2)
+        report = recommendations.build_scan_recommendations(
+            {'id': 'depth_hub_scan', 'url': p0['url'], 'pages': pages, 'link_graph': graph},
+            {'domain': 'example.com'},
+        )
+        kinds = {a.get('kind') for a in report['actions']}
+        self.assertIn('click_depth', kinds)
+        self.assertIn('hub_architecture', kinds)
+        hub_action = next(a for a in report['actions'] if a.get('kind') == 'hub_architecture')
+        self.assertIn('/uses/', hub_action['title'])
+        self.assertIn('BOFU-04', [c['id'] for c in hub_action['principles']])
+
 
 if __name__ == '__main__':
     unittest.main()
