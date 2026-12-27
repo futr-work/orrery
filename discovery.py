@@ -50,7 +50,7 @@ MAX_BATCH = 10
 MAX_EVENTS = 200
 MAX_SNAPSHOTS = 100
 _CATALOG_DIR = Path(__file__).resolve().parent / "docs/research/directory-discovery"
-SECRET = re.compile(r"(?i)(?:password|api[_-]?key|secret|auth[_-]?token|cookie)\s*[:=]|bearer\s+[a-z0-9._-]{12,}|sk-[a-z0-9_-]{12,}")
+SECRET = re.compile(r"(?i)(?:password|api[_-]?key|secret|auth[_-]?token|cookie)\s*[:=]|(?<![a-z0-9_-])bearer\s+[a-z0-9._-]{12,}|(?<![a-z0-9_-])sk-[a-z0-9_-]{12,}")
 SENSITIVE_QUERY = re.compile(r"(?i)(?:token|secret|password|authorization|api[_-]?key|cookie|session|signature|credential|code|email)")
 
 
@@ -143,7 +143,13 @@ def load_vertical_packs() -> dict[str, Any]:
     path = _CATALOG_DIR / "vertical-packs.json"
     if not path.exists():
         return {"version": 1, "status": "curated_unverified", "verticals": {}}
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("verticals"), dict):
+            return {"version": 1, "status": "curated_unverified", "verticals": {}}
+        return data
+    except (OSError, json.JSONDecodeError):
+        return {"version": 1, "status": "curated_unverified", "verticals": {}}
 
 
 def available_verticals() -> list[dict[str, Any]]:
@@ -571,17 +577,51 @@ class DiscoveryService:
         qualified = qualify_opportunity(payload, url_normalizer=normalize_url)
         if qualified["observed_at"]:
             qualified["observed_at"] = _date(qualified["observed_at"])
+        expected_version = payload.get("expected_version") if isinstance(payload, dict) else None
         key = hashlib.sha256(json.dumps([project_id, qualified["normalized_keyword"]]).encode()).hexdigest()
         with self.store._lock, closing(self.store._connect()) as conn:
-            row = conn.execute("SELECT data_json FROM discovery_opportunities WHERE project_id=? AND dedup_key=?", (project_id, key)).fetchone()
-            if row:
-                return json.loads(row[0])
-            if conn.execute("SELECT COUNT(*) FROM discovery_opportunities WHERE project_id=?", (project_id,)).fetchone()[0] >= MAX_OPPORTUNITIES:
-                raise ValueError("Project opportunity limit reached")
-            now = _now()
-            item = {"id": "opp_" + uuid.uuid4().hex[:16], "project_id": project_id, **qualified, "created_at": now, "updated_at": now}
-            conn.execute("INSERT INTO discovery_opportunities VALUES (?,?,?,?)", (item["id"], project_id, key, json.dumps(item, allow_nan=False)))
-            return item
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT data_json FROM discovery_opportunities WHERE project_id=? AND dedup_key=?", (project_id, key)).fetchone()
+                now = _now()
+                if row:
+                    existing = json.loads(row[0])
+                    if expected_version is not None:
+                        if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version != existing.get("version", 1):
+                            raise ValueError("Saved opportunity changed; reopen before continuing")
+                    item = {
+                        "id": existing["id"],
+                        "project_id": project_id,
+                        **qualified,
+                        "version": existing.get("version", 1) + 1,
+                        "created_at": existing["created_at"],
+                        "updated_at": now,
+                    }
+                    conn.execute("UPDATE discovery_opportunities SET data_json=? WHERE project_id=? AND id=?", (json.dumps(item, allow_nan=False), project_id, existing["id"]))
+                else:
+                    if conn.execute("SELECT COUNT(*) FROM discovery_opportunities WHERE project_id=?", (project_id,)).fetchone()[0] >= MAX_OPPORTUNITIES:
+                        raise ValueError("Project opportunity limit reached")
+                    item = {"id": "opp_" + uuid.uuid4().hex[:16], "project_id": project_id, **qualified, "version": 1, "created_at": now, "updated_at": now}
+                    conn.execute("INSERT INTO discovery_opportunities VALUES (?,?,?,?)", (item["id"], project_id, key, json.dumps(item, allow_nan=False)))
+                conn.commit()
+                return item
+            except Exception:
+                conn.rollback()
+                raise
+
+    def delete_opportunity(self, project_id, opportunity_id):
+        self.store.get_project(project_id)
+        with self.store._lock, closing(self.store._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute("DELETE FROM discovery_opportunities WHERE project_id=? AND id=?", (project_id, opportunity_id))
+                if cur.rowcount == 0:
+                    raise KeyError("Discovery opportunity not found")
+                conn.commit()
+                return {"deleted": True, "id": opportunity_id}
+            except Exception:
+                conn.rollback()
+                raise
 
     def list_opportunities(self, project_id):
         self.store.get_project(project_id)
@@ -602,15 +642,15 @@ class DiscoveryService:
 
     def sitemap_diff(self, project_id, payload):
         self.store.get_project(project_id)
-        if not isinstance(payload, dict):
-            raise ValueError("Sitemap diff payload must be an object")
-        return diff_competitor_sitemaps(payload.get("own_urls") or [], payload.get("competitor_urls") or [])
+        if not isinstance(payload, dict) or "own_urls" not in payload or "competitor_urls" not in payload:
+            raise ValueError("Sitemap diff payload must include both own_urls and competitor_urls lists")
+        return diff_competitor_sitemaps(payload["own_urls"], payload["competitor_urls"], url_normalizer=normalize_url)
 
     def cannibalization_audit(self, project_id, payload):
         self.store.get_project(project_id)
-        if not isinstance(payload, dict):
-            raise ValueError("Cannibalization payload must be an object")
-        return audit_cannibalization(payload.get("pages") or [])
+        if not isinstance(payload, dict) or "pages" not in payload:
+            raise ValueError("Cannibalization payload must include a pages list")
+        return audit_cannibalization(payload["pages"], url_normalizer=normalize_url)
 
     def export_markdown(self, project_id):
         data = self.overview(project_id)

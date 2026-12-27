@@ -26,6 +26,7 @@ CONVERSION_TYPES = ("lead", "call", "signup", "purchase", "content", "unknown")
 
 MAX_SITEMAP_URLS = 2000
 MAX_AUDIT_PAGES = 500
+MAX_RETURNED_OVERLAPS = 200
 
 _STOPWORDS = frozenset({
     "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into",
@@ -38,7 +39,7 @@ _STRUCTURAL_SEGMENTS = frozenset({
     "index", "home", "www",
 })
 _SECRET_RE = re.compile(
-    r"(?i)(?:password|api[_-]?key|secret|auth[_-]?token|cookie)\s*[:=]|bearer\s+[a-z0-9._-]{12,}|sk-[a-z0-9_-]{12,}"
+    r"(?i)(?:password|api[_-]?key|secret|auth[_-]?token|cookie)\s*[:=]|(?<![a-z0-9_-])bearer\s+[a-z0-9._-]{12,}|(?<![a-z0-9_-])sk-[a-z0-9_-]{12,}"
 )
 
 
@@ -81,10 +82,25 @@ def _optional_nonnegative_number(value: Any, field: str, max_value: float | None
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field} must be a finite nonnegative number")
-    num = float(value)
+    try:
+        num = float(value)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(f"{field} must be a finite nonnegative number") from exc
     if not math.isfinite(num) or num < 0 or (max_value is not None and num > max_value):
         raise ValueError(f"{field} must be a finite nonnegative number" + (f" <= {max_value}" if max_value is not None else ""))
     return num
+
+
+def _canonical_page_url(raw_url: str, url_normalizer=None) -> str:
+    cleaned = _clean_text(raw_url, 2048)
+    if not cleaned:
+        raise ValueError("A public HTTP(S) URL is required")
+    normalized = url_normalizer(cleaned) if url_normalizer else cleaned
+    parsed = urllib.parse.urlsplit(normalized)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("URL must be public HTTP(S)")
+    path = parsed.path.rstrip("/") or "/"
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
 
 
 def recommend_route_decision(
@@ -94,7 +110,7 @@ def recommend_route_decision(
     serp_openness: str,
     leverage_type: str,
     existing_page_url: str = "",
-    existing_domain_fit: bool = True,
+    existing_domain_fit: bool | None = None,
 ) -> tuple[str, str]:
     """Deterministically recommend a route decision per Compact Keywords and #27."""
     if relevance_score is not None and relevance_score <= 3:
@@ -105,12 +121,14 @@ def recommend_route_decision(
         if funnel_stage in {"bofu", "mofu"}:
             return "short_video", "SERP is high-DA locked; test short-form video or parasite surface before building a standalone page."
         return "deprioritize", "TOFU query on a high-DA locked SERP; deprioritize."
-    if not existing_domain_fit:
-        if funnel_stage == "bofu" and serp_openness in {"open", "mixed"} and (relevance_score is None or relevance_score >= 7):
+    if existing_domain_fit is False:
+        if funnel_stage == "bofu" and serp_openness in {"open", "mixed"} and relevance_score is not None and relevance_score >= 7:
             return "new_niche_site", "High-relevance BOFU demand outside current domain scope with viable SERP openness; candidate for #27 niche-site proposal."
-        return "deprioritize", "Outside current domain scope without sufficient BOFU and SERP openness evidence for a new niche site."
+        return "deprioritize", "Outside current domain scope without confirmed relevance (>=7), BOFU intent, and viable SERP openness for a new niche site."
     if funnel_stage == "bofu":
-        return "new_page_existing_domain", "BOFU intent aligned with existing domain; default to a focused page on the existing site."
+        if existing_domain_fit is True:
+            return "new_page_existing_domain", "BOFU intent aligned with existing domain; default to a focused page on the existing site."
+        return "new_page_existing_domain", "BOFU intent; confirm domain fit before building (defaulting to existing domain per #27)."
     if funnel_stage == "mofu" and serp_openness in {"open", "mixed"}:
         return "new_page_existing_domain", "MOFU intent with viable SERP openness on an existing domain."
     if funnel_stage == "tofu" and leverage_type == "embeddable":
@@ -134,18 +152,22 @@ def qualify_opportunity(payload: dict[str, Any], *, url_normalizer=None) -> dict
     leverage_type = _choice(payload.get("leverage_type"), LEVERAGE_TYPES, "leverage_type")
     conversion_type = _choice(payload.get("conversion_type"), CONVERSION_TYPES, "conversion_type")
 
-    existing_domain_fit = payload.get("existing_domain_fit", True)
-    if not isinstance(existing_domain_fit, bool):
-        raise ValueError("existing_domain_fit must be a boolean")
+    raw_domain_fit = payload.get("existing_domain_fit", None)
+    if raw_domain_fit is not None and not isinstance(raw_domain_fit, bool):
+        raise ValueError("existing_domain_fit must be a boolean or omitted")
+    existing_domain_fit: bool | None = raw_domain_fit
 
     raw_existing_url = _clean_text(payload.get("existing_page_url"), 2048)
-    existing_page_url = url_normalizer(raw_existing_url) if raw_existing_url and url_normalizer else raw_existing_url
+    existing_page_url = _canonical_page_url(raw_existing_url, url_normalizer=url_normalizer) if raw_existing_url else ""
 
     search_volume = _optional_nonnegative_number(payload.get("search_volume"), "search_volume")
     difficulty = _optional_nonnegative_number(payload.get("difficulty"), "difficulty", max_value=100.0)
     source = _clean_text(payload.get("source"), 200)
     observed_at = _clean_text(payload.get("observed_at"), 10)
     notes = _clean_text(payload.get("notes"), 1000)
+
+    has_provenance = bool(source and observed_at)
+    present_status = "measured" if has_provenance else "recorded"
 
     recommended_route, route_reason = recommend_route_decision(
         funnel_stage=funnel_stage,
@@ -173,6 +195,8 @@ def qualify_opportunity(payload: dict[str, Any], *, url_normalizer=None) -> dict
         unknown_metrics.append("serp_openness")
     if leverage_type == "unknown":
         unknown_metrics.append("leverage_type")
+    if existing_domain_fit is None:
+        unknown_metrics.append("existing_domain_fit")
     if search_volume is None:
         unknown_metrics.append("search_volume")
     if difficulty is None:
@@ -183,17 +207,18 @@ def qualify_opportunity(payload: dict[str, Any], *, url_normalizer=None) -> dict
         "normalized_keyword": " ".join(keyword.lower().split()),
         "funnel_stage": funnel_stage,
         "relevance_score": relevance_score,
-        "relevance_status": "measured" if relevance_score is not None else "not_measured",
+        "relevance_status": present_status if relevance_score is not None else "not_measured",
         "serp_openness": serp_openness,
-        "serp_openness_status": "measured" if serp_openness != "unknown" else "not_measured",
+        "serp_openness_status": present_status if serp_openness != "unknown" else "not_measured",
         "leverage_type": leverage_type,
         "conversion_type": conversion_type,
         "existing_domain_fit": existing_domain_fit,
+        "existing_domain_fit_status": "recorded" if existing_domain_fit is not None else "not_measured",
         "existing_page_url": existing_page_url,
         "search_volume": search_volume,
-        "search_volume_status": "measured" if search_volume is not None else "not_measured",
+        "search_volume_status": present_status if search_volume is not None else "not_measured",
         "difficulty": difficulty,
-        "difficulty_status": "measured" if difficulty is not None else "not_measured",
+        "difficulty_status": present_status if difficulty is not None else "not_measured",
         "route_decision": route_decision,
         "recommended_route": recommended_route,
         "route_override": route_override,
@@ -216,23 +241,29 @@ def _stem_token(token: str) -> str:
     return token
 
 
-def _url_segments_and_tokens(url: str) -> tuple[str, list[str], set[str]]:
+def _tokenize_segment(segment: str) -> set[str]:
+    tokens: set[str] = set()
+    for part in re.findall(r"[a-z0-9]+", segment.lower()):
+        if len(part) < 2 or part.isdigit() or part in _STOPWORDS:
+            continue
+        tokens.add(_stem_token(part))
+    return tokens
+
+
+def _url_segments_and_tokens(url: str) -> tuple[str, list[str], set[str], set[str]]:
     parsed = urllib.parse.urlsplit(url.strip())
     path = urllib.parse.unquote(parsed.path or "/").strip("/")
     raw_segments = [seg for seg in path.split("/") if seg]
     clean_segments = []
-    tokens: set[str] = set()
+    all_tokens: set[str] = set()
     for seg in raw_segments:
         base = re.sub(r"\.(?:html?|php|aspx?|jsp)$", "", seg, flags=re.IGNORECASE).lower()
         if not base or base.isdigit() or base in _STRUCTURAL_SEGMENTS:
             continue
         clean_segments.append(base)
-        for part in re.findall(r"[a-z0-9]+", base):
-            if len(part) < 2 or part.isdigit() or part in _STOPWORDS:
-                continue
-            tokens.add(_stem_token(part))
-    hub = clean_segments[0] if len(clean_segments) >= 2 else (clean_segments[0] if clean_segments else "root")
-    return path or "/", clean_segments, tokens
+        all_tokens |= _tokenize_segment(base)
+    leaf_tokens = _tokenize_segment(clean_segments[-1]) if clean_segments else set()
+    return path or "/", clean_segments, all_tokens, leaf_tokens
 
 
 def _text_tokens(text: str) -> set[str]:
@@ -250,7 +281,12 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
-def diff_competitor_sitemaps(own_urls: list[str], competitor_urls: list[str]) -> dict[str, Any]:
+def diff_competitor_sitemaps(
+    own_urls: list[str],
+    competitor_urls: list[str],
+    *,
+    url_normalizer=None,
+) -> dict[str, Any]:
     """Compare supplied own URLs against competitor URLs to surface uncovered topic clusters."""
     if not isinstance(own_urls, list) or not isinstance(competitor_urls, list):
         raise ValueError("own_urls and competitor_urls must be lists of URL strings")
@@ -258,30 +294,40 @@ def diff_competitor_sitemaps(own_urls: list[str], competitor_urls: list[str]) ->
         raise ValueError(f"URL lists are limited to {MAX_SITEMAP_URLS} entries each")
 
     own_index = []
+    skipped_own = 0
     for raw in own_urls:
-        url = _clean_text(raw, 2048)
-        if not url:
+        url = _canonical_page_url(raw, url_normalizer=url_normalizer)
+        path, segs, all_tokens, leaf_tokens = _url_segments_and_tokens(url)
+        if not leaf_tokens:
+            skipped_own += 1
             continue
-        path, segs, tokens = _url_segments_and_tokens(url)
-        if tokens:
-            own_index.append({"url": url, "path": path, "slug": "/".join(segs), "tokens": tokens})
+        own_index.append({
+            "url": url,
+            "path": path,
+            "slug": "/".join(segs),
+            "hub": segs[0] if len(segs) >= 2 else "root",
+            "tokens": all_tokens,
+            "leaf_tokens": leaf_tokens,
+        })
 
     gaps = []
     partial_overlaps = []
     covered = []
     clusters: dict[str, list[dict[str, Any]]] = defaultdict(list)
     seen_comp = set()
+    skipped_comp = 0
 
     for raw in competitor_urls:
-        url = _clean_text(raw, 2048)
-        if not url or url in seen_comp:
+        url = _canonical_page_url(raw, url_normalizer=url_normalizer)
+        if url in seen_comp:
             continue
         seen_comp.add(url)
-        path, segs, tokens = _url_segments_and_tokens(url)
-        if not tokens:
+        path, segs, all_tokens, leaf_tokens = _url_segments_and_tokens(url)
+        if not leaf_tokens:
+            skipped_comp += 1
             continue
         slug = "/".join(segs)
-        hub = segs[0] if segs else "root"
+        hub = segs[0] if len(segs) >= 2 else (segs[0] if segs else "root")
 
         best_score = 0.0
         best_own = None
@@ -290,7 +336,7 @@ def diff_competitor_sitemaps(own_urls: list[str], competitor_urls: list[str]) ->
                 best_score = 1.0
                 best_own = own["url"]
                 break
-            score = _jaccard(tokens, own["tokens"])
+            score = _jaccard(leaf_tokens, own["leaf_tokens"])
             if score > best_score:
                 best_score = score
                 best_own = own["url"]
@@ -299,13 +345,14 @@ def diff_competitor_sitemaps(own_urls: list[str], competitor_urls: list[str]) ->
             "url": url,
             "path": "/" + path.lstrip("/"),
             "hub": hub,
-            "tokens": sorted(tokens),
+            "leaf_tokens": sorted(leaf_tokens),
+            "tokens": sorted(all_tokens),
             "overlap_score": round(best_score, 3),
             "closest_own_url": best_own,
         }
-        if best_score >= 0.6:
+        if best_score >= 0.8:
             covered.append(entry)
-        elif best_score >= 0.3:
+        elif best_score >= 0.55:
             partial_overlaps.append(entry)
         else:
             gaps.append(entry)
@@ -318,32 +365,47 @@ def diff_competitor_sitemaps(own_urls: list[str], competitor_urls: list[str]) ->
     return {
         "own_url_count": len(own_index),
         "competitor_url_count": len(gaps) + len(partial_overlaps) + len(covered),
+        "skipped_own_count": skipped_own,
+        "skipped_competitor_count": skipped_comp,
         "gap_count": len(gaps),
         "partial_overlap_count": len(partial_overlaps),
         "covered_count": len(covered),
         "clusters": cluster_summary,
         "gaps": gaps,
         "partial_overlaps": partial_overlaps,
+        "covered": covered,
         "provenance": "supplied_url_lists_no_network_fetch",
     }
 
 
-def audit_cannibalization(pages: list[dict[str, Any]]) -> dict[str, Any]:
+def _merge_sum(a: float | None, b: float | None) -> float | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return a + b
+
+
+def _merge_max(a: float | None, b: float | None) -> float | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return max(a, b)
+
+
+def audit_cannibalization(pages: list[dict[str, Any]], *, url_normalizer=None) -> dict[str, Any]:
     """Detect keyword/topic cannibalization pairs and zero-value prune candidates (G11)."""
     if not isinstance(pages, list):
         raise ValueError("pages must be a list of page objects")
     if len(pages) > MAX_AUDIT_PAGES:
         raise ValueError(f"Cannibalization audit is limited to {MAX_AUDIT_PAGES} pages")
 
-    normalized_pages = []
-    seen_urls = set()
+    merged: dict[str, dict[str, Any]] = {}
     for raw in pages:
         if not isinstance(raw, dict):
             raise ValueError("Each page entry must be an object")
-        url = _clean_text(raw.get("url"), 2048)
-        if not url or url in seen_urls:
-            continue
-        seen_urls.add(url)
+        url = _canonical_page_url(raw.get("url") or "", url_normalizer=url_normalizer)
         title = _clean_text(raw.get("title"), 300)
         h1 = _clean_text(raw.get("h1"), 300)
         raw_queries = raw.get("queries") or []
@@ -355,27 +417,53 @@ def audit_cannibalization(pages: list[dict[str, Any]]) -> dict[str, Any]:
         links_in = _optional_nonnegative_number(raw.get("links_in"), "links_in")
         word_count = _optional_nonnegative_number(raw.get("word_count"), "word_count")
 
-        _path, _segs, slug_tokens = _url_segments_and_tokens(url)
+        _path, _segs, slug_tokens, _leaf = _url_segments_and_tokens(url)
         tokens = slug_tokens | _text_tokens(title) | _text_tokens(h1)
-        normalized_pages.append({
-            "url": url,
-            "title": title,
-            "h1": h1,
-            "queries": queries,
-            "tokens": tokens,
-            "impressions": impressions,
-            "clicks": clicks,
-            "links_in": links_in,
-            "word_count": word_count,
-        })
 
-    def _strength(page: dict[str, Any]) -> tuple[float, float, float, float]:
+        if url in merged:
+            existing = merged[url]
+            existing["queries"] |= queries
+            existing["tokens"] |= tokens
+            if not existing["title"] and title:
+                existing["title"] = title
+            if not existing["h1"] and h1:
+                existing["h1"] = h1
+            existing["impressions"] = _merge_sum(existing["impressions"], impressions)
+            existing["clicks"] = _merge_sum(existing["clicks"], clicks)
+            existing["links_in"] = _merge_max(existing["links_in"], links_in)
+            existing["word_count"] = _merge_max(existing["word_count"], word_count)
+        else:
+            merged[url] = {
+                "url": url,
+                "title": title,
+                "h1": h1,
+                "queries": queries,
+                "tokens": tokens,
+                "impressions": impressions,
+                "clicks": clicks,
+                "links_in": links_in,
+                "word_count": word_count,
+            }
+
+    normalized_pages = [merged[u] for u in sorted(merged)]
+
+    def _strength_key(page: dict[str, Any]) -> tuple[int, float, int, float, int, float, str]:
         return (
-            page["clicks"] if page["clicks"] is not None else -1.0,
-            page["impressions"] if page["impressions"] is not None else -1.0,
-            page["links_in"] if page["links_in"] is not None else -1.0,
-            page["word_count"] if page["word_count"] is not None else -1.0,
+            1 if page["clicks"] is not None else 0,
+            page["clicks"] or 0.0,
+            1 if page["impressions"] is not None else 0,
+            page["impressions"] or 0.0,
+            1 if page["links_in"] is not None else 0,
+            page["links_in"] or 0.0,
+            # Tie-breaker: lexicographically earlier URL wins consistently regardless of input order
+            "",
         )
+
+    def _pick_primary(left: dict[str, Any], right: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        lk, rk = _strength_key(left), _strength_key(right)
+        if lk != rk:
+            return (left, right) if lk > rk else (right, left)
+        return (left, right) if left["url"] <= right["url"] else (right, left)
 
     overlaps = []
     for idx, left in enumerate(normalized_pages):
@@ -387,17 +475,19 @@ def audit_cannibalization(pages: list[dict[str, Any]]) -> dict[str, Any]:
                 continue
 
             reason = "shared_query" if shared_queries else "high_topic_overlap"
-            stronger, weaker = (left, right) if _strength(left) >= _strength(right) else (right, left)
-            weaker_zero_clicks = weaker["clicks"] is not None and weaker["clicks"] == 0
-            weaker_thin = weaker["word_count"] is not None and weaker["word_count"] < 300
-            stronger_has_signal = (stronger["clicks"] or 0) > 0 or (stronger["impressions"] or 0) > 0 or (stronger["links_in"] or 0) > 0
+            stronger, weaker = _pick_primary(left, right)
+            both_clicks_measured = stronger["clicks"] is not None and weaker["clicks"] is not None
 
-            if (weaker_zero_clicks or weaker_thin) and stronger_has_signal:
+            if both_clicks_measured and stronger["clicks"] > 0 and weaker["clicks"] == 0:
                 recommended_action = "consolidate_301"
-                action_note = f"Merge unique points into {stronger['url']} and 301-redirect {weaker['url']} after operator review."
+                thin_note = " (weaker page is also thin)" if (weaker["word_count"] is not None and weaker["word_count"] < 300) else ""
+                action_note = f"Merge unique points into {stronger['url']} and 301-redirect {weaker['url']} after operator review{thin_note}."
+            elif not both_clicks_measured:
+                recommended_action = "insufficient_data"
+                action_note = "Measure clicks/impressions in GSC for both URLs before consolidating or redirecting; review intent overlap manually."
             else:
                 recommended_action = "differentiate_intent"
-                action_note = "Both pages target overlapping intent; sharpen title/H1/angle or consolidate manually."
+                action_note = "Both pages have measured clicks or equal zero-click status; sharpen title/H1/angle or consolidate manually."
 
             overlaps.append({
                 "urls": [left["url"], right["url"]],
@@ -427,11 +517,15 @@ def audit_cannibalization(pages: list[dict[str, Any]]) -> dict[str, Any]:
             })
 
     overlaps.sort(key=lambda item: (0 if item["reason"] == "shared_query" else 1, -item["similarity"], item["urls"]))
+    total_overlaps = len(overlaps)
+    truncated = total_overlaps > MAX_RETURNED_OVERLAPS
     return {
         "page_count": len(normalized_pages),
-        "overlap_count": len(overlaps),
+        "overlap_count": min(total_overlaps, MAX_RETURNED_OVERLAPS),
+        "total_overlap_count": total_overlaps,
+        "truncated": truncated,
         "prune_candidate_count": len(prune_candidates),
-        "overlaps": overlaps,
+        "overlaps": overlaps[:MAX_RETURNED_OVERLAPS],
         "prune_candidates": prune_candidates,
         "provenance": "supplied_page_inventory_no_automatic_mutation",
     }

@@ -15,6 +15,7 @@ from discovery import (
     query_catalog,
 )
 from opportunities import (
+    MAX_RETURNED_OVERLAPS,
     audit_cannibalization,
     diff_competitor_sitemaps,
     qualify_opportunity,
@@ -93,6 +94,17 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
         self.assertEqual(item["link_priority_tier"], "tier_1_directories")
         self.assertEqual(item["link_priority_tier_number"], 1)
 
+        # Ordinary slugs containing "risk-", "task-", "desk-" must NOT trip the sk- secret regex.
+        for benign in (
+            "https://example.com/risk-assessment-checklist",
+            "https://example.com/task-management-software",
+            "https://example.com/desk-booking-software",
+        ):
+            saved = self.service.save_prospect(self.pid, {"url": benign, "kind": "resource"})
+            self.assertEqual(saved["url"], benign)
+        with self.assertRaises(ValueError):
+            self.service.save_prospect(self.pid, {"url": "https://example.com/", "notes": "token sk-1234567890abcdef"})
+
         overview = self.service.overview(self.pid)
         self.assertEqual(len(overview["link_priority_tiers"]), 7)
         self.assertEqual(len(overview["available_verticals"]), 5)
@@ -112,6 +124,7 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
             "relevance_score": 9,
             "serp_openness": "open",
             "leverage_type": "consumer",
+            "existing_domain_fit": True,
             "existing_page_url": "https://mediwells.com/glp-1-pricing",
         })
         self.assertEqual(expand["route_decision"], "expand_existing")
@@ -126,6 +139,9 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
             "conversion_type": "signup",
         })
         self.assertEqual(new_page["route_decision"], "new_page_existing_domain")
+        self.assertIsNone(new_page["existing_domain_fit"])
+        self.assertEqual(new_page["existing_domain_fit_status"], "not_measured")
+        self.assertIn("existing_domain_fit", new_page["unknown_metrics"])
         self.assertEqual(new_page["search_volume_status"], "not_measured")
         self.assertEqual(new_page["difficulty_status"], "not_measured")
         self.assertIn("search_volume", new_page["unknown_metrics"])
@@ -140,6 +156,16 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
             "existing_domain_fit": False,
         })
         self.assertEqual(niche["route_decision"], "new_niche_site")
+
+        # Unmeasured relevance_score with existing_domain_fit=False must NOT recommend new_niche_site.
+        niche_unmeasured = qualify_opportunity({
+            "keyword": "emergency tree removal cary nc",
+            "funnel_stage": "bofu",
+            "serp_openness": "open",
+            "existing_domain_fit": False,
+        })
+        self.assertEqual(niche_unmeasured["route_decision"], "deprioritize")
+        self.assertIn("relevance_score", niche_unmeasured["unknown_metrics"])
 
         video = qualify_opportunity({
             "keyword": "best health insurance comparison",
@@ -156,6 +182,7 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
             "relevance_score": 7,
             "serp_openness": "mixed",
             "leverage_type": "embeddable",
+            "existing_domain_fit": True,
         })
         self.assertEqual(embed["route_decision"], "new_page_existing_domain")
 
@@ -178,7 +205,15 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
         self.assertEqual(override["route_decision"], "new_page_existing_domain")
         self.assertTrue(override["route_override"])
 
-        # Unknown metrics stay explicitly unknown / not_measured
+        # Provenance distinguishes "recorded" (no source/date) from "measured" (source + observed_at)
+        measured = qualify_opportunity({
+            "keyword": "online dermatology visit",
+            "search_volume": 1200,
+            "source": "gsc",
+            "observed_at": "2026-12-27",
+        })
+        self.assertEqual(measured["search_volume_status"], "measured")
+
         minimal = qualify_opportunity({"keyword": "online dermatology visit"})
         self.assertEqual(minimal["funnel_stage"], "unknown")
         self.assertEqual(minimal["serp_openness"], "unknown")
@@ -195,16 +230,26 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
             {"keyword": "ok", "serp_openness": "easy"},
             {"keyword": "ok", "leverage_type": "viral"},
             {"keyword": "ok", "route_decision": "auto_publish"},
+            {"keyword": "ok", "search_volume": 10**400},
             {"keyword": "ok", "notes": "api_key=supersecret"},
+            {"keyword": "ok", "notes": "sk-1234567890abcdef"},
         ):
             with self.subTest(bad_payload=bad_payload), self.assertRaises(ValueError):
                 qualify_opportunity(bad_payload)
 
-    def test_opportunity_persistence_and_markdown_export(self):
-        saved = self.service.save_opportunity(
+    def test_opportunity_versioned_upsert_delete_and_markdown_export(self):
+        first = self.service.save_opportunity(
+            self.pid,
+            {"keyword": "Telehealth   GLP-1 Pricing"},
+        )
+        self.assertEqual(first["version"], 1)
+        self.assertEqual(first["funnel_stage"], "unknown")
+
+        updated = self.service.save_opportunity(
             self.pid,
             {
-                "keyword": "Telehealth   GLP-1 Pricing",
+                "keyword": "telehealth glp-1 pricing",
+                "expected_version": 1,
                 "funnel_stage": "bofu",
                 "relevance_score": 9,
                 "serp_openness": "open",
@@ -212,40 +257,74 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
                 "observed_at": "2026-12-27",
             },
         )
-        replay = self.service.save_opportunity(self.pid, {"keyword": "telehealth glp-1 pricing"})
-        self.assertEqual(saved["id"], replay["id"])
+        self.assertEqual(updated["id"], first["id"])
+        self.assertEqual(updated["created_at"], first["created_at"])
+        self.assertEqual(updated["version"], 2)
+        self.assertEqual(updated["funnel_stage"], "bofu")
+        self.assertEqual(updated["relevance_score"], 9)
+
+        with self.assertRaises(ValueError):
+            self.service.save_opportunity(self.pid, {"keyword": "telehealth glp-1 pricing", "expected_version": 1})
+
         listed = self.service.list_opportunities(self.pid)
         self.assertEqual(len(listed["opportunities"]), 1)
         self.assertIn("Qualified BOFU opportunities", self.service.export_markdown(self.pid))
 
-    def test_competitor_sitemap_diff_identifies_gaps_and_clusters(self):
+        deleted = self.service.delete_opportunity(self.pid, first["id"])
+        self.assertTrue(deleted["deleted"])
+        self.assertEqual(self.service.list_opportunities(self.pid)["opportunities"], [])
+        with self.assertRaises(KeyError):
+            self.service.delete_opportunity(self.pid, first["id"])
+
+    def test_competitor_sitemap_diff_separates_hub_and_leaf_siblings(self):
         own = [
             "https://mediwells.com/services/telehealth-weight-loss",
-            "https://mediwells.com/blog/glp-1-side-effects.html",
+            "https://mediwells.com/locations/emergency-plumber-austin",
+            "https://mediwells.com/alternatives/callrail",
+            "https://mediwells.com/risk-assessment-checklist",
         ]
         comp = [
             "https://competitor.example/services/telehealth-weight-loss",
+            "https://competitor.example/locations/emergency-plumber-dallas",
+            "https://competitor.example/alternatives/hubspot",
             "https://competitor.example/uses/tirzepatide-online-prescription",
             "https://competitor.example/uses/semaglutide-online-prescription",
-            "https://competitor.example/alternatives/hims-alternative",
         ]
         diff = diff_competitor_sitemaps(own, comp)
         self.assertEqual(diff["covered_count"], 1)
-        self.assertEqual(diff["gap_count"], 3)
+        self.assertEqual(len(diff["covered"]), 1)
+        self.assertEqual(diff["covered"][0]["url"], "https://competitor.example/services/telehealth-weight-loss")
+        # Both city sibling (dallas vs austin) and /alternatives/hubspot vs /alternatives/callrail MUST be gaps!
+        gap_urls = {g["url"] for g in diff["gaps"]}
+        self.assertIn("https://competitor.example/locations/emergency-plumber-dallas", gap_urls)
+        self.assertIn("https://competitor.example/alternatives/hubspot", gap_urls)
+        self.assertEqual(diff["gap_count"], 4)
         self.assertEqual(diff["clusters"][0]["hub"], "uses")
         self.assertEqual(diff["clusters"][0]["gap_count"], 2)
 
-    def test_cannibalization_audit_flags_overlaps_and_respects_unmeasured_metrics(self):
+        with self.assertRaises(ValueError):
+            self.service.sitemap_diff(self.pid, {"competitor_urls": comp})
+        with self.assertRaises(ValueError):
+            self.service.sitemap_diff(self.pid, {"own_urls": ["javascript:alert(1)"], "competitor_urls": comp})
+
+    def test_cannibalization_audit_respects_unmeasured_merges_duplicates_and_caps_output(self):
         pages = [
+            # Duplicate rows with trailing slash variant merge into one page (20 + 15 = 35 clicks)
             {
-                "url": "https://mediwells.com/uses/glp-1-telehealth",
+                "url": "https://mediwells.com/uses/glp-1-telehealth/",
                 "title": "GLP-1 Telehealth Pricing & Consultation",
                 "h1": "GLP-1 Telehealth Consultation",
                 "queries": ["glp-1 telehealth pricing"],
-                "impressions": 420,
-                "clicks": 35,
+                "impressions": 220,
+                "clicks": 20,
                 "links_in": 6,
                 "word_count": 900,
+            },
+            {
+                "url": "https://mediwells.com/uses/glp-1-telehealth",
+                "queries": ["online glp-1 prescription"],
+                "impressions": 200,
+                "clicks": 15,
             },
             {
                 "url": "https://mediwells.com/blog/glp-1-telehealth-pricing",
@@ -256,6 +335,22 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
                 "clicks": 0,
                 "links_in": 0,
                 "word_count": 210,
+            },
+            # Unmeasured clicks + thin content must NEVER trigger consolidate_301
+            {
+                "url": "https://mediwells.com/uses/task-management-guide",
+                "title": "Task Management Guide",
+                "h1": "Task Management Guide",
+                "queries": ["task management guide"],
+                "impressions": 5,
+                "clicks": 0,
+            },
+            {
+                "url": "https://mediwells.com/blog/task-management-guide",
+                "title": "Task Management Guide",
+                "h1": "Task Management Guide",
+                "queries": ["task management guide"],
+                "word_count": 150,
             },
             {
                 "url": "https://mediwells.com/old-promo",
@@ -272,15 +367,37 @@ class DiscoveryVerticalsAndBofuTests(unittest.TestCase):
             },
         ]
         report = audit_cannibalization(pages)
-        self.assertEqual(report["overlap_count"], 1)
-        overlap = report["overlaps"][0]
-        self.assertEqual(overlap["reason"], "shared_query")
-        self.assertEqual(overlap["recommended_action"], "consolidate_301")
-        self.assertEqual(overlap["primary_candidate"], "https://mediwells.com/uses/glp-1-telehealth")
-        self.assertFalse(overlap["automatic_mutation"])
+        self.assertEqual(report["page_count"], 6)
+        self.assertEqual(report["overlap_count"], 2)
+        self.assertFalse(report["truncated"])
+
+        by_query = {tuple(item["shared_queries"]): item for item in report["overlaps"]}
+        glp = by_query[("glp-1 telehealth pricing",)]
+        self.assertEqual(glp["recommended_action"], "consolidate_301")
+        self.assertEqual(glp["primary_candidate"], "https://mediwells.com/uses/glp-1-telehealth")
+        self.assertFalse(glp["automatic_mutation"])
+
+        unmeasured_pair = by_query[("task management guide",)]
+        self.assertEqual(unmeasured_pair["recommended_action"], "insufficient_data")
+
         # Only explicitly zero-measured page is a prune candidate; unmeasured page is NOT.
         self.assertEqual(report["prune_candidate_count"], 1)
         self.assertEqual(report["prune_candidates"][0]["url"], "https://mediwells.com/old-promo")
+
+        # Order-independence on equal-strength ties
+        tie_a = {"url": "https://mediwells.com/a-page", "queries": ["same query"], "clicks": 10}
+        tie_b = {"url": "https://mediwells.com/b-page", "queries": ["same query"], "clicks": 10}
+        r1 = audit_cannibalization([tie_a, tie_b])["overlaps"][0]
+        r2 = audit_cannibalization([tie_b, tie_a])["overlaps"][0]
+        self.assertEqual(r1["primary_candidate"], r2["primary_candidate"])
+        self.assertEqual(r1["recommended_action"], "differentiate_intent")
+
+        # Output cap on large shared-query clusters
+        many = [{"url": f"https://mediwells.com/p-{i}", "queries": ["shared query"]} for i in range(25)]
+        capped = audit_cannibalization(many)
+        self.assertEqual(capped["total_overlap_count"], 300)
+        self.assertEqual(capped["overlap_count"], MAX_RETURNED_OVERLAPS)
+        self.assertTrue(capped["truncated"])
 
 
 class DiscoveryVerticalsAndBofuApiTests(unittest.TestCase):
@@ -326,6 +443,10 @@ class DiscoveryVerticalsAndBofuApiTests(unittest.TestCase):
             listed = self.http.get(self.path + "/opportunities")
             self.assertEqual(listed.status, 200, listed.body)
             self.assertEqual(len(listed.json["opportunities"]), 1)
+
+            deleted = self.http.post(self.path + f"/opportunities/{saved.json['id']}/delete", {})
+            self.assertEqual(deleted.status, 200, deleted.body)
+            self.assertEqual(len(self.http.get(self.path + "/opportunities").json["opportunities"]), 0)
 
             diff = self.http.post(
                 self.path + "/sitemap-diff",

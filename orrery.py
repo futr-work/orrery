@@ -1348,6 +1348,10 @@ class Handler(BaseHTTPRequestHandler):
             action = self.server.discovery.review if match.group(3) == "review" else self.server.discovery.outcome
             self.json_response(action(match.group(1), match.group(2), payload))
             return
+        match = re.fullmatch(r"/api/projects/([^/]+)/discovery/opportunities/([^/]+)/delete", path)
+        if match:
+            self.json_response(self.server.discovery.delete_opportunity(match.group(1), match.group(2)))
+            return
         match = re.fullmatch(r"/api/projects/([^/]+)/workers/evidence-gaps", path)
         if match:
             self.json_response(self.server.workers.save_evidence_gap(match.group(1), payload))
