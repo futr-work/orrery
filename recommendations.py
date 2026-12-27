@@ -461,6 +461,101 @@ def hub_architecture_actions(scan: dict[str, Any], pages: list[dict[str, Any]]) 
     return actions
 
 
+_GENERIC_ANCHORS = frozenset({
+    "click here", "read more", "learn more", "here", "more", "link", "see more", "view more",
+})
+
+
+def anchor_text_actions(scan: dict[str, Any], pages: list[dict[str, Any]], brand: str = "", domain: str = "") -> list[dict[str, Any]]:
+    """Audit internal link anchor text diversity within a complete captured link graph."""
+    graph = scan.get("link_graph") or {}
+    if not graph.get("complete"):
+        return []
+    edges = graph.get("edges") or []
+    if not edges:
+        return []
+    eligible = {str(page.get("url") or ""): page for page in pages if investigation_candidate_page(page) and not excluded_route(str(page.get("url") or ""))}
+    linking_sources: set[str] = set()
+    generic_sources: list[tuple[str, str, str]] = []
+    by_dest: dict[str, list[tuple[str, str]]] = {}
+    brand_norm = re.sub(r"[^a-z0-9]+", " ", (brand or "").lower()).strip()
+    domain_norm = re.sub(r"[^a-z0-9]+", " ", (domain or "").lower().removeprefix("www.").split(".")[0]).strip()
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        src = str(edge.get("source_url") or "")
+        dst = str(edge.get("destination_url") or "")
+        if not src or not dst or src.rstrip("/") == dst.rstrip("/"):
+            continue
+        if src in eligible:
+            linking_sources.add(src)
+        anchor = clean_text(edge.get("anchor_text"), 100)
+        anchor_norm = re.sub(r"[^a-z0-9]+", " ", anchor.lower()).strip()
+        if not anchor_norm:
+            continue
+        if anchor_norm in _GENERIC_ANCHORS:
+            if src in eligible and dst in eligible:
+                generic_sources.append((src, dst, anchor))
+            continue
+        if src in eligible and dst in eligible and url_path(dst).strip("/"):
+            by_dest.setdefault(dst, []).append((src, anchor_norm))
+    total_linking_pages = max(len(linking_sources), 1)
+    actions: list[dict[str, Any]] = []
+    if len(generic_sources) >= 2:
+        affected = list(dict.fromkeys(src for src, _dst, _a in generic_sources))[:10]
+        ev = [
+            {"url": src, "field": "internal_anchor_text", "observed": f"'{anchor}' -> {dst}"}
+            for src, dst, anchor in generic_sources[:6]
+        ]
+        actions.append(action_record(
+            stable_id("action", "anchor-text-generic"),
+            "Replace generic internal link anchor text with descriptive topic terms",
+            f"Observed {len(generic_sources)} internal link(s) using generic anchors (such as 'read more' or 'click here') within this complete link graph.",
+            "Replace generic link labels with natural descriptive phrases drawn from the destination page's topic or target keyword cluster.",
+            "Re-scan and confirm internal links use descriptive anchor text reflecting each destination's topic.",
+            affected,
+            ev,
+            kind="anchor_text",
+            priority=3,
+            observation_status="supported_graph_observation",
+            suggested_guidance_ids=["TECH-04", "CONTENT-06"],
+        ))
+    repeated_dests: list[tuple[str, str, int, int]] = []
+    for dst, items in sorted(by_dest.items()):
+        distinct_sources = {src for src, _a in items}
+        # Suppress likely sitewide header/footer navigation links (present on >= 70% of linking eligible pages)
+        if len(distinct_sources) < 5 or (len(distinct_sources) / total_linking_pages) >= 0.7:
+            continue
+        counts: dict[str, int] = {}
+        for _src, anchor_norm in items:
+            counts[anchor_norm] = counts.get(anchor_norm, 0) + 1
+        top_anchor, top_count = max(counts.items(), key=lambda pair: pair[1])
+        if top_anchor in {brand_norm, domain_norm, "home"}:
+            continue
+        if top_count / len(items) >= 0.8:
+            repeated_dests.append((dst, top_anchor, top_count, len(items)))
+    if repeated_dests:
+        affected = [dst for dst, _a, _c, _t in repeated_dests[:10]]
+        ev = [
+            {"url": dst, "field": "internal_anchor_text", "observed": f"'{top_anchor}' used on {top_count}/{total} incoming links"}
+            for dst, top_anchor, top_count, total in repeated_dests[:6]
+        ]
+        actions.append(action_record(
+            stable_id("action", "anchor-text-repetition"),
+            "Diversify over-repeated contextual internal anchor text",
+            f"{len(repeated_dests)} destination page(s) receive 80%+ identical likely-contextual internal anchor text across 5+ linking pages.",
+            "Vary contextual internal anchors naturally using secondary terms from each destination's topic cluster while keeping global navigation labels consistent.",
+            "Re-scan and confirm contextual incoming internal anchors reflect natural descriptive variations.",
+            affected,
+            ev,
+            kind="anchor_text",
+            priority=3,
+            observation_status="supported_graph_observation",
+            suggested_guidance_ids=["TECH-04", "CONTENT-06"],
+        ))
+    return actions
+
+
 def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, Any] | None = None) -> dict[str, Any]:
     from knowledge import MAX_PAGE_REVIEWS, knowledge_summary, page_review
 
@@ -508,6 +603,7 @@ def build_scan_recommendations(scan: dict[str, Any] | None, project: dict[str, A
     actions.extend(internal_link_actions(scan, trusted_pages, brand, domain))
     actions.extend(deep_click_depth_actions(scan, trusted_pages))
     actions.extend(hub_architecture_actions(scan, trusted_pages))
+    actions.extend(anchor_text_actions(scan, trusted_pages, brand, domain))
     actions.extend(finding_actions(scan, trusted_pages))
     for item in native_review.get("findings") or []:
         extra = {key: value for key, value in item.items() if key not in {"id", "title", "reason", "proposed_action", "verification_plan", "affected_urls", "evidence"}}
