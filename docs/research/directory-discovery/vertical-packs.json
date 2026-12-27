@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "status": "curated_unverified",
+  "provenance": "operator_curated_portfolio_verticals",
+  "caveat": "Curated starting candidates only. Every listing requires manual operator verification of relevance, terms, and submission rules before action.",
+  "verticals": {
+    "telehealth_healthcare": {
+      "label": "Telehealth & Healthcare",
+      "description": "Clinical, telehealth, provider, and patient-trust directories.",
+      "candidates": [
+        {"name": "Healthgrades", "domain": "healthgrades.com", "url": "https://www.healthgrades.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Provider and clinic profile directory"},
+        {"name": "Zocdoc", "domain": "zocdoc.com", "url": "https://www.zocdoc.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Patient booking and telehealth provider directory"},
+        {"name": "WebMD Care", "domain": "doctor.webmd.com", "url": "https://doctor.webmd.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Physician and practice directory"},
+        {"name": "Vitals", "domain": "vitals.com", "url": "https://www.vitals.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Doctor and healthcare facility listings"},
+        {"name": "Psychology Today", "domain": "psychologytoday.com", "url": "https://www.psychologytoday.com/us/therapists", "kind": "directory", "link_priority_tier": 1, "notes": "Behavioral health and telehealth clinician directory"},
+        {"name": "Doximity", "domain": "doximity.com", "url": "https://www.doximity.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Verified medical professional network"},
+        {"name": "BBB Healthcare", "domain": "bbb.org", "url": "https://www.bbb.org/", "kind": "directory", "link_priority_tier": 1, "notes": "Trust and accreditation profile for telehealth brands"},
+        {"name": "Trustpilot", "domain": "trustpilot.com", "url": "https://www.trustpilot.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Verified customer reviews and brand trust signal"},
+        {"name": "Healthline / Medical News Expert Quotes", "domain": "qwoted.com", "url": "https://www.qwoted.com/", "kind": "resource", "link_priority_tier": 3, "notes": "Clinician expert quote requests for health journalists"},
+        {"name": "Health Podcast Guesting", "domain": "podmatch.com", "url": "https://podmatch.com/", "kind": "community", "link_priority_tier": 5, "notes": "Niche healthcare and wellness podcast guest matching"}
+      ]
+    },
+    "insurance_finance": {
+      "label": "Insurance & Finance",
+      "description": "Insurance comparison, brokerage, fintech, and financial trust directories.",
+      "candidates": [
+        {"name": "Trusted Choice", "domain": "trustedchoice.com", "url": "https://www.trustedchoice.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Independent insurance agency directory"},
+        {"name": "Clearsurance", "domain": "clearsurance.com", "url": "https://clearsurance.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Consumer insurance ratings and company directory"},
+        {"name": "ConsumerAffairs", "domain": "consumeraffairs.com", "url": "https://www.consumeraffairs.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Insurance and personal finance brand profiles"},
+        {"name": "BBB Financial & Insurance", "domain": "bbb.org", "url": "https://www.bbb.org/", "kind": "directory", "link_priority_tier": 1, "notes": "Business trust profile for financial services"},
+        {"name": "Trustpilot Finance", "domain": "trustpilot.com", "url": "https://www.trustpilot.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Review profile for insurance and financing brands"},
+        {"name": "Crunchbase", "domain": "crunchbase.com", "url": "https://www.crunchbase.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Company entity profile for fintech and insurtech"},
+        {"name": "Clutch Financial Services", "domain": "clutch.co", "url": "https://clutch.co/", "kind": "directory", "link_priority_tier": 1, "notes": "B2B financial and advisory provider directory"},
+        {"name": "Featured Expert Quotes", "domain": "featured.com", "url": "https://featured.com/", "kind": "resource", "link_priority_tier": 3, "notes": "Expert Q&A placements in personal finance publications"},
+        {"name": "Personal Finance Podcasts", "domain": "listennotes.com", "url": "https://www.listennotes.com/", "kind": "community", "link_priority_tier": 5, "notes": "Research niche insurance and personal finance podcasts"},
+        {"name": "Interactive Rate/Quote Calculator Embeds", "domain": "producthunt.com", "url": "https://www.producthunt.com/", "kind": "directory", "link_priority_tier": 6, "notes": "Launch embeddable insurance or financing calculators as linkable assets"}
+      ]
+    },
+    "local_home_services": {
+      "label": "Local Home Services",
+      "description": "Local citations, trade directories, and neighborhood service platforms.",
+      "candidates": [
+        {"name": "Google Business Profile", "domain": "business.google.com", "url": "https://business.google.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Primary local map pack and NAP citation"},
+        {"name": "Apple Business Connect", "domain": "businessconnect.apple.com", "url": "https://businessconnect.apple.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Apple Maps place card and local citation"},
+        {"name": "Bing Places", "domain": "bingplaces.com", "url": "https://www.bingplaces.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Bing and Copilot local business citation"},
+        {"name": "Yelp Business", "domain": "biz.yelp.com", "url": "https://biz.yelp.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Local service reviews and NAP consistency"},
+        {"name": "Nextdoor Business", "domain": "business.nextdoor.com", "url": "https://business.nextdoor.com/", "kind": "community", "link_priority_tier": 1, "notes": "Neighborhood recommendations for local trades"},
+        {"name": "Angi", "domain": "angi.com", "url": "https://www.angi.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Home services contractor directory"},
+        {"name": "Thumbtack", "domain": "thumbtack.com", "url": "https://www.thumbtack.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Local home service pro directory"},
+        {"name": "Houzz", "domain": "houzz.com", "url": "https://www.houzz.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Roofing, plumbing, and remodeling pro directory"},
+        {"name": "Better Business Bureau", "domain": "bbb.org", "url": "https://www.bbb.org/", "kind": "directory", "link_priority_tier": 1, "notes": "Local contractor trust citation"},
+        {"name": "Local Chamber of Commerce", "domain": "uschamber.com", "url": "https://www.uschamber.com/co/chambers", "kind": "resource", "link_priority_tier": 4, "notes": "Local chamber directory and community event sponsorships"}
+      ]
+    },
+    "spiritual_wellness": {
+      "label": "Spiritual, Wellness & Reference",
+      "description": "Mindfulness, faith/scripture, holistic wellness, and embeddable reference directories.",
+      "candidates": [
+        {"name": "Wellness.com", "domain": "wellness.com", "url": "https://www.wellness.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Holistic wellness resource and brand directory"},
+        {"name": "Goodreads", "domain": "goodreads.com", "url": "https://www.goodreads.com/", "kind": "community", "link_priority_tier": 1, "notes": "Reference, spiritual, and devotional publication profiles"},
+        {"name": "Pinterest Business", "domain": "business.pinterest.com", "url": "https://business.pinterest.com/", "kind": "community", "link_priority_tier": 2, "notes": "Visual discovery for quotes, verses, and wellness guides"},
+        {"name": "Substack Directory", "domain": "substack.com", "url": "https://substack.com/", "kind": "community", "link_priority_tier": 2, "notes": "Niche newsletter discovery for wellness and faith audiences"},
+        {"name": "Meetup Wellness & Mindfulness", "domain": "meetup.com", "url": "https://www.meetup.com/", "kind": "community", "link_priority_tier": 4, "notes": "Local and virtual mindfulness/study groups"},
+        {"name": "Eventbrite Wellness", "domain": "eventbrite.com", "url": "https://www.eventbrite.com/", "kind": "resource", "link_priority_tier": 4, "notes": "Workshops, retreats, and community events"},
+        {"name": "Apple Podcasts Directory", "domain": "podcastsconnect.apple.com", "url": "https://podcastsconnect.apple.com/", "kind": "directory", "link_priority_tier": 5, "notes": "Audio companion or guest appearances in spirituality/wellness"},
+        {"name": "Embeddable Verse/Quote Card Widget", "domain": "wordpress.org", "url": "https://wordpress.org/plugins/", "kind": "resource", "link_priority_tier": 6, "notes": "Embeddable daily verse or reference card for church/wellness blogs"}
+      ]
+    },
+    "b2b_saas_devtools": {
+      "label": "B2B SaaS & DevTools",
+      "description": "Software review platforms, developer ecosystems, and launch platforms.",
+      "candidates": [
+        {"name": "G2", "domain": "g2.com", "url": "https://www.g2.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Primary B2B SaaS category and comparison directory"},
+        {"name": "Capterra", "domain": "capterra.com", "url": "https://www.capterra.com/", "kind": "directory", "link_priority_tier": 1, "notes": "B2B software directory and buyer reviews"},
+        {"name": "GetApp", "domain": "getapp.com", "url": "https://www.getapp.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Gartner Digital Markets SaaS directory"},
+        {"name": "TrustRadius", "domain": "trustradius.com", "url": "https://www.trustradius.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Enterprise B2B software review directory"},
+        {"name": "AlternativeTo", "domain": "alternativeto.net", "url": "https://alternativeto.net/", "kind": "directory", "link_priority_tier": 1, "notes": "BOFU software alternatives directory"},
+        {"name": "SaaSHub", "domain": "saashub.com", "url": "https://www.saashub.com/", "kind": "directory", "link_priority_tier": 1, "notes": "Independent software alternatives and categories"},
+        {"name": "Product Hunt", "domain": "producthunt.com", "url": "https://www.producthunt.com/", "kind": "directory", "link_priority_tier": 2, "notes": "Launch platform for SaaS and developer tools"},
+        {"name": "Hacker News Show HN", "domain": "news.ycombinator.com", "url": "https://news.ycombinator.com/show", "kind": "community", "link_priority_tier": 2, "notes": "Developer launch showcase (manual, high-signal only)"},
+        {"name": "GitHub Marketplace", "domain": "github.com", "url": "https://github.com/marketplace", "kind": "directory", "link_priority_tier": 2, "notes": "Developer tooling and integration directory"},
+        {"name": "SourceForge", "domain": "sourceforge.net", "url": "https://sourceforge.net/software/", "kind": "directory", "link_priority_tier": 1, "notes": "B2B and open-source software comparison directory"}
+      ]
+    }
+  }
+}

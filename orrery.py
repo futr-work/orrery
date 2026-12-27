@@ -36,7 +36,7 @@ from measurement import (
     MeasurementService,
     MeasurementUnavailableError,
 )
-from discovery import DiscoveryService
+from discovery import DiscoveryService, query_catalog
 from worker_integration import WorkerIntegrationService
 
 
@@ -1153,16 +1153,19 @@ class Handler(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/api/projects/([^/]+)/discovery/catalog", path)
         if match:
             self.server.store.get_project(match.group(1))
-            query = (urllib.parse.parse_qs(parsed.query).get("q") or [""])[0].strip().lower()
-            if len(query) > 120:
-                raise ValueError("catalog query is limited to 120 characters")
-            catalog_path = Path(__file__).resolve().parent / "docs/research/directory-discovery/candidates.json"
-            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-            candidates = [row for row in catalog["candidates"]
-                          if query in row["domain"].lower() or query in row["url"].lower()]
-            self.json_response({"candidates": candidates[:10], "total": len(candidates),
-                                "limit": 10, "status": "historical_unverified",
-                                "source_url": catalog["source_url"], "source_commit": catalog["source_commit"]})
+            qs = urllib.parse.parse_qs(parsed.query)
+            query = (qs.get("q") or [""])[0].strip()
+            vertical = (qs.get("vertical") or [""])[0].strip()
+            raw_limit = (qs.get("limit") or ["10"])[0].strip()
+            try:
+                limit = int(raw_limit)
+            except ValueError as exc:
+                raise ValueError("catalog limit must be an integer between 1 and 25") from exc
+            self.json_response(query_catalog(query=query, vertical=vertical, limit=limit))
+            return
+        match = re.fullmatch(r"/api/projects/([^/]+)/discovery/opportunities", path)
+        if match:
+            self.json_response(self.server.discovery.list_opportunities(match.group(1)))
             return
         match = re.fullmatch(r"/api/projects/([^/]+)/discovery(/export)?", path)
         if match:
@@ -1328,13 +1331,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.json_response(self.server.measurement.record(payload))
             return
-        match = re.fullmatch(r"/api/projects/([^/]+)/discovery/(queries|prospects|approve|inspect|snapshots)", path)
+        match = re.fullmatch(r"/api/projects/([^/]+)/discovery/(queries|prospects|approve|inspect|snapshots|opportunities|sitemap-diff|cannibalization)", path)
         if match:
             actions = {"queries": self.server.discovery.queries,
                        "prospects": self.server.discovery.save_prospect,
                        "approve": self.server.discovery.approve,
                        "inspect": self.server.discovery.inspect,
-                       "snapshots": self.server.discovery.import_snapshot}
+                       "snapshots": self.server.discovery.import_snapshot,
+                       "opportunities": self.server.discovery.save_opportunity,
+                       "sitemap-diff": self.server.discovery.sitemap_diff,
+                       "cannibalization": self.server.discovery.cannibalization_audit}
             self.json_response(actions[match.group(2)](match.group(1), payload))
             return
         match = re.fullmatch(r"/api/projects/([^/]+)/discovery/prospects/([^/]+)/(review|outcome)", path)
