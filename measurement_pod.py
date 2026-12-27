@@ -132,24 +132,38 @@ _QUERY_STOPWORDS = frozenset({
 })
 
 
+_STRUCTURAL_SLUG_TOKENS = frozenset({
+    "blog", "blogs", "post", "posts", "page", "pages", "product", "products",
+    "category", "categories", "tag", "tags", "index", "html", "htm", "php",
+    "en", "us", "uk", "ca", "au",
+})
+
+
 def _stem_token(tok: str) -> str:
-    if len(tok) > 5 and tok.endswith("ing"):
-        return tok[:-3]
-    if len(tok) > 4 and tok.endswith("ed"):
-        return tok[:-2]
-    if len(tok) > 4 and tok.endswith("es"):
-        return tok[:-2]
-    if len(tok) > 3 and tok.endswith("s"):
-        return tok[:-1]
+    if len(tok) > 4 and tok.endswith("ies"):
+        tok = tok[:-3] + "y"
+    elif len(tok) > 5 and tok.endswith("ing"):
+        tok = tok[:-3]
+    elif len(tok) > 4 and tok.endswith("ed"):
+        tok = tok[:-2]
+    elif len(tok) > 4 and re.search(r"(?:ss|x|z|ch|sh)es$", tok):
+        tok = tok[:-2]
+    elif len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        tok = tok[:-1]
+    if len(tok) > 3 and tok.endswith("e"):
+        tok = tok[:-1]
     return tok
 
 
-def _meaningful_tokens(text: str) -> set[str]:
-    return {
-        _stem_token(tok)
-        for tok in re.findall(r"[a-z0-9]+", (text or "").lower())
-        if len(tok) >= 2 and tok not in _QUERY_STOPWORDS and not tok.isdigit()
-    }
+def _meaningful_tokens(text: str, *, drop_structural: bool = False) -> set[str]:
+    out: set[str] = set()
+    for tok in re.findall(r"[a-z0-9]+", (text or "").lower()):
+        if len(tok) < 2 or tok in _QUERY_STOPWORDS or tok.isdigit():
+            continue
+        if drop_structural and tok in _STRUCTURAL_SLUG_TOKENS:
+            continue
+        out.add(_stem_token(tok))
+    return out
 
 
 def classify_striking_distance(query_rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -174,11 +188,14 @@ def classify_striking_distance(query_rows: list[dict[str, Any]]) -> dict[str, An
         target_url = row.get("related") if isinstance(row.get("related"), str) else None
         parsed_url = urllib.parse.urlparse(target_url) if target_url else None
         url_path = parsed_url.path if parsed_url else ""
-        host_stem = (parsed_url.hostname or "").lower().removeprefix("www.").split(".")[0] if parsed_url else ""
+        host_parts = [p for p in (parsed_url.hostname or "").lower().removeprefix("www.").split(".") if p] if parsed_url else []
+        reg_label = host_parts[-2] if len(host_parts) >= 2 else (host_parts[0] if host_parts else "")
+        brand_compact = re.sub(r"[^a-z0-9]+", "", reg_label)
+        query_compact = re.sub(r"[^a-z0-9]+", "", query_label.lower())
         ascii_query = query_label.isascii()
         q_tokens = _meaningful_tokens(query_label)
-        u_tokens = _meaningful_tokens(url_path)
-        is_branded = bool(host_stem and len(host_stem) >= 3 and _stem_token(host_stem) in q_tokens)
+        u_tokens = _meaningful_tokens(url_path, drop_structural=True)
+        is_branded = bool(brand_compact and len(brand_compact) >= 3 and brand_compact in query_compact)
         has_descriptive_slug = bool(u_tokens)
         possible_mismatch = bool(
             ascii_query
