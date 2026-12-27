@@ -14,19 +14,43 @@ import threading
 import urllib.parse
 import uuid
 from contextlib import closing
+from pathlib import Path
 from typing import Any
 
+from opportunities import (
+    CONVERSION_TYPES,
+    FUNNEL_STAGES,
+    LEVERAGE_TYPES,
+    ROUTE_DECISIONS,
+    SERP_OPENNESS,
+    audit_cannibalization,
+    diff_competitor_sitemaps,
+    qualify_opportunity,
+)
 from providers import fetch_public_document
 
 GATE_FIELDS = ("relevance", "discovery", "governance", "paid", "network", "automation", "reciprocal")
 KINDS = {"directory", "resource", "guest_post", "community"}
 METRICS = {"estimated_visits", "keyword_volume", "referring_domains", "payment_intent_visits"}
 OUTCOMES = {"submitted", "awaiting_approval", "awaiting_email_verification", "published", "outcome_unknown", "failed", "removed"}
+LINK_PRIORITY_TIERS = (
+    {"tier": 1, "slug": "tier_1_directories", "label": "1. Directories"},
+    {"tier": 2, "slug": "tier_2_launch_platforms", "label": "2. Launch platforms"},
+    {"tier": 3, "slug": "tier_3_expert_quotes", "label": "3. Expert quotes"},
+    {"tier": 4, "slug": "tier_4_events_meetups", "label": "4. Events & meetups"},
+    {"tier": 5, "slug": "tier_5_podcasts", "label": "5. Podcasts"},
+    {"tier": 6, "slug": "tier_6_linkable_assets", "label": "6. Linkable assets & embeds"},
+    {"tier": 7, "slug": "tier_7_press_kit_pr", "label": "7. Press kit & selective PR"},
+)
+_TIER_BY_NUM = {item["tier"]: item for item in LINK_PRIORITY_TIERS}
+_TIER_BY_SLUG = {item["slug"]: item for item in LINK_PRIORITY_TIERS}
 MAX_PROSPECTS = 200
+MAX_OPPORTUNITIES = 200
 MAX_BATCH = 10
 MAX_EVENTS = 200
 MAX_SNAPSHOTS = 100
-SECRET = re.compile(r"(?i)(?:password|api[_-]?key|secret|auth[_-]?token|cookie)\s*[:=]|bearer\s+[a-z0-9._-]{12,}|sk-[a-z0-9_-]{12,}")
+_CATALOG_DIR = Path(__file__).resolve().parent / "docs/research/directory-discovery"
+SECRET = re.compile(r"(?i)(?:password|api[_-]?key|secret|auth[_-]?token|cookie)\s*[:=]|(?<![a-z0-9_-])bearer\s+[a-z0-9._-]{12,}|(?<![a-z0-9_-])sk-[a-z0-9_-]{12,}")
 SENSITIVE_QUERY = re.compile(r"(?i)(?:token|secret|password|authorization|api[_-]?key|cookie|session|signature|credential|code|email)")
 
 
@@ -96,6 +120,127 @@ def _date(value):
     return value
 
 
+def normalize_priority_tier(value: Any) -> dict[str, Any] | None:
+    """Validate and normalize a 7-tier link-building priority tag (1..7 or canonical slug)."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise ValueError("link_priority_tier must be an integer 1-7 or a valid tier slug")
+    if isinstance(value, int):
+        if value not in _TIER_BY_NUM:
+            raise ValueError("link_priority_tier must be an integer 1-7 or a valid tier slug")
+        return dict(_TIER_BY_NUM[value])
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned.isdigit() and int(cleaned) in _TIER_BY_NUM:
+            return dict(_TIER_BY_NUM[int(cleaned)])
+        if cleaned in _TIER_BY_SLUG:
+            return dict(_TIER_BY_SLUG[cleaned])
+    raise ValueError("link_priority_tier must be an integer 1-7 or a valid tier slug")
+
+
+def load_vertical_packs() -> dict[str, Any]:
+    path = _CATALOG_DIR / "vertical-packs.json"
+    if not path.exists():
+        return {"version": 1, "status": "curated_unverified", "verticals": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("verticals"), dict):
+            return {"version": 1, "status": "curated_unverified", "verticals": {}}
+        return data
+    except (OSError, json.JSONDecodeError):
+        return {"version": 1, "status": "curated_unverified", "verticals": {}}
+
+
+def available_verticals() -> list[dict[str, Any]]:
+    packs = load_vertical_packs().get("verticals", {})
+    return [
+        {"slug": slug, "label": info["label"], "description": info.get("description", ""), "count": len(info.get("candidates", []))}
+        for slug, info in packs.items()
+    ]
+
+
+def query_catalog(query: str = "", vertical: str = "", limit: int = 10) -> dict[str, Any]:
+    """Search the Flaq AI historical catalog or curated portfolio vertical directory packs."""
+    q = _text(query, 120).lower()
+    vert = _text(vertical, 60).lower()
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 25:
+        raise ValueError("catalog limit must be an integer between 1 and 25")
+
+    packs_doc = load_vertical_packs()
+    verticals_map = packs_doc.get("verticals", {})
+    vert_summary = available_verticals()
+
+    if not vert or vert == "flaq_ai":
+        catalog_path = _CATALOG_DIR / "candidates.json"
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        candidates = [
+            row for row in catalog["candidates"]
+            if q in row["domain"].lower() or q in row["url"].lower()
+        ]
+        return {
+            "candidates": candidates[:limit],
+            "total": len(candidates),
+            "limit": limit,
+            "status": "historical_unverified",
+            "source_url": catalog["source_url"],
+            "source_commit": catalog["source_commit"],
+            "vertical": "flaq_ai",
+            "available_verticals": vert_summary,
+        }
+
+    def _enrich(slug: str, row: dict[str, Any]) -> dict[str, Any]:
+        tier = normalize_priority_tier(row.get("link_priority_tier"))
+        return {
+            **row,
+            "vertical": slug,
+            "link_priority_tier": tier["slug"] if tier else None,
+            "link_priority_tier_number": tier["tier"] if tier else None,
+            "status": "curated_unverified",
+        }
+
+    if vert == "all":
+        combined = []
+        for slug, info in verticals_map.items():
+            for row in info.get("candidates", []):
+                if q in row["domain"].lower() or q in row["url"].lower() or q in row.get("name", "").lower() or q in row.get("notes", "").lower():
+                    combined.append(_enrich(slug, row))
+        catalog_path = _CATALOG_DIR / "candidates.json"
+        if catalog_path.exists():
+            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            for row in catalog["candidates"]:
+                if q in row["domain"].lower() or q in row["url"].lower():
+                    combined.append({**row, "vertical": "flaq_ai", "status": "historical_unverified"})
+        return {
+            "candidates": combined[:limit],
+            "total": len(combined),
+            "limit": limit,
+            "status": "curated_unverified",
+            "vertical": "all",
+            "available_verticals": vert_summary,
+        }
+
+    if vert not in verticals_map:
+        raise ValueError("Unknown directory vertical pack")
+
+    pack = verticals_map[vert]
+    matches = [
+        _enrich(vert, row)
+        for row in pack.get("candidates", [])
+        if q in row["domain"].lower() or q in row["url"].lower() or q in row.get("name", "").lower() or q in row.get("notes", "").lower()
+    ]
+    return {
+        "candidates": matches[:limit],
+        "total": len(matches),
+        "limit": limit,
+        "status": packs_doc.get("status", "curated_unverified"),
+        "provenance": packs_doc.get("provenance", "operator_curated_portfolio_verticals"),
+        "vertical": vert,
+        "vertical_label": pack["label"],
+        "available_verticals": vert_summary,
+    }
+
+
 class DiscoveryService:
     def __init__(self, store, fetcher=None):
         self.store = store
@@ -107,6 +252,7 @@ class DiscoveryService:
         with self.store._lock, closing(self.store._connect()) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS discovery_prospects (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, dedup_key TEXT NOT NULL, data_json TEXT NOT NULL, UNIQUE(project_id,dedup_key))")
             conn.execute("CREATE TABLE IF NOT EXISTS discovery_snapshots (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, client_request_id TEXT NOT NULL, data_json TEXT NOT NULL, UNIQUE(project_id,client_request_id))")
+            conn.execute("CREATE TABLE IF NOT EXISTS discovery_opportunities (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, dedup_key TEXT NOT NULL, data_json TEXT NOT NULL, UNIQUE(project_id,dedup_key))")
 
     def _get(self, conn, project_id, prospect_id):
         row = conn.execute("SELECT data_json FROM discovery_prospects WHERE project_id=? AND id=?", (project_id, prospect_id)).fetchone()
@@ -148,7 +294,8 @@ class DiscoveryService:
         with self.store._lock, closing(self.store._connect()) as conn:
             prospects = [json.loads(r[0]) for r in conn.execute("SELECT data_json FROM discovery_prospects WHERE project_id=? ORDER BY rowid DESC", (project_id,))]
             snapshots = [json.loads(r[0]) for r in conn.execute("SELECT data_json FROM discovery_snapshots WHERE project_id=? ORDER BY rowid DESC", (project_id,))]
-        return {"project_id": project_id, "prospects": prospects, "snapshots": snapshots, "gate_fields": list(GATE_FIELDS), "limits": {"max_batch": MAX_BATCH, "max_prospects": MAX_PROSPECTS, "csv_bytes": 50000, "csv_rows": 200}, "capabilities": {"columbus_connected": False, "automatic_submission": False, "recurring_collection": False}, "provenance": "operator_records_and_user_imports"}
+            opportunities = [json.loads(r[0]) for r in conn.execute("SELECT data_json FROM discovery_opportunities WHERE project_id=? ORDER BY rowid DESC", (project_id,))]
+        return {"project_id": project_id, "prospects": prospects, "snapshots": snapshots, "opportunities": opportunities, "gate_fields": list(GATE_FIELDS), "link_priority_tiers": [dict(t) for t in LINK_PRIORITY_TIERS], "available_verticals": available_verticals(), "limits": {"max_batch": MAX_BATCH, "max_prospects": MAX_PROSPECTS, "max_opportunities": MAX_OPPORTUNITIES, "csv_bytes": 50000, "csv_rows": 200}, "capabilities": {"columbus_connected": False, "automatic_submission": False, "recurring_collection": False}, "provenance": "operator_records_and_user_imports"}
 
     def queries(self, project_id, payload):
         self.store.get_project(project_id)
@@ -160,6 +307,15 @@ class DiscoveryService:
         suffix = (" " + market.replace('"', " ")) if market else ""
         templates = [("resource", "Resource pages", f'{topic} inurl:resources{suffix}'), ("resource", "Submission-friendly link pages", f'{topic} inurl:links "submit"{suffix}'), ("guest_post", "Contributor guidelines", f'{topic} "guest post guidelines"{suffix}'), ("guest_post", "Write for us", f'{topic} "write for us"{suffix}'), ("directory", "Relevant product directories", f'{topic} "submit" "directory"{suffix}')]
         queries = [{"kind": kind, "label": label, "query": q, "url": "https://www.google.com/search?" + urllib.parse.urlencode({"q": q})} for kind, label, q in templates]
+        if payload.get("include_tier_queries") is True:
+            tier_templates = [
+                ("resource", "Expert quote & journalist requests", f'{topic} "expert quotes" OR "seeking experts"{suffix}', "tier_3_expert_quotes"),
+                ("community", "Local meetups & industry events", f'{topic} "meetup" OR "conference" "sponsors"{suffix}', "tier_4_events_meetups"),
+                ("community", "Niche podcast guesting", f'{topic} "podcast" "guest" OR "be a guest"{suffix}', "tier_5_podcasts"),
+                ("resource", "Press kits & data citations", f'{topic} "statistics" OR "study" "press"{suffix}', "tier_7_press_kit_pr"),
+            ]
+            for kind, label, q, tier_slug in tier_templates:
+                queries.append({"kind": kind, "label": label, "query": q, "url": "https://www.google.com/search?" + urllib.parse.urlencode({"q": q}), "link_priority_tier": tier_slug, "manual_only": True})
         if payload.get("include_comments") is True:
             q = f'inurl:blog "leave a reply" {topic}{suffix}'
             queries.append({"kind": "community", "label": "Community discussions (manual review only)", "query": q, "url": "https://www.google.com/search?" + urllib.parse.urlencode({"q": q}), "manual_only": True, "caveat": "Comment availability is not permission to place promotional links or evidence of ranking benefit"})
@@ -173,6 +329,7 @@ class DiscoveryService:
             raise ValueError("Unknown prospect kind")
         alias = _text(payload.get("account_alias"), 80)
         notes = _text(payload.get("notes"), 2000)
+        tier = normalize_priority_tier(payload.get("link_priority_tier"))
         # Product identity is the project, not editable brand text. Canonical route keeps meaningful query params.
         parsed = urllib.parse.urlsplit(url)
         key = hashlib.sha256(json.dumps([_host(url), project_id, alias.casefold(), parsed.path, parsed.query]).encode()).hexdigest()
@@ -183,7 +340,7 @@ class DiscoveryService:
             if conn.execute("SELECT COUNT(*) FROM discovery_prospects WHERE project_id=?", (project_id,)).fetchone()[0] >= MAX_PROSPECTS:
                 raise ValueError("Project prospect limit reached")
             now = _now()
-            item = {"id": "pros_" + uuid.uuid4().hex[:16], "project_id": project_id, "url": url, "platform_domain": _host(url), "kind": kind, "account_alias": alias, "notes": notes, "version": 1, "status": "requires_review", "gates": {k: {"status": "unknown", "evidence_url": "", "note": ""} for k in GATE_FIELDS}, "reviewer": "", "reviewed_at": None, "approval": None, "inspection": None, "outcome": None, "created_at": now, "updated_at": now, "events": [{"action": "created", "at": now, "detail": "Prospect recorded; no submission performed"}], "provenance": "operator_recorded"}
+            item = {"id": "pros_" + uuid.uuid4().hex[:16], "project_id": project_id, "url": url, "platform_domain": _host(url), "kind": kind, "link_priority_tier": tier["slug"] if tier else None, "link_priority_tier_number": tier["tier"] if tier else None, "account_alias": alias, "notes": notes, "version": 1, "status": "requires_review", "gates": {k: {"status": "unknown", "evidence_url": "", "note": ""} for k in GATE_FIELDS}, "reviewer": "", "reviewed_at": None, "approval": None, "inspection": None, "outcome": None, "created_at": now, "updated_at": now, "events": [{"action": "created", "at": now, "detail": "Prospect recorded; no submission performed"}], "provenance": "operator_recorded"}
             item["eligibility"] = self._eligible(item["gates"])
             conn.execute("INSERT INTO discovery_prospects VALUES (?,?,?,?)", (item["id"], project_id, key, json.dumps(item)))
             return item
@@ -415,13 +572,105 @@ class DiscoveryService:
                 conn.rollback()
                 raise
 
+    def save_opportunity(self, project_id, payload):
+        self.store.get_project(project_id)
+        qualified = qualify_opportunity(payload, url_normalizer=normalize_url)
+        if qualified["observed_at"]:
+            qualified["observed_at"] = _date(qualified["observed_at"])
+        expected_version = payload.get("expected_version") if isinstance(payload, dict) else None
+        key = hashlib.sha256(json.dumps([project_id, qualified["normalized_keyword"]]).encode()).hexdigest()
+        with self.store._lock, closing(self.store._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT data_json FROM discovery_opportunities WHERE project_id=? AND dedup_key=?", (project_id, key)).fetchone()
+                now = _now()
+                if row:
+                    existing = json.loads(row[0])
+                    if expected_version is None or isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version != existing.get("version", 1):
+                        raise ValueError("Opportunity already exists; supply matching expected_version to update")
+                    item = {
+                        "id": existing["id"],
+                        "project_id": project_id,
+                        **qualified,
+                        "version": existing.get("version", 1) + 1,
+                        "created_at": existing["created_at"],
+                        "updated_at": now,
+                    }
+                    conn.execute("UPDATE discovery_opportunities SET data_json=? WHERE project_id=? AND id=?", (json.dumps(item, allow_nan=False), project_id, existing["id"]))
+                else:
+                    if expected_version is not None:
+                        raise ValueError("Opportunity not found; cannot update a missing or deleted record")
+                    if conn.execute("SELECT COUNT(*) FROM discovery_opportunities WHERE project_id=?", (project_id,)).fetchone()[0] >= MAX_OPPORTUNITIES:
+                        raise ValueError("Project opportunity limit reached")
+                    item = {"id": "opp_" + uuid.uuid4().hex[:16], "project_id": project_id, **qualified, "version": 1, "created_at": now, "updated_at": now}
+                    conn.execute("INSERT INTO discovery_opportunities VALUES (?,?,?,?)", (item["id"], project_id, key, json.dumps(item, allow_nan=False)))
+                conn.commit()
+                return item
+            except Exception:
+                conn.rollback()
+                raise
+
+    def delete_opportunity(self, project_id, opportunity_id, expected_version):
+        self.store.get_project(project_id)
+        if expected_version is None or isinstance(expected_version, bool) or not isinstance(expected_version, int):
+            raise ValueError("expected_version is required to delete an opportunity")
+        with self.store._lock, closing(self.store._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT data_json FROM discovery_opportunities WHERE project_id=? AND id=?", (project_id, opportunity_id)).fetchone()
+                if not row:
+                    raise KeyError("Discovery opportunity not found")
+                existing = json.loads(row[0])
+                if expected_version != existing.get("version", 1):
+                    raise ValueError("Saved opportunity changed; reopen before deleting")
+                conn.execute("DELETE FROM discovery_opportunities WHERE project_id=? AND id=?", (project_id, opportunity_id))
+                conn.commit()
+                return {"deleted": True, "id": opportunity_id}
+            except Exception:
+                conn.rollback()
+                raise
+
+    def list_opportunities(self, project_id):
+        self.store.get_project(project_id)
+        with self.store._lock, closing(self.store._connect()) as conn:
+            items = [json.loads(r[0]) for r in conn.execute("SELECT data_json FROM discovery_opportunities WHERE project_id=? ORDER BY rowid DESC", (project_id,))]
+        return {
+            "project_id": project_id,
+            "opportunities": items,
+            "schema": {
+                "funnel_stages": list(FUNNEL_STAGES),
+                "serp_openness": list(SERP_OPENNESS),
+                "leverage_types": list(LEVERAGE_TYPES),
+                "route_decisions": list(ROUTE_DECISIONS),
+                "conversion_types": list(CONVERSION_TYPES),
+            },
+            "provenance": "operator_qualified_no_external_fetch",
+        }
+
+    def sitemap_diff(self, project_id, payload):
+        self.store.get_project(project_id)
+        if not isinstance(payload, dict) or "own_urls" not in payload or "competitor_urls" not in payload:
+            raise ValueError("Sitemap diff payload must include both own_urls and competitor_urls lists")
+        return diff_competitor_sitemaps(payload["own_urls"], payload["competitor_urls"], url_normalizer=normalize_url)
+
+    def cannibalization_audit(self, project_id, payload):
+        self.store.get_project(project_id)
+        if not isinstance(payload, dict) or "pages" not in payload:
+            raise ValueError("Cannibalization payload must include a pages list")
+        return audit_cannibalization(payload["pages"], url_normalizer=normalize_url)
+
     def export_markdown(self, project_id):
         data = self.overview(project_id)
         lines = ["# External growth opportunity ledger", "", "Operator-recorded reviews and outcomes; not independently verified. No automatic submissions or recurring checks. Traffic/payment-intent estimates are not revenue.", ""]
         for item in data["prospects"]:
-            lines += [f"## {item['platform_domain']}", f"URL: {item['url']}", f"Status: {item['status']} | Version: {item['version']}", f"Notes: {item['notes']}"]
+            lines += [f"## {item['platform_domain']}", f"URL: {item['url']}", f"Status: {item['status']} | Version: {item['version']}"]
+            if item.get("link_priority_tier"):
+                lines.append(f"Priority Tier: {item['link_priority_tier']}")
+            lines.append(f"Notes: {item['notes']}")
             for key, gate in item["gates"].items():
                 lines.append(f"- {key}: {gate['status']} | {gate['evidence_url']} | {gate['note']}")
             lines += ["", "```json", json.dumps({"inspection": item["inspection"], "approval": item["approval"], "outcome": item["outcome"], "events": item["events"]}, indent=2).replace("```", "\u0060\u0060\u0060"), "```", ""]
+        if data["opportunities"]:
+            lines += ["## Qualified BOFU opportunities", "```json", json.dumps(data["opportunities"], indent=2).replace("```", "\u0060\u0060\u0060"), "```", ""]
         lines += ["## Estimate snapshots", "```json", json.dumps(data["snapshots"], indent=2).replace("```", "\u0060\u0060\u0060"), "```", ""]
         return "\n".join(lines)
