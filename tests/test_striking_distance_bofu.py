@@ -17,18 +17,32 @@ def _page(raw: str, url: str) -> dict:
 
 
 class StrikingDistanceAndHubTests(unittest.TestCase):
+    def test_stem_pairs_compound_slugs_and_multipart_tlds(self):
+        pairs = [
+            ("service", "services"), ("price", "pricing"), ("route", "routing"),
+            ("business", "businesses"), ("listing", "listings"), ("building", "buildings"),
+            ("ship", "shipping"), ("plan", "planning"), ("speed", "speeds"),
+            ("cookie", "cookies"), ("ad", "ads"), ("call", "calling"),
+        ]
+        for left, right in pairs:
+            self.assertEqual(measurement_pod._stem_token(left), measurement_pod._stem_token(right), (left, right))
+        self.assertEqual(measurement_pod._registrable_label("example.com.au"), "example")
+        self.assertEqual(measurement_pod._registrable_label("www.example.co.uk"), "example")
+        # Compound structural slug keeps tokens; pure structural segment is dropped
+        self.assertIn(measurement_pod._stem_token("product"), measurement_pod._url_path_tokens("/product-page-templates/"))
+        self.assertEqual(measurement_pod._url_path_tokens("/product/12345/"), set())
+
     def test_classify_striking_distance_partitions_and_avoids_false_mismatches(self):
         rows = [
-            # Pos 8 + aligned inflected URLs (service/services, price/pricing, route/routing, business/businesses) -> expand_existing
             {"label": "hvac service", "related": "https://example.com/services/", "current": {"clicks": 12, "impressions": 400, "position": 8.2}, "missed_clicks": 25},
-            {"label": "call tracking price", "related": "https://example.com/pricing/", "current": {"clicks": 10, "impressions": 350, "position": 8.5}, "missed_clicks": 20},
-            {"label": "call route software", "related": "https://example.com/routing/", "current": {"clicks": 8, "impressions": 300, "position": 9.0}, "missed_clicks": 15},
-            {"label": "business loans", "related": "https://example.com/businesses/", "current": {"clicks": 7, "impressions": 250, "position": 9.2}, "missed_clicks": 14},
-            # Pos 9 + divergent URL -> possible_topic_mismatch -> split_dedicated_page
-            {"label": "ringba open source alternative", "related": "https://example.com/pricing/", "current": {"clicks": 4, "impressions": 300, "position": 9.5}, "missed_clicks": 18},
-            # Pos 9 + branded query on /about/ -> NOT a mismatch -> expand_existing
-            {"label": "example reviews", "related": "https://docs.example.com/about/", "current": {"clicks": 6, "impressions": 200, "position": 9.0}, "missed_clicks": 12},
-            # Pos 10 + structural/numeric slug (/product/12345/) -> NOT a mismatch -> expand_existing
+            {"label": "apartment listing", "related": "https://example.com/listings/", "current": {"clicks": 10, "impressions": 350, "position": 8.5}, "missed_clicks": 20},
+            {"label": "product page", "related": "https://example.com/product-page-templates/", "current": {"clicks": 8, "impressions": 300, "position": 9.0}, "missed_clicks": 15},
+            {"label": "google ad", "related": "https://example.com/ads/", "current": {"clicks": 7, "impressions": 250, "position": 9.2}, "missed_clicks": 14},
+            # Pos 9 + divergent URL -> stays in expand_existing (6-13) with advisory possible_topic_mismatch=True
+            {"label": "ringba open source alternative", "related": "https://example.com.au/pricing/", "current": {"clicks": 4, "impressions": 300, "position": 9.5}, "missed_clicks": 18},
+            # Branded query on .co.uk -> NOT a mismatch
+            {"label": "example reviews", "related": "https://docs.example.co.uk/about/", "current": {"clicks": 6, "impressions": 200, "position": 9.0}, "missed_clicks": 12},
+            # Pure structural/numeric slug -> NOT a mismatch
             {"label": "ai hr software", "related": "https://example.com/product/12345/", "current": {"clicks": 3, "impressions": 150, "position": 10.0}, "missed_clicks": 9},
             # Pos 13.5 -> beyond position 13 -> split_dedicated_page
             {"label": "inbound call routing software", "related": "https://example.com/call-routing/", "current": {"clicks": 2, "impressions": 500, "position": 13.5}, "missed_clicks": 10},
@@ -38,11 +52,13 @@ class StrikingDistanceAndHubTests(unittest.TestCase):
             {"label": "zero impressions", "related": "https://example.com/blog/", "current": {"clicks": 0, "impressions": 0, "position": 10.0}, "missed_clicks": None},
         ]
         result = measurement_pod.classify_striking_distance(rows)
-        self.assertEqual(result["counts"], {"expand_existing": 6, "split_dedicated_page": 2, "possible_topic_mismatches": 1})
-        split_queries = {item["query"]: item for item in result["split_dedicated_page"]}
-        self.assertTrue(split_queries["ringba open source alternative"]["possible_topic_mismatch"])
-        self.assertFalse(split_queries["inbound call routing software"]["possible_topic_mismatch"])
-        self.assertIn("beyond position 13", split_queries["inbound call routing software"]["reason"])
+        self.assertEqual(result["counts"], {"expand_existing": 7, "split_dedicated_page": 1, "possible_topic_mismatches": 1})
+        expand_by_q = {item["query"]: item for item in result["expand_existing"]}
+        self.assertTrue(expand_by_q["ringba open source alternative"]["possible_topic_mismatch"])
+        self.assertFalse(expand_by_q["apartment listing"]["possible_topic_mismatch"])
+        self.assertFalse(expand_by_q["product page"]["possible_topic_mismatch"])
+        self.assertFalse(expand_by_q["google ad"]["possible_topic_mismatch"])
+        self.assertIn("beyond position 13", result["split_dedicated_page"][0]["reason"])
 
     def test_group_pages_by_hub_separates_hosts_and_skips_missing_positions(self):
         pages = [

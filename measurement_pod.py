@@ -139,35 +139,72 @@ _STRUCTURAL_SLUG_TOKENS = frozenset({
 })
 
 
+_MULTI_PART_TLDS = frozenset({
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au",
+    "co.nz", "co.za", "com.br", "com.mx", "co.jp", "co.in",
+})
+
+
+def _registrable_label(hostname: str) -> str:
+    parts = [p for p in (hostname or "").lower().removeprefix("www.").split(".") if p]
+    if len(parts) >= 3 and ".".join(parts[-2:]) in _MULTI_PART_TLDS:
+        return parts[-3]
+    if len(parts) >= 2:
+        return parts[-2]
+    return parts[0] if parts else ""
+
+
 def _stem_token(tok: str) -> str:
+    if tok == "ads":
+        return "ad"
+    # Pass 1: plurals and -ie/-ies -> -y
     if len(tok) > 4 and tok.endswith("ies"):
         tok = tok[:-3] + "y"
-    elif len(tok) > 5 and tok.endswith("ing"):
-        tok = tok[:-3]
-    elif len(tok) > 4 and tok.endswith("ed"):
-        tok = tok[:-2]
+    elif len(tok) > 3 and tok.endswith("ie"):
+        tok = tok[:-2] + "y"
     elif len(tok) > 4 and re.search(r"(?:ss|x|z|ch|sh)es$", tok):
         tok = tok[:-2]
     elif len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
         tok = tok[:-1]
+    # Pass 2: -ing / -ed (require vowel in remaining stem; never strip -ed from -eed)
+    if len(tok) > 5 and tok.endswith("ing") and re.search(r"[aeiouy]", tok[:-3]):
+        tok = tok[:-3]
+    elif len(tok) > 4 and tok.endswith("ed") and not tok.endswith("eed") and re.search(r"[aeiouy]", tok[:-2]):
+        tok = tok[:-2]
+    # Pass 3: undouble final consonant (except l, s, z so call/calling converge)
+    if len(tok) >= 4 and tok[-1] == tok[-2] and tok[-1] in "bcdfghjkmnpqrtvwx":
+        tok = tok[:-1]
+    # Pass 4: drop trailing e
     if len(tok) > 3 and tok.endswith("e"):
         tok = tok[:-1]
     return tok
 
 
-def _meaningful_tokens(text: str, *, drop_structural: bool = False) -> set[str]:
-    out: set[str] = set()
-    for tok in re.findall(r"[a-z0-9]+", (text or "").lower()):
-        if len(tok) < 2 or tok in _QUERY_STOPWORDS or tok.isdigit():
+def _meaningful_tokens(text: str) -> set[str]:
+    return {
+        _stem_token(tok)
+        for tok in re.findall(r"[a-z0-9]+", (text or "").lower())
+        if len(tok) >= 2 and tok not in _QUERY_STOPWORDS and not tok.isdigit()
+    }
+
+
+def _url_path_tokens(url_path: str) -> set[str]:
+    tokens: set[str] = set()
+    for segment in (url_path or "").strip("/").split("/"):
+        seg_raw = [t for t in re.findall(r"[a-z0-9]+", segment.lower()) if len(t) >= 2]
+        if not seg_raw:
             continue
-        if drop_structural and tok in _STRUCTURAL_SLUG_TOKENS:
+        # Drop structural segments only when EVERY token in the segment is structural or numeric
+        if all(t in _STRUCTURAL_SLUG_TOKENS or t.isdigit() for t in seg_raw):
             continue
-        out.add(_stem_token(tok))
-    return out
+        for tok in seg_raw:
+            if tok not in _QUERY_STOPWORDS and not tok.isdigit():
+                tokens.add(_stem_token(tok))
+    return tokens
 
 
 def classify_striking_distance(query_rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Partition GSC queries in positions 6-25 into expand_existing vs split_dedicated_page."""
+    """Partition GSC queries in positions 6-25 into expand_existing (6-13) vs split_dedicated_page (>13-25)."""
     expand_existing: list[dict[str, Any]] = []
     split_dedicated_page: list[dict[str, Any]] = []
     mismatch_count = 0
@@ -188,13 +225,12 @@ def classify_striking_distance(query_rows: list[dict[str, Any]]) -> dict[str, An
         target_url = row.get("related") if isinstance(row.get("related"), str) else None
         parsed_url = urllib.parse.urlparse(target_url) if target_url else None
         url_path = parsed_url.path if parsed_url else ""
-        host_parts = [p for p in (parsed_url.hostname or "").lower().removeprefix("www.").split(".") if p] if parsed_url else []
-        reg_label = host_parts[-2] if len(host_parts) >= 2 else (host_parts[0] if host_parts else "")
+        reg_label = _registrable_label(parsed_url.hostname or "") if parsed_url else ""
         brand_compact = re.sub(r"[^a-z0-9]+", "", reg_label)
         query_compact = re.sub(r"[^a-z0-9]+", "", query_label.lower())
         ascii_query = query_label.isascii()
         q_tokens = _meaningful_tokens(query_label)
-        u_tokens = _meaningful_tokens(url_path, drop_structural=True)
+        u_tokens = _url_path_tokens(url_path)
         is_branded = bool(brand_compact and len(brand_compact) >= 3 and brand_compact in query_compact)
         has_descriptive_slug = bool(u_tokens)
         possible_mismatch = bool(
@@ -205,7 +241,14 @@ def classify_striking_distance(query_rows: list[dict[str, Any]]) -> dict[str, An
             and len(q_tokens) >= 2
             and not (q_tokens & u_tokens)
         )
-        if pos <= 13.0 and not possible_mismatch:
+        if possible_mismatch:
+            mismatch_count += 1
+        if pos <= 13.0:
+            reason = (
+                "Ranks in positions 6-13 with no lexical overlap between query and URL path (inferred possible topic mismatch); verify against page title/H1 and existing inventory before expanding or splitting."
+                if possible_mismatch
+                else "Ranks in positions 6-13; review the existing ranking page and add 2-4 targeted factual sentences if the query fits its topic."
+            )
             expand_existing.append({
                 "query": query_label,
                 "target_url": target_url,
@@ -214,15 +257,11 @@ def classify_striking_distance(query_rows: list[dict[str, Any]]) -> dict[str, An
                 "clicks": current.get("clicks", 0),
                 "missed_clicks": row.get("missed_clicks"),
                 "action": "expand_existing",
+                "possible_topic_mismatch": possible_mismatch,
                 "topic_check_basis": "inferred_from_url_path_only",
-                "reason": "Ranks in positions 6-13; review the existing ranking page and add 2-4 targeted factual sentences if the query fits its topic.",
+                "reason": reason,
             })
         else:
-            if possible_mismatch:
-                mismatch_count += 1
-                reason = "Ranks in positions 6-25 with no lexical overlap between query and URL path (inferred possible topic mismatch); check the page title/H1 and existing site inventory before creating a dedicated BOFU page."
-            else:
-                reason = "Ranks beyond position 13 (positions > 13 to 25); review whether a dedicated BOFU page linked from the existing ranking page fits better."
             split_dedicated_page.append({
                 "query": query_label,
                 "target_url": target_url,
@@ -233,7 +272,7 @@ def classify_striking_distance(query_rows: list[dict[str, Any]]) -> dict[str, An
                 "action": "split_dedicated_page",
                 "possible_topic_mismatch": possible_mismatch,
                 "topic_check_basis": "inferred_from_url_path_only",
-                "reason": reason,
+                "reason": "Ranks beyond position 13 (positions > 13 to 25); review whether a dedicated BOFU page linked from the existing ranking page fits better.",
             })
     key = lambda item: (-(item["missed_clicks"] if item["missed_clicks"] is not None else -1), -item["impressions"], item["query"])
     expand_existing.sort(key=key)
