@@ -35,9 +35,9 @@ _STOPWORDS = frozenset({
 })
 _STRUCTURAL_SEGMENTS = frozenset({
     "blog", "blogs", "post", "posts", "article", "articles", "page", "pages",
-    "category", "categories", "tag", "tags", "news", "en", "us", "uk", "ca", "au",
-    "index", "home", "www",
+    "category", "categories", "tag", "tags", "news", "index", "home", "www",
 })
+_LOCALE_PREFIXES = frozenset({"en", "us", "uk", "ca", "au"})
 _SECRET_RE = re.compile(
     r"(?i)(?:password|api[_-]?key|secret|auth[_-]?token|cookie)\s*[:=]|(?<![a-z0-9_-])bearer\s+[a-z0-9._-]{12,}|(?<![a-z0-9_-])sk-[a-z0-9_-]{12,}"
 )
@@ -242,27 +242,53 @@ def _stem_token(token: str) -> str:
 
 
 def _tokenize_segment(segment: str) -> set[str]:
+    parts = re.findall(r"[a-z0-9]+", segment.lower())
     tokens: set[str] = set()
-    for part in re.findall(r"[a-z0-9]+", segment.lower()):
-        if not part or part in _STOPWORDS:
+    for idx, part in enumerate(parts):
+        if not part:
+            continue
+        # Preserve trailing single-letter discriminator like "plan-a" even though "a" is a stopword
+        if part in _STOPWORDS and not (part == "a" and idx == len(parts) - 1 and len(parts) > 1):
             continue
         tokens.add(_stem_token(part))
     return tokens
 
 
+def _date_prefix_indices(segments: list[str]) -> set[int]:
+    """Identify intermediate numeric date segments (/YYYY/, /YYYY/MM/, /YYYY/MM/DD/) without dropping ZIP/ID parents."""
+    drop: set[int] = set()
+    last_idx = len(segments) - 1
+    i = 0
+    while i < last_idx:
+        seg = segments[i]
+        if len(seg) == 4 and seg.isdigit() and 1900 <= int(seg) <= 2099:
+            drop.add(i)
+            if i + 1 < last_idx and segments[i + 1].isdigit() and 1 <= int(segments[i + 1]) <= 12:
+                drop.add(i + 1)
+                if i + 2 < last_idx and segments[i + 2].isdigit() and 1 <= int(segments[i + 2]) <= 31:
+                    drop.add(i + 2)
+                    i += 3
+                    continue
+                i += 2
+                continue
+        i += 1
+    return drop
+
+
 def _url_segments_and_tokens(url: str) -> tuple[str, list[str], set[str], set[str]]:
     parsed = urllib.parse.urlsplit(url.strip())
     path = urllib.parse.unquote(parsed.path or "/").strip("/")
-    raw_segments = [seg for seg in path.split("/") if seg]
+    raw_segments = [
+        re.sub(r"\.(?:html?|php|aspx?|jsp)$", "", seg, flags=re.IGNORECASE).lower()
+        for seg in path.split("/") if seg
+    ]
+    date_indices = _date_prefix_indices(raw_segments)
     clean_segments = []
     all_tokens: set[str] = set()
-    last_idx = len(raw_segments) - 1
-    for idx, seg in enumerate(raw_segments):
-        base = re.sub(r"\.(?:html?|php|aspx?|jsp)$", "", seg, flags=re.IGNORECASE).lower()
-        if not base or base in _STRUCTURAL_SEGMENTS:
+    for idx, base in enumerate(raw_segments):
+        if not base or base in _STRUCTURAL_SEGMENTS or idx in date_indices:
             continue
-        # Drop intermediate numeric segments (e.g. /2026/04/slug), but preserve numeric leaf discriminators (e.g. ZIP /tx/78701)
-        if base.isdigit() and idx < last_idx:
+        if idx == 0 and len(raw_segments) > 1 and base in _LOCALE_PREFIXES:
             continue
         clean_segments.append(base)
         all_tokens |= _tokenize_segment(base)
@@ -343,10 +369,16 @@ def diff_competitor_sitemaps(
                 best_own = own["url"]
                 break
             score = _jaccard(leaf_tokens, own["leaf_tokens"])
-            # When non-structural parent segments differ (e.g. /locations/austin/plumbing vs /locations/dallas/plumbing
-            # or /integrations/callrail vs /alternatives/callrail), never mark as covered or partial overlap.
-            if parents and own["parents"] and parents != own["parents"]:
-                score = min(score, 0.45)
+            # When non-structural parent segments differ, never mark as covered:
+            # - both have differing parents (e.g. /locations/austin/plumbing vs /locations/dallas/plumbing,
+            #   or /integrations/callrail vs /alternatives/callrail) -> cap at 0.45 (gap)
+            # - one side is root-level and the other is nested (e.g. /plumbing vs /locations/austin/plumbing
+            #   or /callrail vs /alternatives/callrail) -> cap at 0.65 (partial_overlap, never covered)
+            if parents != own["parents"]:
+                if parents and own["parents"]:
+                    score = min(score, 0.45)
+                else:
+                    score = min(score, 0.65)
             if score > best_score:
                 best_score = score
                 best_own = own["url"]
@@ -488,7 +520,7 @@ def audit_cannibalization(pages: list[dict[str, Any]], *, url_normalizer=None) -
             stronger, weaker = _pick_primary(left, right)
             both_clicks_measured = stronger["clicks"] is not None and weaker["clicks"] is not None
 
-            if shared_queries and both_clicks_measured and stronger["clicks"] > 0 and weaker["clicks"] == 0:
+            if shared_queries and similarity >= 0.25 and both_clicks_measured and stronger["clicks"] > 0 and weaker["clicks"] == 0:
                 recommended_action = "consolidate_301"
                 thin_note = " (weaker page is also thin)" if (weaker["word_count"] is not None and weaker["word_count"] < 300) else ""
                 action_note = f"Merge unique points into {stronger['url']} and 301-redirect {weaker['url']} after operator review{thin_note}."

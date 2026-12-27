@@ -610,8 +610,10 @@ class DiscoveryService:
                 conn.rollback()
                 raise
 
-    def delete_opportunity(self, project_id, opportunity_id, expected_version=None):
+    def delete_opportunity(self, project_id, opportunity_id, expected_version):
         self.store.get_project(project_id)
+        if expected_version is None or isinstance(expected_version, bool) or not isinstance(expected_version, int):
+            raise ValueError("expected_version is required to delete an opportunity")
         with self.store._lock, closing(self.store._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
@@ -619,9 +621,8 @@ class DiscoveryService:
                 if not row:
                     raise KeyError("Discovery opportunity not found")
                 existing = json.loads(row[0])
-                if expected_version is not None:
-                    if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version != existing.get("version", 1):
-                        raise ValueError("Saved opportunity changed; reopen before deleting")
+                if expected_version != existing.get("version", 1):
+                    raise ValueError("Saved opportunity changed; reopen before deleting")
                 conn.execute("DELETE FROM discovery_opportunities WHERE project_id=? AND id=?", (project_id, opportunity_id))
                 conn.commit()
                 return {"deleted": True, "id": opportunity_id}
