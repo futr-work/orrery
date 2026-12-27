@@ -111,32 +111,59 @@ class ReviewedKnowledgeTests(unittest.TestCase):
     def test_bofu_guidance_routes_for_hygiene_and_hub_actions(self):
         hub_cards = knowledge.guidance_for_action({'kind': 'hub_architecture', 'title': 'Create /uses/ hub'})
         self.assertIn('BOFU-04', [c['id'] for c in hub_cards])
-        noindex_cards = knowledge.guidance_for_action({'title': 'Utility or staging pages lack noindex', 'evidence': [{'field': 'meta_robots'}]})
+        noindex_cards = knowledge.guidance_for_action({'title': 'Utility or staging pages lack meta noindex', 'evidence': [{'field': 'meta_robots'}]})
         self.assertIn('BOFU-05', [c['id'] for c in noindex_cards])
-        img_cards = knowledge.guidance_for_action({'title': 'First content image missing alt text', 'evidence': [{'field': 'first_image_missing_alt'}]})
+        img_cards = knowledge.guidance_for_action({'title': 'First image in document missing alt attribute', 'evidence': [{'field': 'first_image_missing_alt'}]})
         self.assertIn('BOFU-06', [c['id'] for c in img_cards])
+        # Negative: 'alt' in 'telehealth' or 'hub' in 'GitHub' must NOT misroute internal-link actions
+        telehealth_link = knowledge.guidance_for_action({'kind': 'internal_link', 'title': 'Add internal link to Telehealth GitHub Guide'})
+        self.assertEqual([c['id'] for c in telehealth_link], ['TECH-04', 'CONTENT-06'])
+
+    def test_malformed_playbook_does_not_disable_primary_backlinko_catalog(self):
+        knowledge._load_catalog.cache_clear()
+        try:
+            with mock.patch.object(knowledge, 'PLAYBOOK_PATHS', (knowledge.CATALOG_PATH.with_name('principles.jsonl'),)):
+                summary = knowledge.knowledge_summary()
+                self.assertEqual(summary['status'], 'active')
+                self.assertEqual(summary['reviewed_sources'], 21)
+                self.assertEqual(summary['playbook_status'], 'unavailable')
+                self.assertEqual(summary['playbook_principles'], 0)
+                self.assertEqual(summary['publisher'], 'Backlinko')
+        finally:
+            knowledge._load_catalog.cache_clear()
 
     def test_sitescan_detects_placeholder_utility_noindex_and_first_image_alt(self):
         page = captured(
-            '<main><h1>Patient Portal</h1><img src="/uploads/IMG_1234.png"><p>Lorem ipsum dolor sit amet.</p></main>',
-            'https://example.com/portal/intake/',
+            '<main><h1>Sign In</h1><img src="/uploads/hero.png"><p>Lorem ipsum dolor sit amet.</p></main>',
+            'https://example.com/login/',
         )
         self.assertTrue(page['first_image_missing_alt'])
-        self.assertEqual(page['generic_image_filenames_count'], 1)
         self.assertIn('lorem ipsum', page['placeholder_text_matches'])
         findings = sitescan.build_findings([page], [])
         titles = {f['title'] for f in findings}
-        self.assertIn('First content image missing alt text', titles)
+        self.assertIn('First image in document missing alt attribute', titles)
         self.assertIn('Placeholder text observed', titles)
-        self.assertIn('Utility or staging pages lack noindex', titles)
+        self.assertIn('Utility or staging pages lack meta noindex', titles)
 
-        # Adding noindex clears the utility noindex finding
-        page_noindex = captured(
-            '<html><head><meta name="robots" content="noindex,nofollow"></head><body><main><h1>Portal</h1><p>Sign in here.</p></main></body></html>',
-            'https://example.com/portal/intake/',
+        # Negative: meta robots="none" clears utility noindex; decorative alt="" clears first-image missing alt;
+        # legitimate "coming soon" copy and commercial /features/dashboard/ route are NOT flagged.
+        page_clean = captured(
+            '<html><head><meta name="robots" content="none"></head><body><main><h1>Login</h1><img src="/logo.png" alt=""><p>New locations coming soon.</p></main></body></html>',
+            'https://example.com/login/',
         )
-        noindex_titles = {f['title'] for f in sitescan.build_findings([page_noindex], [])}
-        self.assertNotIn('Utility or staging pages lack noindex', noindex_titles)
+        clean_titles = {f['title'] for f in sitescan.build_findings([page_clean], [])}
+        self.assertNotIn('Utility or staging pages lack meta noindex', clean_titles)
+        self.assertNotIn('First image in document missing alt attribute', clean_titles)
+        self.assertNotIn('Placeholder text observed', clean_titles)
+
+        commercial_dashboard = captured(
+            '<main><h1>Analytics Dashboard Feature</h1><p>Explore our dashboard for teams.</p></main>',
+            'https://example.com/features/dashboard/',
+        )
+        self.assertNotIn(
+            'Utility or staging pages lack meta noindex',
+            {f['title'] for f in sitescan.build_findings([commercial_dashboard], [])},
+        )
 
     def test_deep_click_depth_and_missing_hub_actions(self):
         p0 = captured('<main><h1>Home</h1><a href="/a/">A</a></main>', 'https://example.com/')
@@ -158,6 +185,17 @@ class ReviewedKnowledgeTests(unittest.TestCase):
         hub_action = next(a for a in report['actions'] if a.get('kind') == 'hub_architecture')
         self.assertIn('/uses/', hub_action['title'])
         self.assertIn('BOFU-04', [c['id'] for c in hub_action['principles']])
+
+        # Negative: incomplete crawl must NOT emit click_depth or hub_architecture actions
+        incomplete_graph = sitescan.build_link_graph(pages, p0['url'], {'complete': False}, set())
+        self.assertIsNone(incomplete_graph['stats']['deep_pages_gt3'])
+        incomplete_report = recommendations.build_scan_recommendations(
+            {'id': 'incomplete_hub_scan', 'url': p0['url'], 'pages': pages, 'link_graph': incomplete_graph},
+            {'domain': 'example.com'},
+        )
+        incomplete_kinds = {a.get('kind') for a in incomplete_report['actions']}
+        self.assertNotIn('click_depth', incomplete_kinds)
+        self.assertNotIn('hub_architecture', incomplete_kinds)
 
 
 if __name__ == '__main__':

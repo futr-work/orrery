@@ -32,8 +32,10 @@ def _parse_catalog_file(path: Path, *, allow_internal: bool = False) -> tuple[di
         ident = row['id']
         url = str(row.get('source_url') or '')
         parsed = urlparse(url)
-        source_type = str(row.get('source_type') or 'public_url')
-        if allow_internal and source_type == 'internal_playbook':
+        source_type = str(row.get('source_type') or ('internal_playbook' if allow_internal else 'public_url'))
+        if allow_internal:
+            if source_type != 'internal_playbook':
+                raise ValueError('playbook catalog must only contain internal_playbook rows')
             if not re.fullmatch(r'BOFU-\d{2}', ident) or ident in cards:
                 raise ValueError('invalid playbook principle id')
             if parsed.scheme != 'internal' or not parsed.netloc or len(url) > 2048:
@@ -41,6 +43,8 @@ def _parse_catalog_file(path: Path, *, allow_internal: bool = False) -> tuple[di
             if row.get('review_status') != 'reviewed_internal_playbook':
                 raise ValueError('unreviewed playbook source')
         else:
+            if source_type != 'public_url':
+                raise ValueError('primary catalog must only contain public_url rows')
             if not re.fullmatch(r'(?:TECH|AEO|CONTENT)-\d{2}', ident) or ident in cards:
                 raise ValueError('invalid principle id')
             if parsed.scheme != 'https' or parsed.netloc != 'backlinko.com' or not parsed.path.startswith('/') or len(url) > 2048:
@@ -64,33 +68,37 @@ def _parse_catalog_file(path: Path, *, allow_internal: bool = False) -> tuple[di
 def _load_catalog() -> tuple[dict[str, dict[str, Any]], str]:
     try:
         cards, primary_raw = _parse_catalog_file(CATALOG_PATH, allow_internal=False)
-        hasher = hashlib.sha256(primary_raw)
-        for playbook_path in PLAYBOOK_PATHS:
-            if not playbook_path.is_file():
-                continue
-            playbook_cards, playbook_raw = _parse_catalog_file(playbook_path, allow_internal=True)
-            for ident, card in playbook_cards.items():
-                if ident in cards:
-                    raise ValueError('duplicate principle id across catalogs')
-                cards[ident] = card
-            hasher.update(playbook_raw)
-        if len(cards) > MAX_CARDS:
-            raise ValueError('combined catalog too large')
-        return cards, hasher.hexdigest()[:16]
     except (OSError, UnicodeError, ValueError, KeyError, TypeError):
         return {}, ''
+    hasher = hashlib.sha256(primary_raw)
+    for playbook_path in PLAYBOOK_PATHS:
+        if not playbook_path.is_file():
+            continue
+        try:
+            playbook_cards, playbook_raw = _parse_catalog_file(playbook_path, allow_internal=True)
+            if any(ident in cards for ident in playbook_cards):
+                continue
+            if len(cards) + len(playbook_cards) > MAX_CARDS:
+                continue
+            cards.update(playbook_cards)
+            hasher.update(playbook_raw)
+        except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+            continue
+    return cards, hasher.hexdigest()[:16]
 
 
 def knowledge_summary() -> dict[str, Any]:
     cards, version = _load_catalog()
     external_count = sum(1 for card in cards.values() if card.get('source_type') != 'internal_playbook')
     playbook_count = sum(1 for card in cards.values() if card.get('source_type') == 'internal_playbook')
+    publisher = 'Backlinko + Compact Keywords (internal)' if playbook_count else 'Backlinko'
     return {
         'status': 'active' if cards else 'unavailable',
         'reviewed_sources': external_count,
+        'playbook_status': 'active' if playbook_count else 'unavailable',
         'playbook_principles': playbook_count,
         'version': version,
-        'publisher': 'Backlinko + Compact Keywords (internal)',
+        'publisher': publisher,
         'scope': 'Reviewed original principles and internal BOFU playbooks guide recommendations and drafting; customer-page facts remain separate evidence.',
         'coverage_note': 'Only the reviewed external sources and internal playbooks are active. The wider 475-source discovery index is not treated as fully reviewed advice.',
         'effect_on_search': 'not_measured',
@@ -124,12 +132,8 @@ def guidance_for_action(action: dict[str, Any]) -> list[dict[str, Any]]:
     kind = str(action.get('kind') or '').lower()
     if any('canonical' in x for x in fields) or 'canonical' in title:
         ids = ('TECH-02', 'TECH-03')
-    elif kind in {'click_depth', 'hub_architecture'} or 'click depth' in title or 'hub' in title:
+    elif kind in {'click_depth', 'hub_architecture'}:
         ids = ('TECH-04', 'BOFU-04')
-    elif 'placeholder' in title or 'lorem' in title or 'noindex' in title or 'meta_robots' in fields:
-        ids = ('TECH-02', 'BOFU-05')
-    elif 'image' in title or 'alt' in title or 'images_missing_alt_count' in fields or 'first_image_missing_alt' in fields:
-        ids = ('TECH-03', 'BOFU-06')
     elif 'link' in kind or 'internal link' in title or 'inlinks' in fields:
         ids = ('TECH-04', 'CONTENT-06')
     elif 'title' in fields or 'h1' in fields or 'heading' in title:
@@ -138,6 +142,10 @@ def guidance_for_action(action: dict[str, Any]) -> list[dict[str, Any]]:
         ids = ('TECH-06', 'CONTENT-01', 'TECH-07', 'BOFU-01')
     elif 'raw' in title or 'render' in title or action.get('observation_status') in {'rendered_unknown', 'unknown_content_scope'}:
         ids = ('TECH-02', 'AEO-02')
+    elif 'placeholder_text_matches' in fields or 'meta_robots' in fields or 'placeholder' in title or 'lorem' in title or 'noindex' in title:
+        ids = ('TECH-02', 'BOFU-05')
+    elif 'images_missing_alt_count' in fields or 'first_image_missing_alt' in fields or re.search(r'\balt\s+(?:text|attribute)\b', title):
+        ids = ('TECH-03', 'BOFU-06')
     else:
         ids = ('AEO-02', 'CONTENT-02', 'CONTENT-03', 'AEO-07')
     return principles_for(*ids)

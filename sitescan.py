@@ -1418,16 +1418,10 @@ def page_from_document(
     links, excluded_links, links_truncated, link_edges = extract_link_evidence(raw_html, final_url, allowed_hosts, allowed_ports or {80, 443}, anchor_records)
     images_count = len(parsed.images)
     images_missing_alt = sum(1 for img in parsed.images if not img.get("has_alt") or not img.get("alt", "").strip())
-    first_image_missing_alt = bool(parsed.images and (not parsed.images[0].get("has_alt") or not parsed.images[0].get("alt", "").strip()))
-    generic_image_filenames_count = 0
-    for img in parsed.images:
-        src = str(img.get("src") or "").split("?", 1)[0].split("#", 1)[0]
-        base = src.rsplit("/", 1)[-1].rsplit(".", 1)[0].strip().lower()
-        if base and re.fullmatch(r"(?:img[_-]?\d+|image[_-]?\d*|photo[_-]?\d*|screenshot[_-]?\d*|untitled[_-]?\d*|dsc[_-]?\d+|[0-9a-f]{16,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", base):
-            generic_image_filenames_count += 1
+    first_image_missing_alt = bool(parsed.images and not parsed.images[0].get("has_alt"))
     placeholder_matches = sorted({
         match.group(0).lower()
-        for match in re.finditer(r"\b(?:lorem ipsum|dolor sit amet|consectetur adipiscing|coming soon)\b", text, re.I)
+        for match in re.finditer(r"\b(?:lorem ipsum|dolor sit amet|consectetur adipiscing)\b", text, re.I)
     })[:5]
     heading_skips: list[tuple[int, int]] = []
     for prev, curr in zip(parsed.heading_levels, parsed.heading_levels[1:]):
@@ -1454,7 +1448,6 @@ def page_from_document(
         "images_count": images_count,
         "images_missing_alt_count": images_missing_alt,
         "first_image_missing_alt": first_image_missing_alt,
-        "generic_image_filenames_count": generic_image_filenames_count,
         "placeholder_text_matches": placeholder_matches,
         "heading_skips": [f"H{prev}->H{curr}" for prev, curr in heading_skips],
         "is_js_rendering_suspected": is_js_rendering_suspected,
@@ -1505,7 +1498,7 @@ def unknown_link_graph(reason: str = "legacy_or_not_built") -> dict[str, Any]:
             "sitemap_discovered_count": 0,
             "orphan_candidate_count": 0,
             "unreachable_count": 0,
-            "deep_pages_gt3": 0,
+            "deep_pages_gt3": None,
             "max_click_depth": None,
         },
     }
@@ -1618,7 +1611,7 @@ def build_link_graph(
             "sitemap_discovered_count": sum(1 for page in graph_pages if page["sitemap_discovered"]),
             "orphan_candidate_count": len(orphan_urls) if graph_complete else 0,
             "unreachable_count": sum(1 for page in graph_pages if page["click_depth"] is None),
-            "deep_pages_gt3": sum(1 for page in graph_pages if isinstance(page["click_depth"], int) and page["click_depth"] > 3),
+            "deep_pages_gt3": sum(1 for page in graph_pages if isinstance(page["click_depth"], int) and page["click_depth"] > 3) if graph_complete else None,
             "max_click_depth": max(reachable_depths) if reachable_depths else None,
         },
     }
@@ -2066,12 +2059,12 @@ def build_findings(pages: list[dict[str, Any]], warnings: list[str]) -> list[dic
         findings.append(
             finding(
                 "content",
-                "First content image missing alt text",
+                "First image in document missing alt attribute",
                 "low",
-                f"{len(first_image_missing_alt_pages)} captured page(s) have a first image without descriptive alt text.",
+                f"{len(first_image_missing_alt_pages)} captured page(s) have a first <img> element without an alt attribute.",
                 page_evidence(first_image_missing_alt_pages, "first_image_missing_alt", True),
-                "Add descriptive alt text (including the target topic when natural) to the primary image on each landing page.",
-                "Re-scan and confirm the first image on each page includes descriptive alt text.",
+                "Add a descriptive alt attribute to the primary content image (or alt=\"\" if decorative).",
+                "Re-scan and confirm the first image includes an appropriate alt attribute.",
             )
         )
     placeholder_pages = [page for page in pages if page.get("placeholder_text_matches")]
@@ -2081,29 +2074,41 @@ def build_findings(pages: list[dict[str, Any]], warnings: list[str]) -> list[dic
                 "content",
                 "Placeholder text observed",
                 "medium",
-                f"{len(placeholder_pages)} captured page(s) contain placeholder or stub markers (such as lorem ipsum or coming soon).",
+                f"{len(placeholder_pages)} captured page(s) contain placeholder copy (lorem ipsum).",
                 page_evidence(placeholder_pages, "placeholder_text_matches", None),
-                "Replace leftover placeholder or stub text with real, verified copy or remove/noindex unfinished pages.",
+                "Replace leftover placeholder copy with real, verified content or remove/noindex unfinished pages.",
                 "Re-scan and verify no placeholder markers remain in captured page text.",
             )
         )
-    utility_path_re = re.compile(r"/(?:portal|intake|login|signin|sign-in|checkout|staging|admin|dashboard)(?:/|$)", re.I)
-    indexable_utility_pages = [
-        page for page in pages
-        if int(page.get("status_code") or 0) == 200
-        and utility_path_re.search(urllib.parse.urlparse(str(page.get("url") or "")).path or "")
-        and "noindex" not in str(page.get("meta_robots") or "").lower()
-    ]
+    utility_path_re = re.compile(r"^/(?:login|signin|sign-in|checkout|admin)(?:/|$)", re.I)
+    staging_host_re = re.compile(r"^(?:staging|stage|dev|preview)\.", re.I)
+    indexable_utility_pages = []
+    for page in pages:
+        if int(page.get("status_code") or 0) != 200:
+            continue
+        parsed_url = urllib.parse.urlparse(str(page.get("url") or ""))
+        path_val = parsed_url.path or "/"
+        host_val = parsed_url.hostname or ""
+        if not (utility_path_re.match(path_val) or staging_host_re.match(host_val)):
+            continue
+        robots_tokens = {
+            token.strip().lower()
+            for token in re.split(r"[,\s]+", str(page.get("meta_robots") or ""))
+            if token.strip()
+        }
+        if "noindex" in robots_tokens or "none" in robots_tokens:
+            continue
+        indexable_utility_pages.append(page)
     if indexable_utility_pages:
         findings.append(
             finding(
                 "technical",
-                "Utility or staging pages lack noindex",
+                "Utility or staging pages lack meta noindex",
                 "medium",
-                f"{len(indexable_utility_pages)} captured portal, intake, auth, or staging URL(s) returned HTTP 200 without a meta noindex directive.",
+                f"{len(indexable_utility_pages)} captured auth, checkout, admin, or staging URL(s) returned HTTP 200 without meta robots noindex/none (HTTP X-Robots-Tag headers are not evaluated by raw HTML capture).",
                 page_evidence(indexable_utility_pages, "meta_robots", "missing noindex"),
-                "Add meta robots noindex (or restrict crawl/auth access) on portals, intake flows, login pages, and staging routes that should not rank.",
-                "Re-scan and confirm non-public or utility routes carry noindex or are excluded from public crawling.",
+                "Verify whether X-Robots-Tag: noindex is sent; otherwise add meta robots noindex or require authentication. Avoid combining robots.txt disallow with noindex, because blocking crawlers prevents them from seeing noindex.",
+                "Re-scan and confirm utility or staging routes carry meta noindex/none, X-Robots-Tag: noindex, or authentication protection.",
             )
         )
     if len(pages) > 1:
