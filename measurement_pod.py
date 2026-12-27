@@ -132,10 +132,23 @@ _QUERY_STOPWORDS = frozenset({
 })
 
 
+def _stem_token(tok: str) -> str:
+    if len(tok) > 5 and tok.endswith("ing"):
+        return tok[:-3]
+    if len(tok) > 4 and tok.endswith("ed"):
+        return tok[:-2]
+    if len(tok) > 4 and tok.endswith("es"):
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s"):
+        return tok[:-1]
+    return tok
+
+
 def _meaningful_tokens(text: str) -> set[str]:
     return {
-        tok for tok in re.findall(r"[a-z0-9]+", (text or "").lower())
-        if len(tok) > 2 and tok not in _QUERY_STOPWORDS
+        _stem_token(tok)
+        for tok in re.findall(r"[a-z0-9]+", (text or "").lower())
+        if len(tok) >= 2 and tok not in _QUERY_STOPWORDS and not tok.isdigit()
     }
 
 
@@ -143,7 +156,7 @@ def classify_striking_distance(query_rows: list[dict[str, Any]]) -> dict[str, An
     """Partition GSC queries in positions 6-25 into expand_existing vs split_dedicated_page."""
     expand_existing: list[dict[str, Any]] = []
     split_dedicated_page: list[dict[str, Any]] = []
-    accidental_count = 0
+    mismatch_count = 0
     for row in query_rows:
         if not isinstance(row, dict):
             continue
@@ -154,40 +167,55 @@ def classify_striking_distance(query_rows: list[dict[str, Any]]) -> dict[str, An
         position = current.get("position")
         if not isinstance(impressions, int) or impressions <= 0 or not isinstance(position, (int, float)):
             continue
-        if not (6.0 <= float(position) <= 25.0):
+        pos = float(position)
+        if not (6.0 <= pos <= 25.0):
             continue
         query_label = str(row.get("label") or "")
         target_url = row.get("related") if isinstance(row.get("related"), str) else None
+        parsed_url = urllib.parse.urlparse(target_url) if target_url else None
+        url_path = parsed_url.path if parsed_url else ""
+        host_stem = (parsed_url.hostname or "").lower().removeprefix("www.").split(".")[0] if parsed_url else ""
+        ascii_query = query_label.isascii()
         q_tokens = _meaningful_tokens(query_label)
-        url_path = urllib.parse.urlparse(target_url).path if target_url else ""
         u_tokens = _meaningful_tokens(url_path)
-        accidental = bool(target_url and url_path.strip("/") and len(q_tokens) >= 2 and not (q_tokens & u_tokens))
-        if float(position) <= 13.0 and not accidental:
+        is_branded = bool(host_stem and len(host_stem) >= 3 and _stem_token(host_stem) in q_tokens)
+        has_descriptive_slug = bool(u_tokens)
+        possible_mismatch = bool(
+            ascii_query
+            and target_url
+            and has_descriptive_slug
+            and not is_branded
+            and len(q_tokens) >= 2
+            and not (q_tokens & u_tokens)
+        )
+        if pos <= 13.0 and not possible_mismatch:
             expand_existing.append({
                 "query": query_label,
                 "target_url": target_url,
-                "position": float(position),
+                "position": pos,
                 "impressions": impressions,
                 "clicks": current.get("clicks", 0),
                 "missed_clicks": row.get("missed_clicks"),
                 "action": "expand_existing",
-                "reason": "Ranks in positions 6-13 with topic alignment; add 2-4 targeted factual sentences to the existing page.",
+                "topic_check_basis": "inferred_from_url_path_only",
+                "reason": "Ranks in positions 6-13; review the existing ranking page and add 2-4 targeted factual sentences if the query fits its topic.",
             })
         else:
-            if accidental:
-                accidental_count += 1
-                reason = "Ranks in positions 6-25 but query terms diverge from the ranking URL path (accidental ranking); split into a dedicated BOFU page and link from the existing page."
+            if possible_mismatch:
+                mismatch_count += 1
+                reason = "Ranks in positions 6-25 with no lexical overlap between query and URL path (inferred possible topic mismatch); check the page title/H1 and existing site inventory before creating a dedicated BOFU page."
             else:
-                reason = "Ranks in positions 14-25; create a dedicated BOFU page targeting this query and link to it from the existing ranking page."
+                reason = "Ranks beyond position 13 (positions > 13 to 25); review whether a dedicated BOFU page linked from the existing ranking page fits better."
             split_dedicated_page.append({
                 "query": query_label,
                 "target_url": target_url,
-                "position": float(position),
+                "position": pos,
                 "impressions": impressions,
                 "clicks": current.get("clicks", 0),
                 "missed_clicks": row.get("missed_clicks"),
                 "action": "split_dedicated_page",
-                "accidental_ranking": accidental,
+                "possible_topic_mismatch": possible_mismatch,
+                "topic_check_basis": "inferred_from_url_path_only",
                 "reason": reason,
             })
     key = lambda item: (-(item["missed_clicks"] if item["missed_clicks"] is not None else -1), -item["impressions"], item["query"])
@@ -200,14 +228,14 @@ def classify_striking_distance(query_rows: list[dict[str, Any]]) -> dict[str, An
         "counts": {
             "expand_existing": len(expand_existing),
             "split_dedicated_page": len(split_dedicated_page),
-            "accidental_rankings": accidental_count,
+            "possible_topic_mismatches": mismatch_count,
         },
     }
 
 
 def group_pages_by_hub(page_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Roll up GSC page metrics by first URL path segment (hub / content group)."""
-    buckets: dict[str, dict[str, Any]] = {}
+    """Roll up GSC page metrics by host and first URL path segment (hub / content group)."""
+    buckets: dict[tuple[str, str], dict[str, Any]] = {}
     for row in page_rows:
         if not isinstance(row, dict):
             continue
@@ -215,24 +243,30 @@ def group_pages_by_hub(page_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         url = str(row.get("label") or "")
         if not current or not url:
             continue
-        path = urllib.parse.urlparse(url).path.strip("/")
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.strip("/")
         hub = "/" if not path else f"/{path.split('/', 1)[0].lower()}/"
-        bucket = buckets.setdefault(hub, {
+        bucket = buckets.setdefault((host, hub), {
+            "host": host,
             "hub": hub,
             "pages_count": 0,
             "clicks": 0,
             "impressions": 0,
             "_pos_weighted": 0.0,
+            "_pos_impressions": 0,
             "missed_clicks": 0,
             "_has_missed": False,
         })
         impressions = int(current.get("impressions") or 0)
         clicks = int(current.get("clicks") or 0)
-        pos = float(current.get("position") or 0.0)
+        pos_raw = current.get("position")
         bucket["pages_count"] += 1
         bucket["clicks"] += clicks
         bucket["impressions"] += impressions
-        bucket["_pos_weighted"] += pos * impressions
+        if isinstance(pos_raw, (int, float)) and not isinstance(pos_raw, bool) and impressions > 0:
+            bucket["_pos_weighted"] += float(pos_raw) * impressions
+            bucket["_pos_impressions"] += impressions
         mc = row.get("missed_clicks")
         if isinstance(mc, int):
             bucket["missed_clicks"] += mc
@@ -240,16 +274,18 @@ def group_pages_by_hub(page_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     groups: list[dict[str, Any]] = []
     for bucket in buckets.values():
         impr = bucket["impressions"]
+        pos_impr = bucket["_pos_impressions"]
         groups.append({
+            "host": bucket["host"],
             "hub": bucket["hub"],
             "pages_count": bucket["pages_count"],
             "clicks": bucket["clicks"],
             "impressions": impr,
             "ctr": round(bucket["clicks"] / impr, 4) if impr > 0 else None,
-            "position": round(bucket["_pos_weighted"] / impr, 2) if impr > 0 else None,
+            "position": round(bucket["_pos_weighted"] / pos_impr, 2) if pos_impr > 0 else None,
             "missed_clicks": bucket["missed_clicks"] if bucket["_has_missed"] else None,
         })
-    groups.sort(key=lambda g: (-(g["missed_clicks"] if g["missed_clicks"] is not None else -1), -g["impressions"], g["hub"]))
+    groups.sort(key=lambda g: (-(g["missed_clicks"] if g["missed_clicks"] is not None else -1), -g["impressions"], g["host"], g["hub"]))
     return groups
 
 

@@ -395,6 +395,8 @@ class GrowthService:
         template = _clean(payload.get("template") or "standard", 32).lower()
         if template not in {"standard", "bofu_landing"}:
             raise ValueError("template must be standard or bofu_landing")
+        if template == "bofu_landing" and mode != "manual":
+            raise ValueError("bofu_landing template is currently supported only in manual mode")
         target_keyword = _clean(payload.get("target_keyword"), 160)
         benefit = _clean(payload.get("benefit"), 120)
         now = _now()
@@ -550,16 +552,18 @@ class GrowthService:
             versions = cycle.get("versions") or []
             latest_ver = versions[-1] if versions else {}
             delta = latest_ver.get("revision_delta") if isinstance(latest_ver.get("revision_delta"), dict) else {}
+            published_at = (pub or {}).get("published_at")
             entries.append({
                 "cycle_id": cycle.get("id"),
-                "date": (pub or {}).get("published_at") or cycle.get("updated_at") or cycle.get("created_at"),
+                "date": published_at or cycle.get("updated_at") or cycle.get("created_at"),
+                "date_type": "published" if published_at else "updated",
                 "target_url": cycle.get("target_url"),
                 "status": cycle.get("status"),
                 "template": cycle.get("template") or "standard",
                 "target_keyword": cycle.get("target_keyword"),
                 "reason": _clean((cycle.get("frozen_evidence") or {}).get("why") or "Revision cycle", 300),
                 "change_summary": _clean((pub or {}).get("note") or delta.get("summary") or f"Version {len(versions)} prepared ({cycle.get('mode', 'manual')})", 300),
-                "published_at": (pub or {}).get("published_at"),
+                "published_at": published_at,
                 "observational_outcome": {
                     "status": "evaluated",
                     "recommendation": ev.get("recommendation"),
@@ -572,34 +576,43 @@ class GrowthService:
             "domain": project.get("domain"),
             "entries": entries,
             "count": len(entries),
-            "scope": "Dated revision log for human-reviewed cycles; observational metrics do not establish causation.",
+            "scope": "Chronological log of revision cycles (drafts and published); only published entries represent recorded site changes, and observational metrics do not establish causation.",
         }
+
+    @staticmethod
+    def _md_cell(value: Any, limit: int = 300) -> str:
+        text = re.sub(r"[\r\n\t]+", " ", str(value or "")).strip()[:limit]
+        for ch in ("\\", "|", "[", "]", "!", "<", ">", "`"):
+            text = text.replace(ch, "\\" + ch)
+        return text or "—"
 
     def export_change_log_markdown(self, project_id: str) -> str:
         log = self.change_log(project_id)
+        heading = self._md_cell(log.get("domain") or log.get("project_id"), 160)
         lines = [
-            f"# SEO Change Log — {log.get('domain') or log.get('project_id')}",
+            f"# SEO Change Log — {heading}",
             "",
             f"_{log['scope']}_",
             "",
-            "| Date | URL | Status | Template | Reason | Change | Outcome |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
+            "| Date | Date Type | URL | Status | Template | Reason | Change | Outcome |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
         for entry in log["entries"]:
             outcome = entry["observational_outcome"]
             outcome_label = outcome.get("recommendation") or outcome.get("status")
             row = [
-                str(entry.get("date") or "")[:10],
-                str(entry.get("target_url") or ""),
-                str(entry.get("status") or ""),
-                str(entry.get("template") or "standard"),
-                str(entry.get("reason") or "").replace("|", "/"),
-                str(entry.get("change_summary") or "").replace("|", "/"),
-                str(outcome_label or ""),
+                self._md_cell(str(entry.get("date") or "")[:10], 20),
+                self._md_cell(entry.get("date_type") or "updated", 20),
+                self._md_cell(entry.get("target_url"), 240),
+                self._md_cell(entry.get("status"), 60),
+                self._md_cell(entry.get("template") or "standard", 40),
+                self._md_cell(entry.get("reason"), 240),
+                self._md_cell(entry.get("change_summary"), 240),
+                self._md_cell(outcome_label, 80),
             ]
             lines.append("| " + " | ".join(row) + " |")
         if not log["entries"]:
-            lines.append("| — | — | — | — | No revision cycles recorded yet | — | — |")
+            lines.append("| — | — | — | — | — | No revision cycles recorded yet | — | — |")
         return "\n".join(lines) + "\n"
 
     def export_markdown(self, cycle: dict[str, Any]) -> str:
@@ -1010,10 +1023,20 @@ class GrowthService:
             "Re-scan the page and compare raw title, canonical, H1, and captured excerpts after publication.",
         ]
         if cycle.get("template") == "bofu_landing":
-            kw = cycle.get("target_keyword") or original.get("h1") or title
+            raw_h1 = original.get("h1")
+            h1_text = raw_h1[0] if isinstance(raw_h1, list) and raw_h1 else (raw_h1 if isinstance(raw_h1, str) else "")
+            kw = _clean(cycle.get("target_keyword") or h1_text or title or cycle["target_url"], 160)
+            kw_display = kw[0].upper() + kw[1:] if kw and kw == kw.lower() else kw
             brand = _clean((cycle.get("project_snapshot") or {}).get("brand") or (cycle.get("project_snapshot") or {}).get("name") or _domain((cycle.get("project_snapshot") or {}).get("domain", "")), 60)
-            benefit = cycle.get("benefit")
-            bofu_title = " | ".join(part for part in (kw.title(), benefit.title() if benefit else None, brand) if part)
+            benefit = _clean(cycle.get("benefit"), 120)
+            benefit_display = benefit[0].upper() + benefit[1:] if benefit and benefit == benefit.lower() else benefit
+            candidates = [
+                " | ".join(part for part in (kw_display, benefit_display, brand) if part),
+                " | ".join(part for part in (kw_display, brand) if part),
+                kw_display,
+            ]
+            bofu_title = next((c for c in candidates if len(c) <= 60), kw_display)
+            title_note = f"{len(bofu_title)} chars" + (" — exceeds 60-char target; trim before publishing" if len(bofu_title) > 60 else "")
             cycle["_pending_revision_delta"] = {
                 "status": "unknown",
                 "summary": "BOFU landing-page packet supplies a structured template for human review; unique verified facts and reader-facing delta require human edits.",
@@ -1026,14 +1049,14 @@ class GrowthService:
                 "Scope: optional bottom-of-funnel landing-page skeleton; retain CMS original separately for rollback.",
                 "",
                 "1. Metadata & Above-the-Fold (Keyword Front-Loaded):",
-                f"- Proposed Title (Title Case, <=60 chars): {bofu_title}",
+                f"- Proposed Title ({title_note}): {bofu_title}",
                 f"- Target URL: {cycle['target_url']}",
-                f"- Proposed H1 (Title Case): {kw.title()}",
+                f"- Proposed H1: {kw_display}",
                 "- Proposed Meta Description (Sentence case, 120-158 chars): [Write natural sentence starting with the target keyword and clear benefit.]",
                 "- First Image Alt Text: [Include target keyword naturally on a real product/service image.]",
                 "",
                 "2. Page Structure (~400-500 words, neutral tone, no superlatives):",
-                f"- Opening sentence (start with keyword): {kw} — [state clearly what the buyer gets and how it works, backed by verified facts].",
+                f"- Opening sentence (start with keyword): {kw_display} — [state clearly what the buyer gets and how it works, backed by verified facts].",
                 "- Primary CTA: [Large, clear conversion action]",
                 "- H2 Section 1 (Sentence case): [Core buyer decision criterion + real product proof/visual]",
                 "- H2 Section 2 (Sentence case): [Overlooked detail, pricing/eligibility transparency, or comparison table]",
@@ -1041,6 +1064,7 @@ class GrowthService:
                 "",
                 "3. Existing Captured Context:",
                 f"- Current Title: {original.get('title', 'unknown')}",
+                f"- Current Canonical: {original.get('canonical', 'unknown')}",
                 f"- Current H1: {original.get('h1', 'unknown')}",
                 f"- Current Lead Excerpt: {first_excerpt or 'No paragraph excerpt was captured.'}",
             ]

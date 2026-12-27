@@ -475,21 +475,26 @@ def anchor_text_actions(scan: dict[str, Any], pages: list[dict[str, Any]], brand
     if not edges:
         return []
     eligible = {str(page.get("url") or ""): page for page in pages if investigation_candidate_page(page) and not excluded_route(str(page.get("url") or ""))}
+    total_pages = max(len(pages), 1)
     generic_sources: list[tuple[str, str, str]] = []
     by_dest: dict[str, list[tuple[str, str]]] = {}
     brand_norm = re.sub(r"[^a-z0-9]+", " ", (brand or "").lower()).strip()
-    domain_norm = re.sub(r"[^a-z0-9]+", " ", (domain or "").lower().split(".")[0]).strip()
+    domain_norm = re.sub(r"[^a-z0-9]+", " ", (domain or "").lower().removeprefix("www.").split(".")[0]).strip()
     for edge in edges:
         if not isinstance(edge, dict):
             continue
         src = str(edge.get("source_url") or "")
         dst = str(edge.get("destination_url") or "")
+        if not src or not dst or src.rstrip("/") == dst.rstrip("/"):
+            continue
         anchor = clean_text(edge.get("anchor_text"), 100)
         anchor_norm = re.sub(r"[^a-z0-9]+", " ", anchor.lower()).strip()
         if not anchor_norm:
             continue
-        if anchor_norm in _GENERIC_ANCHORS and src in eligible:
-            generic_sources.append((src, dst, anchor))
+        if anchor_norm in _GENERIC_ANCHORS:
+            if src in eligible and dst in eligible:
+                generic_sources.append((src, dst, anchor))
+            continue
         if dst in eligible and url_path(dst).strip("/"):
             by_dest.setdefault(dst, []).append((src, anchor_norm))
     actions: list[dict[str, Any]] = []
@@ -515,7 +520,8 @@ def anchor_text_actions(scan: dict[str, Any], pages: list[dict[str, Any]], brand
     repeated_dests: list[tuple[str, str, int, int]] = []
     for dst, items in sorted(by_dest.items()):
         distinct_sources = {src for src, _a in items}
-        if len(distinct_sources) < 5:
+        # Suppress likely sitewide header/footer navigation links (present on >= 70% of crawled pages)
+        if len(distinct_sources) < 5 or (len(distinct_sources) / total_pages) >= 0.7:
             continue
         counts: dict[str, int] = {}
         for _src, anchor_norm in items:
@@ -533,10 +539,10 @@ def anchor_text_actions(scan: dict[str, Any], pages: list[dict[str, Any]], brand
         ]
         actions.append(action_record(
             stable_id("action", "anchor-text-repetition"),
-            "Diversify over-repeated internal anchor text",
-            f"{len(repeated_dests)} destination page(s) receive 80%+ identical internal anchor text across 5+ linking pages.",
-            "Vary internal anchors naturally using secondary terms from each destination's topic cluster while keeping anchors accurate to the target page.",
-            "Re-scan and confirm incoming internal anchors reflect natural descriptive variations.",
+            "Diversify over-repeated contextual internal anchor text",
+            f"{len(repeated_dests)} destination page(s) receive 80%+ identical non-navigation internal anchor text across 5+ linking pages.",
+            "Vary contextual internal anchors naturally using secondary terms from each destination's topic cluster while keeping global navigation labels consistent.",
+            "Re-scan and confirm contextual incoming internal anchors reflect natural descriptive variations.",
             affected,
             ev,
             kind="anchor_text",
