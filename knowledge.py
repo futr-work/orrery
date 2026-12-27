@@ -12,60 +12,111 @@ from urllib.parse import urlparse
 
 
 CATALOG_PATH = Path(__file__).resolve().parent / 'docs/research/backlinko/principles.jsonl'
+PLAYBOOK_PATHS = (
+    Path(__file__).resolve().parent / 'docs/research/compact-keywords/principles.jsonl',
+)
 MAX_CATALOG_BYTES = 128_000
 MAX_CARDS = 64
 MAX_PAGE_REVIEWS = 20
 
 
-@lru_cache(maxsize=1)
-def _load_catalog() -> tuple[dict[str, dict[str, Any]], str]:
-    try:
-        if CATALOG_PATH.stat().st_size > MAX_CATALOG_BYTES:
-            raise ValueError('catalog too large')
-        raw = CATALOG_PATH.read_bytes()
-        rows = [json.loads(line) for line in raw.decode('utf-8').splitlines() if line.strip()]
-        if not 0 < len(rows) <= MAX_CARDS:
-            raise ValueError('invalid catalog size')
-        cards = {}
-        for row in rows:
-            ident = row['id']
-            url = row['source_url']
-            parsed = urlparse(url)
+def _parse_catalog_file(path: Path, *, allow_internal: bool = False) -> tuple[dict[str, dict[str, Any]], bytes]:
+    if path.stat().st_size > MAX_CATALOG_BYTES:
+        raise ValueError('catalog too large')
+    raw = path.read_bytes()
+    rows = [json.loads(line) for line in raw.decode('utf-8').splitlines() if line.strip()]
+    if not 0 < len(rows) <= MAX_CARDS:
+        raise ValueError('invalid catalog size')
+    cards: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        ident = row['id']
+        url = str(row.get('source_url') or '')
+        parsed = urlparse(url)
+        source_type = str(row.get('source_type') or ('internal_playbook' if allow_internal else 'public_url'))
+        if allow_internal:
+            if source_type != 'internal_playbook':
+                raise ValueError('playbook catalog must only contain internal_playbook rows')
+            if not re.fullmatch(r'BOFU-\d{2}', ident) or ident in cards:
+                raise ValueError('invalid playbook principle id')
+            if parsed.scheme != 'internal' or not parsed.netloc or len(url) > 2048:
+                raise ValueError('invalid internal playbook source URL')
+            if row.get('review_status') != 'reviewed_internal_playbook':
+                raise ValueError('unreviewed playbook source')
+        else:
+            if source_type != 'public_url':
+                raise ValueError('primary catalog must only contain public_url rows')
             if not re.fullmatch(r'(?:TECH|AEO|CONTENT)-\d{2}', ident) or ident in cards:
                 raise ValueError('invalid principle id')
             if parsed.scheme != 'https' or parsed.netloc != 'backlinko.com' or not parsed.path.startswith('/') or len(url) > 2048:
                 raise ValueError('invalid source URL')
             if row.get('review_status') != 'complete_extracted_main_text_reviewed':
                 raise ValueError('unreviewed source')
-            card = {key: row.get(key) for key in ('id', 'area', 'title', 'source_url', 'authors', 'updated_at', 'principle', 'acceptance_criteria', 'caveats')}
-            for key in ('title', 'principle'):
-                if not isinstance(card[key], str) or not card[key] or len(card[key]) > 1500:
-                    raise ValueError('invalid principle text')
-            for key in ('acceptance_criteria', 'caveats'):
-                items = card[key]
-                if not isinstance(items, list) or len(items) > 8 or any(not isinstance(x, str) or len(x) > 1000 for x in items):
-                    raise ValueError('invalid principle criteria')
-            cards[ident] = card
-        return cards, hashlib.sha256(raw).hexdigest()[:16]
+        card = {key: row.get(key) for key in ('id', 'area', 'title', 'source_url', 'authors', 'updated_at', 'principle', 'acceptance_criteria', 'caveats')}
+        card['source_type'] = source_type
+        for key in ('title', 'principle'):
+            if not isinstance(card[key], str) or not card[key] or len(card[key]) > 1500:
+                raise ValueError('invalid principle text')
+        for key in ('acceptance_criteria', 'caveats'):
+            items = card[key]
+            if not isinstance(items, list) or len(items) > 8 or any(not isinstance(x, str) or len(x) > 1000 for x in items):
+                raise ValueError('invalid principle criteria')
+        cards[ident] = card
+    return cards, raw
+
+
+@lru_cache(maxsize=1)
+def _load_catalog() -> tuple[dict[str, dict[str, Any]], str]:
+    try:
+        cards, primary_raw = _parse_catalog_file(CATALOG_PATH, allow_internal=False)
     except (OSError, UnicodeError, ValueError, KeyError, TypeError):
         return {}, ''
+    hasher = hashlib.sha256(primary_raw)
+    for playbook_path in PLAYBOOK_PATHS:
+        if not playbook_path.is_file():
+            continue
+        try:
+            playbook_cards, playbook_raw = _parse_catalog_file(playbook_path, allow_internal=True)
+            if any(ident in cards for ident in playbook_cards):
+                continue
+            if len(cards) + len(playbook_cards) > MAX_CARDS:
+                continue
+            cards.update(playbook_cards)
+            hasher.update(playbook_raw)
+        except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+            continue
+    return cards, hasher.hexdigest()[:16]
 
 
 def knowledge_summary() -> dict[str, Any]:
     cards, version = _load_catalog()
+    external_count = sum(1 for card in cards.values() if card.get('source_type') != 'internal_playbook')
+    playbook_count = sum(1 for card in cards.values() if card.get('source_type') == 'internal_playbook')
+    publisher = 'Backlinko + Compact Keywords (internal)' if playbook_count else 'Backlinko'
     return {
-        'status': 'active' if cards else 'unavailable', 'reviewed_sources': len(cards),
-        'version': version, 'publisher': 'Backlinko',
-        'scope': 'Reviewed original principles guide recommendations and drafting; customer-page facts remain separate evidence.',
-        'coverage_note': 'Only the reviewed principles are active. The wider 475-source discovery index is not treated as fully reviewed advice.',
+        'status': 'active' if cards else 'unavailable',
+        'reviewed_sources': external_count,
+        'playbook_status': 'active' if playbook_count else 'unavailable',
+        'playbook_principles': playbook_count,
+        'version': version,
+        'publisher': publisher,
+        'scope': 'Reviewed original principles and internal BOFU playbooks guide recommendations and drafting; customer-page facts remain separate evidence.',
+        'coverage_note': 'Only the reviewed external sources and internal playbooks are active. The wider 475-source discovery index is not treated as fully reviewed advice.',
         'effect_on_search': 'not_measured',
     }
 
 
 def principles_for(*ids: str) -> list[dict[str, Any]]:
-    """Return selected cards, or the reviewed catalog when no IDs are supplied."""
+    """Return selected cards, or the reviewed external catalog when no IDs are supplied."""
     cards, _version = _load_catalog()
-    return [copy.deepcopy(cards[ident]) for ident in dict.fromkeys(ids or cards) if ident in cards]
+    if ids:
+        return [copy.deepcopy(cards[ident]) for ident in dict.fromkeys(ids) if ident in cards]
+    return [copy.deepcopy(card) for card in cards.values() if card.get('source_type') != 'internal_playbook']
+
+
+def playbook_principles() -> list[dict[str, Any]]:
+    """Return all reviewed internal playbook cards (e.g. Compact Keywords BOFU-*)."""
+    cards, _version = _load_catalog()
+    return [copy.deepcopy(card) for card in cards.values() if card.get('source_type') == 'internal_playbook']
 
 
 def guidance_for_action(action: dict[str, Any]) -> list[dict[str, Any]]:
@@ -81,14 +132,20 @@ def guidance_for_action(action: dict[str, Any]) -> list[dict[str, Any]]:
     kind = str(action.get('kind') or '').lower()
     if any('canonical' in x for x in fields) or 'canonical' in title:
         ids = ('TECH-02', 'TECH-03')
+    elif kind in {'click_depth', 'hub_architecture'}:
+        ids = ('TECH-04', 'BOFU-04')
     elif 'link' in kind or 'internal link' in title or 'inlinks' in fields:
         ids = ('TECH-04', 'CONTENT-06')
     elif 'title' in fields or 'h1' in fields or 'heading' in title:
-        ids = ('TECH-03', 'TECH-02')
+        ids = ('TECH-03', 'TECH-02', 'BOFU-03')
     elif 'intent' in kind or 'overlap' in title:
-        ids = ('TECH-06', 'CONTENT-01', 'TECH-07')
+        ids = ('TECH-06', 'CONTENT-01', 'TECH-07', 'BOFU-01')
     elif 'raw' in title or 'render' in title or action.get('observation_status') in {'rendered_unknown', 'unknown_content_scope'}:
         ids = ('TECH-02', 'AEO-02')
+    elif 'placeholder_text_matches' in fields or 'meta_robots' in fields or 'placeholder' in title or 'lorem' in title or 'noindex' in title:
+        ids = ('TECH-02', 'BOFU-05')
+    elif 'images_missing_alt_count' in fields or 'first_image_missing_alt' in fields or re.search(r'\balt\s+(?:text|attribute)\b', title):
+        ids = ('TECH-03', 'BOFU-06')
     else:
         ids = ('AEO-02', 'CONTENT-02', 'CONTENT-03', 'AEO-07')
     return principles_for(*ids)
