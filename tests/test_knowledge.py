@@ -102,11 +102,23 @@ class ReviewedKnowledgeTests(unittest.TestCase):
         summary = knowledge.knowledge_summary()
         self.assertEqual(summary['status'], 'active')
         self.assertEqual(summary['reviewed_sources'], 21)
-        self.assertEqual(summary['playbook_principles'], 8)
+        self.assertEqual(summary['playbook_principles'], 11)
         bofu_cards = knowledge.principles_for('BOFU-01', 'BOFU-04', 'BOFU-05')
         self.assertEqual([c['id'] for c in bofu_cards], ['BOFU-01', 'BOFU-04', 'BOFU-05'])
         self.assertTrue(all(c['source_type'] == 'internal_playbook' for c in bofu_cards))
         self.assertTrue(all(c['source_url'].startswith('internal://compact-keywords/') for c in bofu_cards))
+        sem_cards = knowledge.principles_for('SEM-01', 'SEM-02', 'SEM-03')
+        self.assertEqual([c['id'] for c in sem_cards], ['SEM-01', 'SEM-02', 'SEM-03'])
+        self.assertTrue(all(c['source_type'] == 'internal_playbook' for c in sem_cards))
+        self.assertTrue(all(c['source_url'].startswith('internal://semantic-seo/') for c in sem_cards))
+
+    def test_semantic_seo_momentum_guidance_routes(self):
+        momentum_cards = knowledge.guidance_for_action({'kind': 'publication_momentum', 'title': 'Plan patternless hub refresh sprint'})
+        self.assertEqual([c['id'] for c in momentum_cards], ['CONTENT-02', 'SEM-01', 'SEM-02'])
+        cadence_cards = knowledge.guidance_for_action({'title': 'Audit publication frequency and cost of retrieval'})
+        self.assertEqual([c['id'] for c in cadence_cards], ['CONTENT-02', 'SEM-01', 'SEM-02'])
+        launch_cards = knowledge.guidance_for_action({'kind': 'launch_timing', 'title': 'Schedule launch in flat algorithmic season'})
+        self.assertEqual([c['id'] for c in launch_cards], ['SEM-03', 'SEM-01'])
 
     def test_bofu_guidance_routes_for_hygiene_and_hub_actions(self):
         hub_cards = knowledge.guidance_for_action({'kind': 'hub_architecture', 'title': 'Create /uses/ hub'})
