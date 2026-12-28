@@ -363,10 +363,16 @@ def build_meridian_weekly_export(
 
     blockers: list[str] = []
     warnings: list[str] = []
+    population_required = geos_count > 1
 
     if total_observations == 0:
         blockers.append(f"No complete Mon-Sun summable observations found for domain {target_domain!r}.")
     else:
+        if using_geo_rows and geos_count < MIN_GEOS_FOR_GEO_MODEL:
+            blockers.append(
+                f"Geo-level export has only {geos_count} geo(s); need at least {MIN_GEOS_FOR_GEO_MODEL} geos "
+                "for a geo-level Meridian model (or export Property-level rows for a national model)."
+            )
         if weeks_collected < min_weeks_required:
             blockers.append(
                 f"Need at least {min_weeks_required} complete Mon-Sun weeks "
@@ -387,7 +393,7 @@ def build_meridian_weekly_export(
                 f"threshold ({MIN_DATA_POINTS_PER_EFFECT})."
             )
 
-    if is_geo_model:
+    if population_required:
         warnings.append("Geo-level Meridian models require a geo population table to be merged before fitting.")
     if using_geo_rows and property_records:
         warnings.append(
@@ -421,7 +427,7 @@ def build_meridian_weekly_export(
             "organic_inputs_ready": organic_inputs_ready,
             "model_scope": "geo" if is_geo_model else "national",
             "granularity": "geo" if using_geo_rows else "property",
-            "population_required": is_geo_model,
+            "population_required": population_required,
             "population_included": False,
             "kpi_source": "signup_click_rate.numerator (verified signup clicks)",
             "geos": geos,
@@ -608,7 +614,7 @@ def compute_intervention_lift(
     Compares treated pages/geos against disjoint untouched control pages/geos on the same domain across
     Mon-Sun aligned pre- and post-intervention windows.
     - Returns `value_status: "unknown"` when any scope x week cell is missing or baselines are below `min_baseline`.
-    - Returns `value_status: "inconclusive"` when there are too few weeks/controls, pre-trends diverge, or the 95% CI includes 0.
+    - Returns `value_status: "inconclusive"` when there are too few weeks/controls, pre-trends are not parallel, or the 95% CI includes 0.
     - Returns `value_status: "measured"` when all checks pass and the 95% CI excludes 0.
     """
     target_domain = _normalize_domain(domain)
@@ -771,8 +777,12 @@ def compute_intervention_lift(
         )
     if pre_trend["status"] == "divergent":
         inconclusive_reasons.append(
-            f"Pre-intervention trend diverged significantly (drift={pre_trend['drift_pct']:.1%}); "
-            "parallel-trends assumption may not hold."
+            f"Pre-intervention trend diverged significantly (status={pre_trend['status']}, "
+            f"drift={pre_trend['drift_pct']:.1%}); parallel-trends assumption may not hold."
+        )
+    elif pre_trend["status"] != "parallel":
+        inconclusive_reasons.append(
+            f"Pre-intervention parallel-trends check did not pass (status={pre_trend['status']})."
         )
     if ci_low_pct <= 0.0 <= ci_high_pct:
         inconclusive_reasons.append(

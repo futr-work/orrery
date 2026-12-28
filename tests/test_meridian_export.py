@@ -154,6 +154,65 @@ class MeridianExportTests(unittest.TestCase):
         self.assertTrue(readiness["population_required"])
         self.assertTrue(any("population" in w.lower() for w in readiness["warnings"]))
 
+    def test_one_and_four_geos_at_156_weeks_are_not_meridian_ready(self):
+        start_monday = date(2023, 1, 2)  # Monday
+        for geos, expect_pop_required in ((["US-CA"], False), (["US-CA", "US-NY", "US-TX", "US-FL"], True)):
+            with self.subTest(geos_count=len(geos)):
+                obs = []
+                for week_idx in range(156):
+                    wk = start_monday + timedelta(days=7 * week_idx)
+                    for geo in geos:
+                        obs.append(_make_weekly_obs("callfinix.com", "gsc_clicks", f"Geo: {geo}", wk, 100))
+                        obs.append(_make_weekly_obs("callfinix.com", "gsc_impressions", f"Geo: {geo}", wk, 2000))
+                        obs.append(
+                            _make_weekly_obs(
+                                "callfinix.com",
+                                "signup_click_rate",
+                                f"Geo: {geo}",
+                                wk,
+                                5,
+                                100,
+                                method="ga4:signup_clicks",
+                            )
+                        )
+                bundle = build_meridian_weekly_export(obs, "callfinix.com")
+                readiness = bundle["readiness"]
+                self.assertFalse(readiness["meridian_ready"])
+                self.assertEqual(readiness["granularity"], "geo")
+                self.assertEqual(readiness["geos_count"], len(geos))
+                self.assertEqual(readiness["population_required"], expect_pop_required)
+                self.assertTrue(any("geo" in b.lower() for b in readiness["blockers"]))
+                if expect_pop_required:
+                    self.assertTrue(any("population" in w.lower() for w in readiness["warnings"]))
+
+    def test_complete_156_week_property_export_is_meridian_ready(self):
+        start_monday = date(2023, 1, 2)  # Monday
+        obs = []
+        for week_idx in range(156):
+            wk = start_monday + timedelta(days=7 * week_idx)
+            obs.append(_make_weekly_obs("callfinix.com", "gsc_clicks", "Property", wk, 400 + week_idx))
+            obs.append(_make_weekly_obs("callfinix.com", "gsc_impressions", "Property", wk, 10000 + week_idx * 10))
+            obs.append(
+                _make_weekly_obs(
+                    "callfinix.com",
+                    "signup_click_rate",
+                    "Property",
+                    wk,
+                    15,
+                    400 + week_idx,
+                    method="ga4:signup_clicks",
+                )
+            )
+        bundle = build_meridian_weekly_export(obs, "callfinix.com")
+        readiness = bundle["readiness"]
+        self.assertTrue(readiness["meridian_ready"])
+        self.assertTrue(readiness["organic_inputs_ready"])
+        self.assertEqual(readiness["model_scope"], "national")
+        self.assertEqual(readiness["granularity"], "property")
+        self.assertFalse(readiness["population_required"])
+        self.assertEqual(readiness["weeks_collected"], 156)
+        self.assertEqual(readiness["blockers"], [])
+
     def test_missing_kpi_blocks_readiness(self):
         start_monday = date(2024, 1, 1)
         geos = ["US-CA", "US-NY", "US-TX", "US-FL", "US-IL"]
@@ -524,6 +583,36 @@ class InterventionLiftTests(unittest.TestCase):
         )
         self.assertEqual(few_ctrl["value_status"], "inconclusive")
         self.assertIn("control scopes", few_ctrl["reason"])
+
+    def test_zero_to_nonzero_pre_period_surge_returns_inconclusive(self):
+        # 26 pre weeks: 0/wk in first 13 weeks, then 60/wk in second 13 weeks; 26 post weeks at 120/wk.
+        # Controls are flat and high-volume so the naive CI excludes zero, but pre-trend is insufficient_baseline.
+        start_monday = date(2025, 1, 6)  # Monday
+        pre_weeks = [start_monday + timedelta(days=7 * i) for i in range(26)]
+        post_weeks = [start_monday + timedelta(days=7 * (26 + i)) for i in range(26)]
+        obs = []
+        for idx, wk in enumerate(pre_weeks):
+            obs.append(_make_weekly_obs("callfinix.com", "gsc_clicks", "Page: /pricing", wk, 0 if idx < 13 else 60))
+            obs.append(_make_weekly_obs("callfinix.com", "gsc_clicks", "Page: /blog", wk, 500))
+            obs.append(_make_weekly_obs("callfinix.com", "gsc_clicks", "Page: /docs", wk, 500))
+        for wk in post_weeks:
+            obs.append(_make_weekly_obs("callfinix.com", "gsc_clicks", "Page: /pricing", wk, 120))
+            obs.append(_make_weekly_obs("callfinix.com", "gsc_clicks", "Page: /blog", wk, 500))
+            obs.append(_make_weekly_obs("callfinix.com", "gsc_clicks", "Page: /docs", wk, 500))
+
+        result = compute_intervention_lift(
+            obs,
+            "callfinix.com",
+            treated_scopes=["Page: /pricing"],
+            control_scopes=["Page: /blog", "Page: /docs"],
+            pre_start=pre_weeks[0].isoformat(),
+            pre_end=(pre_weeks[-1] + timedelta(days=6)).isoformat(),
+            post_start=post_weeks[0].isoformat(),
+            post_end=(post_weeks[-1] + timedelta(days=6)).isoformat(),
+        )
+        self.assertEqual(result["value_status"], "inconclusive")
+        self.assertEqual(result["pre_trend"]["status"], "insufficient_baseline")
+        self.assertIn("insufficient_baseline", result["reason"])
 
     def test_no_effect_simulation_controls_false_positive_rate(self):
         rng = random.Random(20261228)
