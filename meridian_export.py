@@ -586,10 +586,32 @@ def _compute_pre_trend(
     ci_low = math.expm1(log_drift - crit * se)
     ci_high = math.expm1(log_drift + crit * se)
     divergent = not (ci_low <= 0.0 <= ci_high)
+
+    # Also test linear weekly log-ratio slope to catch steady pre-existing trends
+    # whose within-half variance can mask a split-half test.
+    slope_per_week = None
+    if len(pre_weeks) >= 3:
+        n = len(pre_weeks)
+        ys = [math.log((treated_pre_by_week[w] + 0.5) / (control_pre_by_week[w] + 0.5)) for w in pre_weeks]
+        t_mean = (n - 1) / 2.0
+        y_mean = sum(ys) / n
+        sxx = sum((i - t_mean) ** 2 for i in range(n))
+        sxy = sum((i - t_mean) * (ys[i] - y_mean) for i in range(n))
+        if sxx > 0.0:
+            slope = sxy / sxx
+            slope_per_week = round(slope, 6)
+            intercept = y_mean - slope * t_mean
+            rss = sum((ys[i] - (intercept + slope * i)) ** 2 for i in range(n))
+            se_slope = math.sqrt((rss / (n - 2)) / sxx)
+            slope_crit = _t_crit_95(n - 2)
+            if (se_slope == 0.0 and abs(slope) > 1e-9) or (se_slope > 0.0 and abs(slope) > slope_crit * se_slope):
+                divergent = True
+
     return {
         "status": "divergent" if divergent else "parallel",
         "drift_pct": round(math.expm1(log_drift), 6),
         "ci_95": [round(ci_low, 6), round(ci_high, 6)],
+        "slope_per_week": slope_per_week,
     }
 
 
