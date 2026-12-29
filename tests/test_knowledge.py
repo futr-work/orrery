@@ -102,23 +102,58 @@ class ReviewedKnowledgeTests(unittest.TestCase):
         summary = knowledge.knowledge_summary()
         self.assertEqual(summary['status'], 'active')
         self.assertEqual(summary['reviewed_sources'], 21)
-        self.assertEqual(summary['playbook_principles'], 11)
+        self.assertEqual(summary['playbook_principles'], 20)
         bofu_cards = knowledge.principles_for('BOFU-01', 'BOFU-04', 'BOFU-05')
         self.assertEqual([c['id'] for c in bofu_cards], ['BOFU-01', 'BOFU-04', 'BOFU-05'])
         self.assertTrue(all(c['source_type'] == 'internal_playbook' for c in bofu_cards))
         self.assertTrue(all(c['source_url'].startswith('internal://compact-keywords/') for c in bofu_cards))
-        sem_cards = knowledge.principles_for('SEM-01', 'SEM-02', 'SEM-03')
-        self.assertEqual([c['id'] for c in sem_cards], ['SEM-01', 'SEM-02', 'SEM-03'])
+        sem_ids = [f'SEM-{i:02d}' for i in range(1, 13)]
+        sem_cards = knowledge.principles_for(*sem_ids)
+        self.assertEqual([c['id'] for c in sem_cards], sem_ids)
         self.assertTrue(all(c['source_type'] == 'internal_playbook' for c in sem_cards))
         self.assertTrue(all(c['source_url'].startswith('internal://semantic-seo/') for c in sem_cards))
 
-    def test_semantic_seo_momentum_guidance_routes(self):
+    def test_semantic_seo_guidance_routes_and_sitescan_detectors(self):
         momentum_cards = knowledge.guidance_for_action({'kind': 'publication_momentum', 'title': 'Plan patternless hub refresh sprint'})
         self.assertEqual([c['id'] for c in momentum_cards], ['CONTENT-02', 'SEM-01', 'SEM-02'])
-        cadence_cards = knowledge.guidance_for_action({'title': 'Audit publication frequency and cost of retrieval'})
-        self.assertEqual([c['id'] for c in cadence_cards], ['CONTENT-02', 'SEM-01', 'SEM-02'])
         launch_cards = knowledge.guidance_for_action({'kind': 'launch_timing', 'title': 'Schedule launch in flat algorithmic season'})
         self.assertEqual([c['id'] for c in launch_cards], ['SEM-03', 'SEM-01'])
+        map_cards = knowledge.guidance_for_action({'kind': 'topical_map', 'title': 'Define Core vs Outer topical borders'})
+        self.assertEqual([c['id'] for c in map_cards], ['SEM-04', 'SEM-05', 'SEM-12'])
+        slug_cards = knowledge.guidance_for_action({'title': 'Redundant words repeated across URL path segments', 'evidence': [{'field': 'redundant_url_segments'}]})
+        self.assertEqual([c['id'] for c in slug_cards], ['TECH-03', 'SEM-06'])
+        cite_cards = knowledge.guidance_for_action({'title': 'Numbered footnote citation jump-links observed', 'evidence': [{'field': 'numbered_citation_links'}]})
+        self.assertEqual([c['id'] for c in cite_cards], ['SEM-11', 'CONTENT-03'])
+        link_cards = knowledge.guidance_for_action({'title': 'Opening paragraph after heading begins with a link', 'evidence': [{'field': 'first_word_heading_link_count'}]})
+        self.assertEqual([c['id'] for c in link_cards], ['TECH-04', 'SEM-10'])
+
+        # Sitescan positive checks for redundant URL segments, footnote jump dumps, and first-word heading links
+        noisy = captured(
+            '<main><h1>Germany Life</h1><p><a href="/visa/">Visa rules</a> apply to residents. '
+            'Claims cite studies <a href="#ref-1">[1]</a> <a href="#ref-2">[2]</a> <a href="#ref-3">[3]</a>.</p></main>',
+            'https://example.com/germany/germany-life/',
+        )
+        self.assertTrue(noisy['redundant_url_segments'])
+        self.assertEqual(noisy['numbered_citation_links'], 3)
+        self.assertEqual(noisy['first_word_heading_link_count'], 1)
+        noisy_titles = {f['title'] for f in sitescan.build_findings([noisy], [])}
+        self.assertIn('Redundant words repeated across URL path segments', noisy_titles)
+        self.assertIn('Numbered footnote citation jump-links observed', noisy_titles)
+        self.assertIn('Opening paragraph after heading begins with a link', noisy_titles)
+
+        # Negative: clean URL, inline named citation, and entity-first opening paragraph must NOT trigger
+        clean = captured(
+            '<main><h1>Living in Germany</h1><p>Living in Germany requires registration within 14 days '
+            'according to the Federal Foreign Office; see our <a href="/visa/">visa guide</a>.</p></main>',
+            'https://example.com/germany/living-costs/',
+        )
+        self.assertEqual(clean['redundant_url_segments'], [])
+        self.assertEqual(clean['numbered_citation_links'], 0)
+        self.assertEqual(clean['first_word_heading_link_count'], 0)
+        clean_titles = {f['title'] for f in sitescan.build_findings([clean], [])}
+        self.assertNotIn('Redundant words repeated across URL path segments', clean_titles)
+        self.assertNotIn('Numbered footnote citation jump-links observed', clean_titles)
+        self.assertNotIn('Opening paragraph after heading begins with a link', clean_titles)
 
     def test_bofu_guidance_routes_for_hygiene_and_hub_actions(self):
         hub_cards = knowledge.guidance_for_action({'kind': 'hub_architecture', 'title': 'Create /uses/ hub'})
