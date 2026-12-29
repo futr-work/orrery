@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 CATALOG_PATH = Path(__file__).resolve().parent / 'docs/research/backlinko/principles.jsonl'
 PLAYBOOK_PATHS = (
     Path(__file__).resolve().parent / 'docs/research/compact-keywords/principles.jsonl',
+    Path(__file__).resolve().parent / 'docs/research/semantic-seo/principles.jsonl',
 )
 MAX_CATALOG_BYTES = 128_000
 MAX_CARDS = 64
@@ -36,7 +37,7 @@ def _parse_catalog_file(path: Path, *, allow_internal: bool = False) -> tuple[di
         if allow_internal:
             if source_type != 'internal_playbook':
                 raise ValueError('playbook catalog must only contain internal_playbook rows')
-            if not re.fullmatch(r'BOFU-\d{2}', ident) or ident in cards:
+            if not re.fullmatch(r'(?:BOFU|SEM)-\d{2}', ident) or ident in cards:
                 raise ValueError('invalid playbook principle id')
             if parsed.scheme != 'internal' or not parsed.netloc or len(url) > 2048:
                 raise ValueError('invalid internal playbook source URL')
@@ -91,7 +92,7 @@ def knowledge_summary() -> dict[str, Any]:
     cards, version = _load_catalog()
     external_count = sum(1 for card in cards.values() if card.get('source_type') != 'internal_playbook')
     playbook_count = sum(1 for card in cards.values() if card.get('source_type') == 'internal_playbook')
-    publisher = 'Backlinko + Compact Keywords (internal)' if playbook_count else 'Backlinko'
+    publisher = 'Backlinko + Compact Keywords & Semantic SEO (internal)' if playbook_count else 'Backlinko'
     return {
         'status': 'active' if cards else 'unavailable',
         'reviewed_sources': external_count,
@@ -132,6 +133,12 @@ def guidance_for_action(action: dict[str, Any]) -> list[dict[str, Any]]:
     kind = str(action.get('kind') or '').lower()
     if any('canonical' in x for x in fields) or 'canonical' in title:
         ids = ('TECH-02', 'TECH-03')
+    elif 'redundant_url_segments' in fields or kind == 'ir_zone' or re.search(r'\b(redundant\s+words\s+repeated|ir\s+zone)\b', title):
+        ids = ('TECH-03', 'SEM-06')
+    elif 'numbered_citation_links' in fields or kind in {'citation_dump', 'eav_consistency'} or re.search(r'\b(footnote\s+citation|e-a-v|knowledge\s+base)\b', title):
+        ids = ('SEM-11', 'CONTENT-03')
+    elif 'first_word_heading_link_count' in fields or kind == 'first_word_link' or re.search(r'\bopening\s+paragraph\s+after\s+heading\s+begins\s+with\s+a\s+link\b', title):
+        ids = ('TECH-04', 'SEM-10')
     elif kind in {'click_depth', 'hub_architecture'}:
         ids = ('TECH-04', 'BOFU-04')
     elif 'link' in kind or 'internal link' in title or 'inlinks' in fields:
@@ -144,6 +151,18 @@ def guidance_for_action(action: dict[str, Any]) -> list[dict[str, Any]]:
         ids = ('TECH-02', 'AEO-02')
     elif 'placeholder_text_matches' in fields or 'meta_robots' in fields or 'placeholder' in title or 'lorem' in title or 'noindex' in title:
         ids = ('TECH-02', 'BOFU-05')
+    elif kind in {'publication_momentum', 'content_refresh', 'crawl_budget'} or re.search(r'\b(momentum|refresh(?:ment)?\s+frequency|publication\s+frequency|cadence|cost\s+of\s+retrieval)\b', title):
+        ids = ('CONTENT-02', 'SEM-01', 'SEM-02')
+    elif kind in {'launch_timing', 'core_update_review'} or re.search(r'\b(core\s+update|flat\s+algorithmic\s+season|rankability)\b', title):
+        ids = ('SEM-03', 'SEM-01')
+    elif kind in {'topical_map', 'source_context', 'topical_border'} or re.search(r'\b(topical\s+map|source\s+context|topical\s+border|central\s+entity)\b', title):
+        ids = ('SEM-04', 'SEM-05', 'SEM-12')
+    elif kind in {'contextual_border', 'macro_micro'} or re.search(r'\b(contextual\s+border|macro\s+context|supplementary\s+content)\b', title):
+        ids = ('SEM-07', 'CONTENT-02')
+    elif kind in {'algorithmic_authorship', 'subordinate_text', 'first_word_sequence'} or re.search(r'\b(algorithmic\s+authorship|subordinate\s+text|first\s+word\s+sequence)\b', title):
+        ids = ('SEM-08', 'SEM-09', 'AEO-02')
+    elif kind in {'quality_node', 'content_brief'} or re.search(r'\b(quality\s+node|semantic\s+content\s+item\s+brief)\b', title):
+        ids = ('SEM-12', 'SEM-05', 'SEM-08')
     elif 'images_missing_alt_count' in fields or 'first_image_missing_alt' in fields or re.search(r'\balt\s+(?:text|attribute)\b', title):
         ids = ('TECH-03', 'BOFU-06')
     else:

@@ -1427,6 +1427,24 @@ def page_from_document(
     for prev, curr in zip(parsed.heading_levels, parsed.heading_levels[1:]):
         if curr > prev + 1:
             heading_skips.append((prev, curr))
+    # Semantic SEO IR-zone & microsemantics signals (Koray L07/L10, L49/L70, L73)
+    path_segments = [seg for seg in urllib.parse.urlparse(final_url).path.lower().split("/") if seg]
+    redundant_url_segments: list[str] = []
+    for prev_seg, curr_seg in zip(path_segments, path_segments[1:]):
+        prev_tokens = {t for t in re.split(r"[^a-z0-9]+", prev_seg) if len(t) >= 4 and not t.isdigit()}
+        curr_tokens = {t for t in re.split(r"[^a-z0-9]+", curr_seg) if len(t) >= 4 and not t.isdigit()}
+        overlap = sorted(prev_tokens & curr_tokens)
+        if overlap:
+            redundant_url_segments.append(f"/{prev_seg}/{curr_seg} ({', '.join(overlap[:2])})")
+    numbered_citation_links = sum(
+        1
+        for rec in anchor_records
+        if str(rec.get("href") or "").startswith("#")
+        and re.fullmatch(r"\[\d+\]", str(rec.get("anchor_text") or "").strip())
+    )
+    first_word_heading_link_count = len(
+        re.findall(r"</h[12]>\s*<p(?:\s[^>]*)?>\s*<a\b", raw_html, re.I)
+    )
     word_count = len(re.findall(r"\b\w+\b", text))
     status_code = int(document.get("status_code") or 0)
     is_js_rendering_suspected = bool(parsed.has_js_container and word_count < 30 and len(links) == 0)
@@ -1450,6 +1468,9 @@ def page_from_document(
         "first_image_missing_alt": first_image_missing_alt,
         "placeholder_text_matches": placeholder_matches,
         "heading_skips": [f"H{prev}->H{curr}" for prev, curr in heading_skips],
+        "redundant_url_segments": redundant_url_segments[:5],
+        "numbered_citation_links": numbered_citation_links,
+        "first_word_heading_link_count": first_word_heading_link_count,
         "is_js_rendering_suspected": is_js_rendering_suspected,
         "is_bot_blocked": is_bot_blocked,
         "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
@@ -2065,6 +2086,45 @@ def build_findings(pages: list[dict[str, Any]], warnings: list[str]) -> list[dic
                 page_evidence(first_image_missing_alt_pages, "first_image_missing_alt", True),
                 "Add a descriptive alt attribute to the primary content image (or alt=\"\" if decorative).",
                 "Re-scan and confirm the first image includes an appropriate alt attribute.",
+            )
+        )
+    redundant_slug_pages = [page for page in pages if page.get("redundant_url_segments")]
+    if redundant_slug_pages:
+        findings.append(
+            finding(
+                "technical",
+                "Redundant words repeated across URL path segments",
+                "info",
+                f"{len(redundant_slug_pages)} captured URL(s) repeat non-trivial words across adjacent path segments (e.g. /topic/topic-detail/).",
+                page_evidence(redundant_slug_pages, "redundant_url_segments", None),
+                "Prefer concise, non-repeating URL path segments on new routes (preserve live URLs with 301 redirects only if consolidating).",
+                "Re-scan and confirm new or updated routes avoid repeating parent folder words in child slugs.",
+            )
+        )
+    citation_dump_pages = [page for page in pages if int(page.get("numbered_citation_links") or 0) >= 3]
+    if citation_dump_pages:
+        findings.append(
+            finding(
+                "content",
+                "Numbered footnote citation jump-links observed",
+                "info",
+                f"{len(citation_dump_pages)} captured page(s) use 3+ bracketed numeric footnote jump-links ([1], [2], [3]) instead of inline named-entity attribution.",
+                page_evidence(citation_dump_pages, "numbered_citation_links", None),
+                "Cite named institutions, journals, or official sources inline inside the supporting passage rather than relying solely on bottom footnote jumps.",
+                "Re-scan and verify key claims carry inline named-entity citations in the supporting paragraph.",
+            )
+        )
+    first_word_link_pages = [page for page in pages if int(page.get("first_word_heading_link_count") or 0) > 0]
+    if first_word_link_pages:
+        findings.append(
+            finding(
+                "content",
+                "Opening paragraph after heading begins with a link",
+                "info",
+                f"{len(first_word_link_pages)} captured page(s) place an anchor tag at the very first word of a paragraph immediately following an H1 or H2.",
+                page_evidence(first_word_link_pages, "first_word_heading_link_count", None),
+                "Define the section's entity and deliver the core predicate answer first, then place internal links later in the passage with surrounding annotation text.",
+                "Re-scan and confirm opening subordinate sentences under H1/H2 lead with the entity and direct answer before linking out.",
             )
         )
     placeholder_pages = [page for page in pages if page.get("placeholder_text_matches")]
