@@ -660,6 +660,35 @@ def schema_types_from_scripts(scripts: list[str]) -> tuple[list[str], list[str]]
     return sorted(set(types))[:20], errors[:8]
 
 
+def has_jsonld_type(scripts: list[str], target_type: str) -> bool:
+    """Return True when any parsed JSON-LD block contains target_type at any nested object."""
+    def walk(value: Any, depth: int) -> bool:
+        if depth > 12:
+            return False
+        if isinstance(value, dict):
+            schema_type = value.get("@type")
+            if isinstance(schema_type, str) and schema_type == target_type:
+                return True
+            if isinstance(schema_type, list) and target_type in schema_type:
+                return True
+            return any(walk(v, depth + 1) for v in value.values())
+        if isinstance(value, list):
+            return any(walk(item, depth + 1) for item in value[:40])
+        return False
+
+    for script in scripts:
+        raw = script.strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        if walk(data, 0):
+            return True
+    return False
+
+
 def collect_schema_types(value: Any, out: list[str]) -> None:
     if isinstance(value, dict):
         schema_type = value.get("@type")
@@ -1227,7 +1256,7 @@ class SiteScanner:
             result["error"] = f"scan_failed: {exc.__class__.__name__}"
             warnings.append("Scan stopped after a fetch or parse error.")
 
-        findings = build_findings(pages, warnings)
+        findings = build_findings(pages, warnings, sitemap_discovered_keys)
         buyer_questions = build_buyer_questions(pages, result["url"])
         public_pages = public_page_records(pages)
         final_coverage = coverage()
@@ -1412,6 +1441,9 @@ def page_from_document(
             break
     canonical = canonical_observation(canonical_raw, final_url) if canonical_raw else ""
     types, jsonld_errors = schema_types_from_scripts(parsed.scripts)
+    has_search_action = "SearchAction" in types or has_jsonld_type(parsed.scripts, "SearchAction")
+    og_image_raw = parsed.meta.get("og:image", "").strip()
+    og_image = urllib.parse.urljoin(final_url, og_image_raw)[:400] if og_image_raw else ""
     anchor_records = list(parsed.anchor_records)
     recorded_hrefs = {record.get("href", "") for record in anchor_records}
     anchor_records.extend({"href": href, "anchor_text": ""} for href in parsed.anchors if href not in recorded_hrefs)
@@ -1457,10 +1489,12 @@ def page_from_document(
         "title": title[:220],
         "meta_description": parsed.meta.get("description", "")[:360],
         "canonical": canonical,
+        "og_image": og_image,
         "meta_robots": parsed.meta.get("robots", "")[:180],
         "h1": parsed.h1[:8],
         "h2": parsed.h2[:12],
         "schema_types": types,
+        "has_search_action": has_search_action,
         "jsonld_errors": jsonld_errors,
         "word_count": word_count,
         "images_count": images_count,
@@ -1740,7 +1774,11 @@ def infer_project_hint(start_url: str, pages: list[dict[str, Any]]) -> dict[str,
     return {"brand": brand[:100], "domain": domain, "scenario": scenario, "basis": basis, "inferred": True}
 
 
-def build_findings(pages: list[dict[str, Any]], warnings: list[str]) -> list[dict[str, Any]]:
+def build_findings(
+    pages: list[dict[str, Any]],
+    warnings: list[str],
+    sitemap_discovered_keys: set[str] | None = None,
+) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     incomplete_warnings = [warning for warning in warnings if warning != RAW_HTML_SCOPE_WARNING]
     if incomplete_warnings:
@@ -2185,6 +2223,134 @@ def build_findings(pages: list[dict[str, Any]], warnings: list[str]) -> list[dic
                     "Re-scan and confirm pages link to relevant related pages or parent categories.",
                 )
             )
+    sitemap_keys = sitemap_discovered_keys or set()
+
+    def _is_noindex(page: dict[str, Any]) -> bool:
+        tokens = {
+            token.strip().lower()
+            for token in re.split(r"[,\s]+", str(page.get("meta_robots") or ""))
+            if token.strip()
+        }
+        return "noindex" in tokens or "none" in tokens
+
+    if sitemap_keys:
+        sitemap_noindex_pages = [
+            page for page in pages
+            if url_key(str(page.get("url") or "")) in sitemap_keys and _is_noindex(page)
+        ]
+        if sitemap_noindex_pages:
+            findings.append(
+                finding(
+                    "technical",
+                    "Sitemap URLs marked noindex",
+                    "high",
+                    f"{len(sitemap_noindex_pages)} sitemap-listed page(s) carry meta robots noindex/none.",
+                    page_evidence(sitemap_noindex_pages, "meta_robots", None),
+                    "Remove intentionally non-indexable pages (e.g., thank-you or utility pages) from sitemap.xml, or remove noindex if they should rank.",
+                    "Re-scan and confirm zero sitemap-listed URLs declare meta robots noindex/none.",
+                )
+            )
+        sitemap_canonical_mismatch = []
+        for page in pages:
+            p_url = str(page.get("url") or "")
+            canon = str(page.get("canonical") or "")
+            if (
+                int(page.get("status_code") or 0) == 200
+                and url_key(p_url) in sitemap_keys
+                and canon
+                and url_key(canon) != url_key(p_url)
+            ):
+                sitemap_canonical_mismatch.append(page)
+        if sitemap_canonical_mismatch:
+            findings.append(
+                finding(
+                    "technical",
+                    "Sitemap URLs canonicalize elsewhere",
+                    "medium",
+                    f"{len(sitemap_canonical_mismatch)} sitemap-listed page(s) declare a canonical URL pointing to a different page.",
+                    page_evidence(sitemap_canonical_mismatch, "canonical", None),
+                    "Either give each sitemap URL a self-referencing canonical or remove non-canonical URLs from sitemap.xml.",
+                    "Re-scan and confirm every sitemap URL canonicalizes to itself.",
+                )
+            )
+
+    indexable_ok_pages = [
+        page for page in pages
+        if int(page.get("status_code") or 0) == 200 and not _is_noindex(page)
+    ]
+    if indexable_ok_pages:
+        svg_og_pages = []
+        missing_og_pages = []
+        for page in indexable_ok_pages:
+            og = str(page.get("og_image") or "").strip()
+            if not og:
+                missing_og_pages.append(page)
+            elif urllib.parse.urlparse(og).path.lower().endswith(".svg"):
+                svg_og_pages.append(page)
+        if svg_og_pages:
+            findings.append(
+                finding(
+                    "social",
+                    "Non-raster SVG og:image observed",
+                    "medium",
+                    f"{len(svg_og_pages)} indexable page(s) use an SVG og:image, which many social platforms ignore.",
+                    page_evidence(svg_og_pages, "og_image", None),
+                    "Replace SVG og:image with a raster 1200x630 PNG or JPEG image.",
+                    "Re-scan and confirm og:image points to a raster PNG/JPEG URL.",
+                )
+            )
+        if missing_og_pages:
+            findings.append(
+                finding(
+                    "social",
+                    "Pages missing og:image metadata",
+                    "low",
+                    f"{len(missing_og_pages)} indexable page(s) lack og:image metadata for social previews.",
+                    page_evidence(missing_og_pages, "og_image", "missing"),
+                    "Add a shared 1200x630 PNG/JPEG og:image (and ensure route metadata overrides do not drop it).",
+                    "Re-scan and confirm indexable pages expose a raster og:image tag.",
+                )
+            )
+
+    search_action_pages = [
+        page for page in pages
+        if page.get("has_search_action") or "SearchAction" in (page.get("schema_types") or [])
+    ]
+    if search_action_pages:
+        findings.append(
+            finding(
+                "schema",
+                "Retired SearchAction schema observed",
+                "low",
+                f"{len(search_action_pages)} page(s) emit JSON-LD SearchAction (retired Sitelinks Search Box feature).",
+                page_evidence(search_action_pages, "schema_types", "SearchAction"),
+                "Remove retired SearchAction / potentialAction markup from WebSite JSON-LD.",
+                "Re-scan and confirm SearchAction no longer appears in JSON-LD.",
+            )
+        )
+
+    utility_thin_exempt_re = re.compile(
+        r"^/(?:privacy|privacy-policy|terms|terms-and-conditions|sms-terms|sms-consent|california-privacy|your-privacy-choices|contact|about|thank-you|login|signin|sign-in|signup|sign-up|logout|account|admin|checkout|cart|llm-info)(?:/|$)",
+        re.I,
+    )
+    thin_pages = [
+        page for page in indexable_ok_pages
+        if not page.get("is_js_rendering_suspected")
+        and 0 < int(page.get("word_count") or 0) < 300
+        and not utility_thin_exempt_re.match(urllib.parse.urlparse(str(page.get("url") or "")).path or "/")
+    ]
+    if thin_pages:
+        findings.append(
+            finding(
+                "content",
+                "Thin indexable pages observed (<300 words)",
+                "low",
+                f"{len(thin_pages)} indexable page(s) contain fewer than 300 words in raw HTML.",
+                page_evidence(thin_pages, "word_count", None),
+                "Expand high-intent pages with concrete examples, limits, FAQs, or combine overlapping thin pages.",
+                "Re-scan and confirm priority indexable pages meet topical depth expectations.",
+            )
+        )
     return findings
 
 
