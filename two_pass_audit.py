@@ -13,12 +13,13 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-from sitescan import SiteScanner, normalize_scan_url, url_key
+from sitescan import SiteScanner, has_noindex_token, normalize_scan_url, url_key
 
 DEFAULT_MAX_PAGES = 200
 DEFAULT_MAX_REQUESTS = 400
 DEFAULT_MAX_SECONDS = 90
 DEFAULT_PROBE_TIMEOUT = 5.0
+FACTS_JSON_MAX_BYTES = 131072
 
 AI_BOT_UAS: dict[str, str] = {
     "GPTBot": "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko); compatible; GPTBot/1.2; +https://openai.com/gptbot",
@@ -40,6 +41,10 @@ POSITIVE_REVIEW_ROUTE_RE = re.compile(
 PRIVATE_NEGATIVE_ROUTE_RE = re.compile(
     r"\b(?:unhappy|critical|negative|dissatisfied|complaint|constructive\s+feedback)\b.{0,90}\b(?:private|internal\s+(?:form|feedback)|filter|protect)\b",
     re.I | re.S,
+)
+NEGATION_PREFIX_RE = re.compile(
+    r"\b(?:never|not|don['’]t|do\s+not|avoid|prohibit(?:s|ed|ing)?|no\s+longer|without)\b",
+    re.I,
 )
 ABSOLUTE_CLAIM_RE = re.compile(r"\b(?:zero downtime|100%\s+guaranteed|guaranteed\s+#?1|never fails)\b", re.I)
 
@@ -65,12 +70,15 @@ def _default_probe(url: str, *, ua: str, timeout: float, max_bytes: int = 16384)
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read(max_bytes).decode("utf-8", errors="replace")
+            raw_bytes = resp.read(max_bytes)
+            truncated = len(raw_bytes) == max_bytes
+            body = raw_bytes.decode("utf-8", errors="replace")
             return {
                 "status": resp.status,
                 "final_url": resp.geturl(),
                 "content_type": str(resp.headers.get("Content-Type") or ""),
                 "body": body,
+                "truncated": truncated,
                 "error": "",
             }
     except urllib.error.HTTPError as exc:
@@ -91,30 +99,79 @@ def _default_probe(url: str, *, ua: str, timeout: float, max_bytes: int = 16384)
         }
 
 
+def _is_html_response(ctype: str, body: str) -> bool:
+    if "html" in ctype:
+        return True
+    head = body.lstrip()[:200].lower()
+    return head.startswith("<!doctype html") or head.startswith("<html")
+
+
+def _has_llm_info_signal(body: str) -> bool:
+    lowered = body.lower()
+    has_structure = bool(re.search(r"<h1\b|application/ld\+json", lowered))
+    if not has_structure:
+        return False
+    for match in re.finditer(r"<h([1-3])\b[^>]*>(.*?)</h\1>", lowered, re.I | re.S):
+        heading_text = re.sub(r"<[^>]+>", " ", match.group(2))
+        if re.search(r"\b(?:llm|facts)\b", heading_text, re.I):
+            return True
+    for match in re.finditer(
+        r"""<script\b(?=[^>]*type=["']application/ld\+json["'])[^>]*>(.*?)</script>""",
+        lowered,
+        re.I | re.S,
+    ):
+        if re.search(r"\b(?:llm|facts)\b", match.group(1), re.I):
+            return True
+    return False
+
+
 def classify_probe_surface(path: str, probe: dict[str, Any]) -> str:
-    """Classify AGO endpoint responses, catching SPA HTML soft-404s."""
+    """Classify AGO endpoint responses, catching SPA HTML soft-404s and truncation."""
     status = probe.get("status")
     ctype = str(probe.get("content_type") or "").lower()
     body = str(probe.get("body") or "")
     if status != 200:
         return f"http_{status}" if status is not None else "error"
+    if path == "/robots.txt":
+        if not body.strip():
+            return "empty"
+        if _is_html_response(ctype, body):
+            return "soft_404_html"
+        return "ok_text"
+    if path == "/sitemap.xml":
+        if not body.strip():
+            return "empty"
+        lowered = body.lower()
+        if "<urlset" in lowered or "<sitemapindex" in lowered:
+            return "ok_xml"
+        if _is_html_response(ctype, body):
+            return "soft_404_html"
+        return "invalid_xml"
     if path == "/api/facts.json":
         if "json" not in ctype:
-            return "soft_404_html" if "html" in ctype or body.lstrip().lower().startswith("<!doctype html") else "unexpected_content_type"
+            return "soft_404_html" if _is_html_response(ctype, body) else "unexpected_content_type"
+        if probe.get("truncated"):
+            return "truncated_json"
         try:
             parsed = json.loads(body)
         except json.JSONDecodeError:
             return "invalid_json"
         return "ok_json" if isinstance(parsed, (dict, list)) else "invalid_json"
     if path == "/llm-info/":
+        if not body.strip():
+            return "empty"
         lowered = body.lower()
         if "window.location.href" in lowered and "/lander" in lowered:
             return "parked_redirect"
-        if "llm-info" not in lowered and "facts" not in lowered and "<!doctype html" in lowered:
+        if _has_llm_info_signal(body):
+            return "ok_html"
+        if _is_html_response(ctype, body):
             return "possible_spa_fallback"
-        return "ok_html"
+        return "unexpected_content"
     if path == "/llms.txt":
-        if "html" in ctype or body.lstrip().lower().startswith("<!doctype html"):
+        if not body.strip():
+            return "empty"
+        if _is_html_response(ctype, body):
             return "soft_404_html"
         return "ok_text"
     return "ok"
@@ -159,66 +216,95 @@ def _normalize_tokens(value: str) -> set[str]:
     }
 
 
+def _disjoint_surfaces(mapping: dict[str, set[Any]]) -> list[str]:
+    """Return sorted surface keys that participate in at least one mutually disjoint pair."""
+    items = sorted(mapping.items())
+    involved: set[str] = set()
+    for i in range(len(items)):
+        url_a, vals_a = items[i]
+        for j in range(i + 1, len(items)):
+            url_b, vals_b = items[j]
+            if vals_a and vals_b and vals_a.isdisjoint(vals_b):
+                involved.add(url_a)
+                involved.add(url_b)
+    return sorted(involved)
+
+
 def _detect_pricing_contradictions(
     pages: list[dict[str, Any]],
     aux_texts: dict[str, str],
 ) -> list[dict[str, Any]]:
-    page_prices: dict[str, list[str]] = {}
-    page_trials: dict[str, list[int]] = {}
+    page_prices: dict[str, set[str]] = {}
+    page_trials: dict[str, set[int]] = {}
     for page in pages:
         url = str(page.get("url") or "")
         if not url or int(page.get("status_code") or 0) != 200:
             continue
         prices, trials = _extract_prices_and_trials(_page_text(page))
         if prices:
-            page_prices[url] = sorted(prices)
+            page_prices[url] = prices
         if trials:
-            page_trials[url] = sorted(trials)
+            page_trials[url] = trials
     for label, text in aux_texts.items():
         if not text:
             continue
         prices, trials = _extract_prices_and_trials(text)
         if prices:
-            page_prices[label] = sorted(prices)
+            page_prices[label] = prices
         if trials:
-            page_trials[label] = sorted(trials)
+            page_trials[label] = trials
 
     findings: list[dict[str, Any]] = []
-    if len(page_prices) >= 2:
-        distinct_price_sets = {tuple(vals) for vals in page_prices.values()}
-        if len(distinct_price_sets) > 1:
-            findings.append(
-                {
-                    "id": "pricing-contradiction",
-                    "severity": "high",
-                    "category": "commercial",
-                    "title": "Conflicting recurring pricing observed across pages",
-                    "summary": f"Observed {len(distinct_price_sets)} different recurring-price sets across {len(page_prices)} surface(s).",
-                    "evidence": [
-                        {"url": url, "observed": ", ".join(vals)}
-                        for url, vals in sorted(page_prices.items())[:12]
-                    ],
-                    "recommendation": "Pick one canonical pricing model and align every page, JSON-LD offer, llms.txt, facts.json, and Terms.",
-                }
-            )
-    if len(page_trials) >= 2:
-        distinct_trial_sets = {tuple(vals) for vals in page_trials.values()}
-        if len(distinct_trial_sets) > 1:
-            findings.append(
-                {
-                    "id": "trial-contradiction",
-                    "severity": "high",
-                    "category": "commercial",
-                    "title": "Conflicting trial durations observed across pages",
-                    "summary": f"Observed {len(distinct_trial_sets)} different trial-duration sets across {len(page_trials)} surface(s).",
-                    "evidence": [
-                        {"url": url, "observed": ", ".join(f"{d}-day" for d in vals)}
-                        for url, vals in sorted(page_trials.items())[:12]
-                    ],
-                    "recommendation": "Standardize the advertised free-trial length across all pages and machine-readable files.",
-                }
-            )
+    disjoint_price_urls = _disjoint_surfaces(page_prices)
+    if disjoint_price_urls:
+        findings.append(
+            {
+                "id": "pricing-divergence",
+                "severity": "medium",
+                "category": "commercial",
+                "title": "Potential recurring-pricing divergence across pages",
+                "summary": f"Observed mutually disjoint recurring-price sets across {len(disjoint_price_urls)} surface(s).",
+                "evidence": [
+                    {"url": url, "observed": ", ".join(sorted(page_prices[url]))}
+                    for url in disjoint_price_urls[:12]
+                ],
+                "recommendation": "Pick one canonical pricing model and align every page, JSON-LD offer, llms.txt, facts.json, and Terms.",
+            }
+        )
+    disjoint_trial_urls = _disjoint_surfaces(page_trials)
+    if disjoint_trial_urls:
+        findings.append(
+            {
+                "id": "trial-divergence",
+                "severity": "medium",
+                "category": "commercial",
+                "title": "Potential trial-duration divergence across pages",
+                "summary": f"Observed mutually disjoint trial-duration sets across {len(disjoint_trial_urls)} surface(s).",
+                "evidence": [
+                    {"url": url, "observed": ", ".join(f"{d}-day" for d in sorted(page_trials[url]))}
+                    for url in disjoint_trial_urls[:12]
+                ],
+                "recommendation": "Standardize the advertised free-trial length across all pages and machine-readable files.",
+            }
+        )
     return findings
+
+
+def _first_non_negated_match(
+    pattern: re.Pattern[str],
+    text: str,
+    window: int = 40,
+) -> re.Match[str] | None:
+    for match in pattern.finditer(text):
+        prefix = text[max(0, match.start() - window):match.start()]
+        if not NEGATION_PREFIX_RE.search(prefix):
+            return match
+    return None
+
+
+def _match_snippet(match: re.Match[str], limit: int = 90) -> str:
+    excerpt = re.sub(r"\s+", " ", match.group(0)).strip()
+    return excerpt if len(excerpt) <= limit else excerpt[: limit - 3].rstrip() + "..."
 
 
 def _detect_policy_red_flags(pages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -230,9 +316,14 @@ def _detect_policy_red_flags(pages: list[dict[str, Any]]) -> list[dict[str, Any]
         if not url or int(page.get("status_code") or 0) != 200:
             continue
         text = _page_text(page)
-        if POSITIVE_REVIEW_ROUTE_RE.search(text) and PRIVATE_NEGATIVE_ROUTE_RE.search(text):
+        pos_match = _first_non_negated_match(POSITIVE_REVIEW_ROUTE_RE, text)
+        neg_match = _first_non_negated_match(PRIVATE_NEGATIVE_ROUTE_RE, text)
+        if pos_match and neg_match:
             review_gating_hits.append(
-                {"url": url, "observed": "co-occurs positive->Google routing and negative->private feedback routing"}
+                {
+                    "url": url,
+                    "observed": f"{_match_snippet(pos_match)} | {_match_snippet(neg_match)}",
+                }
             )
         claims = sorted({m.group(0).lower() for m in ABSOLUTE_CLAIM_RE.finditer(text)})
         if claims:
@@ -279,7 +370,7 @@ def _detect_title_and_link_gaps(
     for page in pages:
         url = str(page.get("url") or "")
         path = urllib.parse.urlparse(url).path or "/"
-        if int(page.get("status_code") or 0) != 200 or "noindex" in str(page.get("meta_robots") or "").lower():
+        if int(page.get("status_code") or 0) != 200 or has_noindex_token(page.get("meta_robots")):
             continue
         if utility_re.match(path):
             continue
@@ -366,6 +457,7 @@ def run_pass1_deterministic(
     active_scanner = scanner or SiteScanner()
     active_probe = probe_fn or _default_probe
 
+    deadline = time.monotonic() + max_seconds
     scan = active_scanner.scan(
         start_url,
         {
@@ -375,15 +467,34 @@ def run_pass1_deterministic(
             "max_seconds": max_seconds,
         },
     )
+    requests_used = int(((scan.get("progress") or {}).get("requests")) or 0)
+    remaining_requests = max(0, max_requests - requests_used)
 
     probes: dict[str, dict[str, Any]] = {}
     aux_texts: dict[str, str] = {}
     for path in ["/robots.txt", "/sitemap.xml", "/llms.txt", "/llm-info/", "/api/facts.json"]:
+        remaining_seconds = deadline - time.monotonic()
+        if remaining_seconds <= 0 or remaining_requests <= 0:
+            probes[path] = {
+                "status": None,
+                "content_type": "",
+                "classification": "skipped_budget",
+                "error": "budget exhausted",
+            }
+            continue
+        remaining_requests -= 1
+        effective_timeout = min(probe_timeout, max(0.5, remaining_seconds))
+        if path == "/api/facts.json":
+            max_bytes = FACTS_JSON_MAX_BYTES
+        elif path in {"/llms.txt", "/robots.txt"}:
+            max_bytes = 32768
+        else:
+            max_bytes = 16384
         raw = active_probe(
             origin + path,
             ua="Mozilla/5.0 (compatible; OrreryTwoPassAudit/1.0)",
-            timeout=probe_timeout,
-            max_bytes=32768 if path in {"/llms.txt", "/api/facts.json", "/robots.txt"} else 16384,
+            timeout=effective_timeout,
+            max_bytes=max_bytes,
         )
         classification = classify_probe_surface(path, raw)
         probes[path] = {
@@ -397,8 +508,23 @@ def run_pass1_deterministic(
 
     ai_bots: dict[str, dict[str, Any]] = {}
     for bot_name, ua in AI_BOT_UAS.items():
-        raw = active_probe(origin + "/", ua=ua, timeout=probe_timeout, max_bytes=256)
-        ai_bots[bot_name] = {"status": raw.get("status"), "error": str(raw.get("error") or "")}
+        remaining_seconds = deadline - time.monotonic()
+        if remaining_seconds <= 0 or remaining_requests <= 0:
+            ai_bots[bot_name] = {
+                "status": None,
+                "classification": "skipped_budget",
+                "error": "budget exhausted",
+            }
+            continue
+        remaining_requests -= 1
+        effective_timeout = min(probe_timeout, max(0.5, remaining_seconds))
+        raw = active_probe(origin + "/", ua=ua, timeout=effective_timeout, max_bytes=256)
+        status = raw.get("status")
+        ai_bots[bot_name] = {
+            "status": status,
+            "classification": "ok" if status == 200 else (f"http_{status}" if status is not None else "error"),
+            "error": str(raw.get("error") or ""),
+        }
 
     return {
         "scan": scan,
@@ -478,7 +604,10 @@ def format_markdown_report(report: dict[str, Any]) -> str:
     ]
     for path, info in p1.get("probes", {}).items():
         lines.append(f"| `{path}` | `{info.get('status')}` | `{info.get('classification')}` |")
-    bots_line = ", ".join(f"`{name}={info.get('status')}`" for name, info in p1.get("ai_bots", {}).items())
+    bots_line = ", ".join(
+        f"`{name}={info.get('classification') if info.get('classification') == 'skipped_budget' else info.get('status')}`"
+        for name, info in p1.get("ai_bots", {}).items()
+    )
     lines.extend(["", f"- **AI-bot probes (`/`):** {bots_line}", ""])
 
     lines.append("## Pass 1 — Deterministic Findings")

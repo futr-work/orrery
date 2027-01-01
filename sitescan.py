@@ -1443,7 +1443,12 @@ def page_from_document(
     types, jsonld_errors = schema_types_from_scripts(parsed.scripts)
     has_search_action = "SearchAction" in types or has_jsonld_type(parsed.scripts, "SearchAction")
     og_image_raw = parsed.meta.get("og:image", "").strip()
-    og_image = urllib.parse.urljoin(final_url, og_image_raw)[:400] if og_image_raw else ""
+    og_image = ""
+    if og_image_raw:
+        try:
+            og_image = urllib.parse.urljoin(final_url, og_image_raw)[:400]
+        except ValueError:
+            og_image = ""
     anchor_records = list(parsed.anchor_records)
     recorded_hrefs = {record.get("href", "") for record in anchor_records}
     anchor_records.extend({"href": href, "anchor_text": ""} for href in parsed.anchors if href not in recorded_hrefs)
@@ -1774,6 +1779,15 @@ def infer_project_hint(start_url: str, pages: list[dict[str, Any]]) -> dict[str,
     return {"brand": brand[:100], "domain": domain, "scenario": scenario, "basis": basis, "inferred": True}
 
 
+def has_noindex_token(meta_robots: Any) -> bool:
+    tokens = {
+        token.strip().lower()
+        for token in re.split(r"[,\s]+", str(meta_robots or ""))
+        if token.strip()
+    }
+    return "noindex" in tokens or "none" in tokens
+
+
 def build_findings(
     pages: list[dict[str, Any]],
     warnings: list[str],
@@ -1806,14 +1820,14 @@ def build_findings(
                 "Re-scan and confirm the affected URLs return expected public HTML status codes.",
             )
         )
-    noindex_pages = [page for page in pages if "noindex" in str(page.get("meta_robots", "")).lower()]
+    noindex_pages = [page for page in pages if has_noindex_token(page.get("meta_robots"))]
     if noindex_pages:
         findings.append(
             finding(
                 "technical",
                 "Noindex meta robots observed",
                 "info",
-                f"{len(noindex_pages)} captured page(s) included noindex in raw HTML.",
+                f"{len(noindex_pages)} captured page(s) included noindex/none in raw HTML.",
                 page_evidence(noindex_pages, "meta_robots", None),
                 "Confirm whether noindex is intentional for those public pages.",
                 "Re-scan after any metadata change and verify the raw meta robots value.",
@@ -2189,12 +2203,7 @@ def build_findings(
         host_val = parsed_url.hostname or ""
         if not (utility_path_re.match(path_val) or staging_host_re.match(host_val)):
             continue
-        robots_tokens = {
-            token.strip().lower()
-            for token in re.split(r"[,\s]+", str(page.get("meta_robots") or ""))
-            if token.strip()
-        }
-        if "noindex" in robots_tokens or "none" in robots_tokens:
+        if has_noindex_token(page.get("meta_robots")):
             continue
         indexable_utility_pages.append(page)
     if indexable_utility_pages:
@@ -2226,12 +2235,7 @@ def build_findings(
     sitemap_keys = sitemap_discovered_keys or set()
 
     def _is_noindex(page: dict[str, Any]) -> bool:
-        tokens = {
-            token.strip().lower()
-            for token in re.split(r"[,\s]+", str(page.get("meta_robots") or ""))
-            if token.strip()
-        }
-        return "noindex" in tokens or "none" in tokens
+        return has_noindex_token(page.get("meta_robots"))
 
     if sitemap_keys:
         sitemap_noindex_pages = [

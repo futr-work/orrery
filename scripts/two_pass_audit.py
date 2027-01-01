@@ -7,7 +7,9 @@ import json
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT = SCRIPT_DIR.parent
+sys.path = [p for p in sys.path if Path(p or ".").resolve() != SCRIPT_DIR]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
